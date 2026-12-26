@@ -3,7 +3,7 @@ from struct import *
 sig = "staticDB V1.0"
 bi_sig = len("bi")
 bd_sig = len("bd")
-filename = "tests/testdb"
+filename = "legacy/tests/testdb"
 disk_util_size = 8 * 2 + 4 + bd_sig
 
 

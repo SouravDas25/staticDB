@@ -1,4 +1,13 @@
 # StaticDB
+A small, file-based JSON store.
+
+**StaticDB is being rewritten in Rust.** The Rust version is only a skeleton so far
+and cannot store data yet. See the [design and plan](./docs/rust-engine-design.md).
+
+- `crates/`: the new Rust workspace.
+- `legacy/`: the original C++ version, described below.
+
+# C++ version
 A Json DataStore Engine written in C++.
 
 1. `Only Header` Import Library.

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# File locking in the standard library needs 1.89.
+rust-version = "1.89"
+license = "GPL-3.0-only"
+repository = "https://github.com/SouravDas25/staticDB"
+publish = false
+
+[workspace.dependencies]
+staticdb = { path = "crates/staticdb" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

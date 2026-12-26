@@ -8,6 +8,9 @@ _windows/*
 
 cmake-build-debug/*
 
+# Rust build output
+/target
+
 # Compiled source #
 ###################
 *.com
