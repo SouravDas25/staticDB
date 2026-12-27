@@ -222,7 +222,7 @@ other partitions go on. A step takes no more than about 64 MiB of small objects,
 short. Only a single partition with more than that takes longer. Following every change during the
 copy would avoid the wait, but it is more code, with more that can go wrong.
 
-### Full and dead SSDs
+### Full, dead and missing SSDs
 
 **Full.** It is the store's job that no disk gets full. It moves partitions from fuller disks to
 emptier ones early enough, and each disk frees the space of replaced and deleted objects by merging.
@@ -231,6 +231,13 @@ to it gives an error for now.
 
 **Dead.** Copies on other machines will cover a dead SSD, once that layer is built. Until then, its
 data is lost. There will be no second copy on another SSD of the same machine.
+
+**Missing at the start.** The database does not open and names the SSD, as today. So a loose cable is
+noticed at once. A program can ask to open without that SSD:
+
+- Everything in the partitions on it gives the error `Unavailable`, never "not found", because the data
+  may still be there. All other partitions work as usual.
+- Until it is back, nothing moves, and no collection is created or deleted.
 
 ### Memory
 
