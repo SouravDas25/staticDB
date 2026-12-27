@@ -9,7 +9,7 @@ use crate::database::tests::{key_in, new_disks, open, set, value};
 use crate::options::Options;
 use staticdb_files::fake::FakeDisk;
 use staticdb_types::DataType;
-use staticdb_types::testing::Random;
+use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
 
 fn range(first: u64, last: u64) -> HashRange {
     HashRange {
@@ -167,11 +167,14 @@ fn value_of(number: u64, round: u64) -> Vec<u8> {
     value
 }
 
-fn key(number: u64) -> String {
+fn key(number: u64) -> Vec<u8> {
+    let odd = odd_key(number as usize);
     match number % 10 {
-        // One large group that has to stay together.
-        0 | 1 => format!("{{group}}{number}"),
-        _ => format!("key{number}"),
+        // Two large groups that have to stay together.
+        0 => format!("{{group}}{number}").into(),
+        1 => [ODD_GROUP, &odd].concat(),
+        2 | 3 => odd,
+        _ => format!("key{number}").into(),
     }
 }
 
@@ -191,7 +194,7 @@ impl Load {
         let mut changes = Changes::new();
         for number in 0..KEYS {
             let value = value_of(number, 0);
-            changes.set(&key(number), value, DataType::Block).unwrap();
+            changes.set(key(number), value, DataType::Block).unwrap();
         }
         database.commit(changes).await.unwrap();
         let is_over = Arc::<AtomicBool>::default();
@@ -214,13 +217,13 @@ impl Load {
                     for &number in &numbers {
                         let round = rounds[number as usize].load(Ordering::Relaxed) + 1;
                         let value = value_of(number, round);
-                        changes.set(&key(number), value, DataType::Block).unwrap();
+                        changes.set(key(number), value, DataType::Block).unwrap();
                     }
                     database.commit(changes).await.unwrap();
                     for number in numbers {
                         let round = rounds[number as usize].fetch_add(1, Ordering::Relaxed) + 1;
                         let found = value(&database, &key(number)).await;
-                        assert!(found == Some(value_of(number, round)), "{}", key(number));
+                        assert!(found == Some(value_of(number, round)), "key {number}");
                     }
                 }
             })
@@ -246,7 +249,7 @@ impl Load {
 async fn check(database: &Database, rounds: &[u64]) {
     for (number, &round) in (0..).zip(rounds) {
         let found = value(database, &key(number)).await;
-        assert!(found == Some(value_of(number, round)), "{}", key(number));
+        assert!(found == Some(value_of(number, round)), "key {number}");
     }
 }
 

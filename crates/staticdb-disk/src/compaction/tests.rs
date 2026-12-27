@@ -8,7 +8,7 @@ use crate::table::{Entry, Heads};
 use staticdb_files::fake::FakeDisk;
 use staticdb_files::testing::{self, SLOT, slots_for};
 use staticdb_files::{OwnerId, PAGES};
-use staticdb_types::testing::Random;
+use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
 use staticdb_types::{DataType, HashRange, HashedKey, KeyHash};
 
 const SMALL: Limits = Limits {
@@ -22,7 +22,7 @@ const SMALL: Limits = Limits {
 
 /// The newest change to a key: the commit, and the value unless it was deleted.
 type Newest = (CommitNo, Option<Vec<u8>>);
-type Model = BTreeMap<String, Newest>;
+type Model = BTreeMap<Vec<u8>, Newest>;
 
 /// Tables without a store around them.
 struct Bench {
@@ -61,7 +61,7 @@ impl Bench {
     }
 
     /// Adds a new table with these changes.
-    fn add(&mut self, changes: impl IntoIterator<Item = (String, Option<Vec<u8>>)>) {
+    fn add(&mut self, changes: impl IntoIterator<Item = (impl Into<Vec<u8>>, Option<Vec<u8>>)>) {
         self.add_while_giving(changes, None);
     }
 
@@ -69,7 +69,7 @@ impl Bench {
     /// number. Changes to keys that the store does not have are left out.
     fn add_while_giving(
         &mut self,
-        changes: impl IntoIterator<Item = (String, Option<Vec<u8>>)>,
+        changes: impl IntoIterator<Item = (impl Into<Vec<u8>>, Option<Vec<u8>>)>,
         giving: Option<(usize, HashRange)>,
     ) {
         let clean = CommitNo(self.last_commit);
@@ -80,6 +80,7 @@ impl Bench {
             {
                 self.give(range);
             }
+            let key = key.into();
             let hash = self.hasher.hash(&key);
             if !self.territory.own.contains(hash) {
                 continue;
@@ -94,7 +95,7 @@ impl Bench {
 
     fn add_table(
         &mut self,
-        sorted: BTreeMap<(KeyHash, String), Newest>,
+        sorted: BTreeMap<(KeyHash, Vec<u8>), Newest>,
         first: CommitNo,
         clean: CommitNo,
     ) {
@@ -134,7 +135,7 @@ impl Bench {
     }
 
     /// Takes a range from another store, with these values.
-    fn take(&mut self, range: HashRange, values: impl IntoIterator<Item = (String, Vec<u8>)>) {
+    fn take(&mut self, range: HashRange, values: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) {
         self.last_commit += 1;
         let commit = CommitNo(self.last_commit);
         self.territory.take(range).unwrap();
@@ -271,7 +272,7 @@ impl Bench {
     fn check(&self) {
         self.check_keys();
         for key in self.model.keys() {
-            let missing = format!("{key}?");
+            let missing = [key, &b"?"[..]].concat();
             assert_eq!(self.find(&self.hasher.with_hashes(&missing)), None);
         }
     }
@@ -341,13 +342,15 @@ fn bytes_of(stored: Stored) -> Vec<u8> {
     }
 }
 
-fn random_changes(random: &mut Random, keys: usize) -> Vec<(String, Option<Vec<u8>>)> {
+fn random_changes(random: &mut Random, keys: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let count = 1 + random.below(60);
     let mut change = || {
         let number = random.below(keys);
-        let key = match number % 3 {
-            0 => format!("{{group}}{number}"),
-            _ => format!("{number}"),
+        let key = match number % 6 {
+            0 => format!("{{group}}{number}").into(),
+            1 => [ODD_GROUP, &odd_key(number)].concat(),
+            2 | 3 => odd_key(number),
+            _ => number.to_string().into(),
         };
         let size = random.below(1500);
         (key, (!random.chance(25)).then(|| random.bytes(size)))
@@ -468,22 +471,27 @@ fn deletes_free_space_by_themselves() {
 /// A large key group is split between tables, although all of its keys have the same hash.
 #[test]
 fn a_key_group_can_be_larger_than_a_table() {
-    let mut random = Random(1);
-    let mut bench = Bench::new(SMALL);
-    for round in 0..40 {
-        let keys = (0..50).map(|number| format!("{{group}}{}", number * 40 + round));
-        bench.add(keys.map(|key| (key, Some(random.bytes(300)))));
-        while bench.merge(false) {}
-    }
-    bench.check();
-    while bench.merge(true) {}
-    let parts = &bench.tables.levels[0];
-    assert!(parts.len() > 10, "{}", parts.len());
-    assert!(parts[1..].iter().all(|part| part.start.key.is_some()));
-    // Each key is in one table only, so finding it takes one read.
-    for key in bench.model.keys() {
-        let key = bench.hasher.with_hashes(key);
-        assert_eq!(bench.tables.with_key(&key).count(), 1);
+    let text = |number: usize| format!("{{group}}{number}").into_bytes();
+    let odd = |number: usize| [ODD_GROUP, &odd_key(number)].concat();
+    for key in [text, odd] {
+        let mut random = Random(1);
+        let mut bench = Bench::new(SMALL);
+        for round in 0..40 {
+            let keys = (0..50).map(|number| key(number * 40 + round));
+            bench.add(keys.map(|key| (key, Some(random.bytes(300)))));
+            while bench.merge(false) {}
+        }
+        bench.check();
+        while bench.merge(true) {}
+        bench.check();
+        let parts = &bench.tables.levels[0];
+        assert!(parts.len() > 10, "{}", parts.len());
+        assert!(parts[1..].iter().all(|part| part.start.key.is_some()));
+        // Each key is in one table only, so finding it takes one read.
+        for key in bench.model.keys() {
+            let key = bench.hasher.with_hashes(key);
+            assert_eq!(bench.tables.with_key(&key).count(), 1);
+        }
     }
 }
 
@@ -680,17 +688,17 @@ fn closing_interrupts_a_step() {
 
 #[test]
 fn slices_cover_everything_once() {
-    let bound = |hash, key: Option<&str>| Bound {
+    let bound = |hash, key: Option<&[u8]>| Bound {
         hash: KeyHash(hash),
         key: key.map(Into::into),
     };
     for (start, end, count, expected) in [
         (Bound::START, None, 4, 4),
         (Bound::START, None, 0, 1),
-        (bound(1000, Some("a")), Some(bound(1010, None)), 3, 3),
+        (bound(1000, Some(b"a")), Some(bound(1010, None)), 3, 3),
         // There is not enough room between these, as in one large key group.
         (bound(5, None), Some(bound(6, None)), 4, 1),
-        (bound(5, Some("a")), Some(bound(5, Some("b"))), 4, 1),
+        (bound(5, Some(b"a")), Some(bound(5, Some(b"b"))), 4, 1),
         (bound(u64::MAX, None), None, 4, 1),
     ] {
         let whole = Slice {

@@ -1,5 +1,7 @@
 //! For the tests of all crates.
 
+use crate::object::MAX_KEY;
+
 /// Repeatable random numbers (`SplitMix64`), so that a failed test can be run again.
 #[derive(Debug, Clone)]
 pub struct Random(pub u64);
@@ -26,4 +28,39 @@ impl Random {
     pub fn bytes(&mut self, count: usize) -> Vec<u8> {
         (0..count).map(|_| self.next().to_le_bytes()[0]).collect()
     }
+}
+
+/// A key for each number, all of them different. They only have bytes that are easy to get
+/// wrong. Most are not text, many are the start of another one, and some have a group in braces.
+pub fn odd_key(mut number: usize) -> Vec<u8> {
+    const BYTES: [u8; 6] = [0x00, 0xFF, b'{', b'}', 0xC3, b'a'];
+    let mut key = Vec::new();
+    loop {
+        key.push(BYTES[number % BYTES.len()]);
+        match (number / BYTES.len()).checked_sub(1) {
+            Some(rest) => number = rest,
+            None => return key,
+        }
+    }
+}
+
+/// The start of a key in a group whose name is not text. No [`odd_key`] starts like this.
+pub const ODD_GROUP: &[u8] = b"{\xFE\0}";
+
+/// Every kind of key: each byte alone, all of them together, the longest ones, one that is the
+/// start of another, and a large group. They are in order.
+pub fn all_kinds_of_keys() -> Vec<Vec<u8>> {
+    let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+    let mut keys: Vec<_> = every_byte.iter().map(|&byte| vec![byte]).collect();
+    keys.extend((0..300).map(odd_key));
+    keys.extend((0..300).map(|number| [ODD_GROUP, &odd_key(number)].concat()));
+    for byte in [0x00, 0xFF] {
+        keys.extend([MAX_KEY - 1, MAX_KEY].map(|length| vec![byte; length]));
+    }
+    let mut longest = [ODD_GROUP, &every_byte.repeat(MAX_KEY / 256)].concat();
+    longest.truncate(MAX_KEY);
+    keys.extend([every_byte, longest]);
+    keys.sort();
+    keys.dedup();
+    keys
 }

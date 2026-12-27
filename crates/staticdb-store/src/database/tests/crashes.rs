@@ -18,8 +18,20 @@ use staticdb_disk::testing::{
 use staticdb_disk::{OpenStore, Ticket, Transfer};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_joint::{JointHead, JointNo, Reply, Then, Wake};
-use staticdb_types::testing::Random;
+use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
 use staticdb_types::{DataType, HashRange, KeyHash};
+
+/// How many keys the commits share.
+const KEYS: usize = 60;
+
+/// Some of them are not text, and some of those are in one group.
+fn key(number: usize) -> Vec<u8> {
+    match number {
+        0..40 => format!("key{number}").into(),
+        40..50 => odd_key(number - 40),
+        _ => [ODD_GROUP, &odd_key(number - 50)].concat(),
+    }
+}
 
 /// What the caller of a commit was told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,17 +126,17 @@ impl Stores {
     }
 
     /// Which disk this key is on.
-    fn place(&self, key: &str) -> Option<usize> {
+    fn place(&self, key: &[u8]) -> Option<usize> {
         let store = lock(&self.map).find(self.hash(key)).ok()?;
         Some(self.stores[store].0)
     }
 
-    fn hash(&self, key: &str) -> KeyHash {
+    fn hash(&self, key: &[u8]) -> KeyHash {
         self.stores[0].1.shared().hasher().hash(key)
     }
 
     /// Whether commits to this key have to wait.
-    fn is_closed(&self, key: &str) -> bool {
+    fn is_closed(&self, key: &[u8]) -> bool {
         let moving = self.moving.as_ref();
         moving.is_some_and(|(range, _)| range.contains(self.hash(key)))
     }
@@ -134,7 +146,7 @@ impl Stores {
         for _ in 0..500 {
             self.names += 1;
             let key = format!("mark{}", self.names);
-            if self.place(&key) == Some(at) && !self.is_closed(&key) {
+            if self.place(key.as_bytes()) == Some(at) && !self.is_closed(key.as_bytes()) {
                 return Some(key);
             }
         }
@@ -151,7 +163,7 @@ impl Stores {
         let places: Vec<_> = marks.iter().map(|(at, _)| *at).collect();
         let mut changes = Changes::new();
         for _ in 0..random.below(8) {
-            let key = format!("key{}", random.below(60));
+            let key = key(random.below(KEYS));
             let is_here = self.place(&key).is_some_and(|at| places.contains(&at));
             if !is_here || self.is_closed(&key) {
                 continue;
@@ -379,7 +391,7 @@ impl Stores {
             let there: Vec<_> = commit
                 .marks
                 .iter()
-                .map(|(_, mark)| found.contains_key(mark))
+                .map(|(_, mark)| found.contains_key(mark.as_bytes()))
                 .collect();
             let is_there = there[0];
             assert!(
@@ -402,8 +414,10 @@ impl Stores {
         let wrong: Vec<_> = keys
             .filter(|key| found.get(*key) != self.objects.get(*key))
             .collect();
-        let missing = |key: &&String| !found.contains_key(*key);
-        let missing: Vec<_> = wrong.iter().copied().filter(missing).collect();
+        let name = |key: &&Vec<u8>| key.escape_ascii().to_string();
+        let missing = wrong.iter().filter(|key| !found.contains_key(**key));
+        let missing: Vec<_> = missing.map(name).collect();
+        let wrong: Vec<_> = wrong.iter().map(name).collect();
         assert!(wrong.is_empty(), "{wrong:?}, missing: {missing:?}");
         unknown
     }
@@ -436,7 +450,7 @@ impl Stores {
         let mut unsure = HashSet::new();
         for commit in &self.commits {
             // By now, a mark can be in another store, or in doubt because its range was moving.
-            let marks = commit.marks.iter().map(|(_, mark)| mark);
+            let marks = commit.marks.iter().map(|(_, mark)| mark.as_bytes());
             let there = marks.filter_map(|mark| Some(self.read(self.place(mark)?, mark)));
             let there: Vec<_> = there.collect();
             let certain = there.iter().flatten().map(Option::is_some);
@@ -456,12 +470,14 @@ impl Stores {
                 Some(false) => assert_ne!(commit.told, Told::Saved),
             }
         }
-        for number in 0..60 {
-            let key = format!("key{number}");
+        for key in (0..KEYS).map(key) {
             let Some(at) = self.place(&key) else { continue };
             match self.read(at, &key) {
                 Ok(_) if unsure.contains(&key) => {}
-                Ok(found) => assert!(found.as_ref() == newest.get(&key), "{key}"),
+                Ok(found) => {
+                    let is_right = found.as_ref() == newest.get(&key);
+                    assert!(is_right, "{}", key.escape_ascii());
+                }
                 Err(Error::Unavailable) => {
                     // Then nothing can be written there either.
                     let (_, store) = self.stores.iter().find(|(disk, _)| *disk == at).unwrap();
@@ -474,7 +490,7 @@ impl Stores {
     }
 
     /// Reads the way a program does.
-    fn read(&self, at: usize, key: &str) -> Result<Option<Object>, Error> {
+    fn read(&self, at: usize, key: &[u8]) -> Result<Option<Object>, Error> {
         let (_, store) = self.stores.iter().find(|(disk, _)| *disk == at).unwrap();
         let shared = store.shared();
         let mut file = shared.open_file().unwrap();

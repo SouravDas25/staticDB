@@ -112,7 +112,7 @@ impl<'a> Builder<'a> {
         head.write(&mut bytes, self.first_commit);
         self.put(&bytes)?;
         self.object_head = bytes;
-        self.put(key.key.as_bytes())?;
+        self.put(key.key)?;
         self.put(entry.bytes)?;
         self.last_hash = Some(key.hash);
         self.lowest_commit = self.lowest_commit.min(commit_no);

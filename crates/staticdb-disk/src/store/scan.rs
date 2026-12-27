@@ -9,7 +9,7 @@ use crate::levels::Part;
 use crate::memtable::Newest;
 use crate::table::{Cursor, Entry, Kind};
 use staticdb_files::PageFile;
-use staticdb_types::{Bound, Error, HashRange, HashedKey, KeyHash};
+use staticdb_types::{Bound, Error, HashRange, HashedKey, Key, KeyHash};
 
 impl Shared {
     /// Passes on the current object of each key in this range. It gives the hash of the first
@@ -62,7 +62,7 @@ impl Shared {
                 is_inside.then_some((at, cursor))
             });
             // What is in memory is always newer.
-            let is_first = |cursor: &Cursor, next: &(KeyHash, Box<str>)| {
+            let is_first = |cursor: &Cursor, next: &(KeyHash, Key)| {
                 let key = cursor.key();
                 (next.0, &*next.1).cmp(&(key.hash, key.key))
             };

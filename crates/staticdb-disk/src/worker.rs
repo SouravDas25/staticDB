@@ -279,7 +279,7 @@ impl Store {
     }
 
     /// Where the value of this key is, if the key belongs to this store.
-    async fn find(&self, key: &str) -> Result<Found<Value>, Error> {
+    async fn find(&self, key: &[u8]) -> Result<Found<Value>, Error> {
         let search = match self.shared.get(key)? {
             Answer::Known(found) => return Ok(found),
             Answer::OnDisk(search) => search,
@@ -292,7 +292,7 @@ impl Store {
 
     /// The object of this key, if the key belongs to this store. The whole value is read into
     /// memory.
-    pub async fn get(&self, key: &str) -> Result<Found<Object>, Error> {
+    pub async fn get(&self, key: &[u8]) -> Result<Found<Object>, Error> {
         let (data_type, value) = match self.find(key).await? {
             Found::Elsewhere => return Ok(Found::Elsewhere),
             Found::Here(None) => return Ok(Found::Here(None)),
@@ -312,7 +312,7 @@ impl Store {
     /// takes [`STREAM_MEMORY`](crate::STREAM_MEMORY).
     pub async fn get_stream(
         &self,
-        key: &str,
+        key: &[u8],
         streams: &Arc<Semaphore>,
     ) -> Result<Found<ValueStream>, Error> {
         let mut found = self.find(key).await?;

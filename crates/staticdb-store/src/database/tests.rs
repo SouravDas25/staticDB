@@ -38,7 +38,7 @@ pub(crate) fn new_disks(count: u64) -> Vec<FakeDisk> {
     (1..=count).map(FakeDisk::new).collect()
 }
 
-pub(crate) fn set(key: &str, value: impl Into<Arc<[u8]>>) -> Changes {
+pub(crate) fn set(key: impl AsRef<[u8]>, value: impl Into<Arc<[u8]>>) -> Changes {
     let mut changes = Changes::new();
     changes.set(key, value, DataType::Block).unwrap();
     changes
@@ -47,14 +47,14 @@ pub(crate) fn set(key: &str, value: impl Into<Arc<[u8]>>) -> Changes {
 /// A key that belongs to this store. Another number gives another key.
 pub(crate) fn key_in(database: &Database, store_no: u32, number: u32) -> String {
     let is_there = |key: &String| {
-        let store = database.router.store_of(key);
+        let store = database.router.store_of(key.as_bytes());
         store.is_ok_and(|store| store.number() == store_no)
     };
     let mut keys = (0..).map(|try_no: u32| format!("key{number}-{try_no}"));
     keys.find(is_there).unwrap()
 }
 
-pub(crate) async fn value(database: &Database, key: &str) -> Option<Vec<u8>> {
+pub(crate) async fn value(database: &Database, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
     let object = database.get(key).await.unwrap();
     object.map(|object| object.bytes.to_vec())
 }
@@ -308,7 +308,7 @@ async fn nothing_is_shown_before_all_stores_have_it() {
     let gate = disks[1].hold();
     let mut changes = set(&keys[0], *b"new");
     changes.set(&keys[1], *b"new", DataType::Block).unwrap();
-    let later = set(&key_in(&database, 1, 1), *b"later");
+    let later = set(key_in(&database, 1, 1), *b"later");
     {
         let mut joint = pin!(database.commit(changes));
         let mut later = pin!(database.commit(later));

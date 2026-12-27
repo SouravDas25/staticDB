@@ -50,7 +50,7 @@ pub const SMALL: Settings = Settings {
     },
 };
 
-pub type Objects = BTreeMap<String, Object>;
+pub type Objects = BTreeMap<Vec<u8>, Object>;
 
 pub fn waiting(changes: Changes, ticket: Ticket) -> Waiting {
     Waiting {
@@ -116,7 +116,7 @@ pub fn objects(store: &Store) -> Objects {
     let layers = shared.now().0;
     let mut file = shared.open_file().unwrap();
     let mut newest = BTreeMap::new();
-    let mut add = |key: String, commit_no: CommitNo, stored: Option<Stored>| {
+    let mut add = |key: Vec<u8>, commit_no: CommitNo, stored: Option<Stored>| {
         if !layers.territory.own.contains(shared.hasher.hash(&key)) {
             return;
         }
@@ -198,7 +198,7 @@ pub fn scan(
     shared: &Shared,
     part: &Part,
     file: &mut PageFile,
-) -> Vec<(String, CommitNo, Option<Stored>)> {
+) -> Vec<(Vec<u8>, CommitNo, Option<Stored>)> {
     let mut all = Vec::new();
     let mut cursor = Cursor::open(&part.table, &part.start, &shared.hasher, file).unwrap();
     while let Some(now) = &mut cursor {
