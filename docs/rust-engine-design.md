@@ -419,11 +419,12 @@ so a sorted table needs only the newest change to each key.
 - Indexes and filters stay in memory up to a limit of 512 MiB per store. Beyond that,
   the parts used least are dropped and read from the SSD again when needed.
 
-In a test, 50 million objects with 20-byte keys and 100-byte values took 127 bytes each on disk.
-The program never used more than 240 MB of memory while it wrote them, at about 760,000 objects
-per second. For 1 billion objects that means about 127 GB on disk, and an estimated 0.4 GB of
-memory for indexes and filters. The first version has no cache of its own for objects, because
-the operating system already keeps recently read blocks in memory.
+In a test, 60 million objects with 20-byte keys and 100-byte values took 127 bytes each on disk.
+They were written at about 810,000 objects per second and then replaced in random order at about
+590,000, merging included. No commit took longer than 0.13 seconds, and the program never used
+more than 360 MB of memory. For 1 billion objects that means about 127 GB on disk, and an
+estimated 0.4 GB of memory for indexes and filters. The first version has no cache of its own for
+objects, because the operating system already keeps recently read blocks in memory.
 
 **Large values.** A value over 256 KiB is stored in its own slots, and the sorted tables hold
 only a pointer to it. At that size at most 20% of the space is wasted in the last slot. The
@@ -446,7 +447,8 @@ memory → new tables      up to 20, any of them can hold any key
 - **Levels.** In a level, each key is in one table at most, so a read looks in one table per level.
   The deepest level has no size limit, and each one above it is a tenth of the size of the next.
   A level that would be smaller than 256 MiB is left out. A store therefore has one level up to
-  2.5 GiB, two up to 25 GiB and so on. Old values take at most about a tenth of the space.
+  2.5 GiB, two up to 25 GiB and so on. Once merging has caught up, old values take at most about a
+  tenth of the space. While the test above replaced values without a break, it was up to a fifth.
 - **When.** Once there are 4 new tables, they are merged into the highest level. A level that has
   become too large passes on the table that is worth it most: the one that moves much data and
   needs little rewritten.
