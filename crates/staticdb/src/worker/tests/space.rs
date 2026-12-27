@@ -49,16 +49,32 @@ fn value(number: u32) -> Vec<u8> {
 /// Commits until the store is full, and gives the number of the first value that was refused.
 async fn fill(store: &Store, disk: &FakeDisk, limit: u64, mut number: u32) -> u32 {
     loop {
-        let result = store
-            .commit(set(&format!("key{number}"), value(number)))
-            .await;
+        let changes = set(&format!("key{number}"), value(number));
+        if !fits(store, changes).await {
+            return number;
+        }
         assert!(disk.used() as u64 <= limit, "{} bytes", disk.used());
-        match result {
-            Ok(_) => number += 1,
-            Err(Error::StoreFull) => return number,
+        number += 1;
+        assert!(number < 5000);
+    }
+}
+
+/// Commits this, or gives `false` if there is no room for it. It tries again as long as
+/// merging still changes how much is used.
+async fn fits(store: &Store, changes: Changes) -> bool {
+    let mut used_before = None;
+    loop {
+        match store.commit(changes.clone()).await {
+            Ok(_) => return true,
+            Err(Error::StoreFull) => {}
             Err(error) => panic!("{error}"),
         }
-        assert!(number < 5000);
+        wait_for("nothing to do", || store.shared.is_idle()).await;
+        let used = Some(store.status().used);
+        if used == used_before {
+            return false;
+        }
+        used_before = used;
     }
 }
 
@@ -115,22 +131,10 @@ async fn small_deletes_make_room() {
     let mut first = 0;
     let mut most = 0;
     for round in 0..8 {
-        let filled = loop {
-            match store.commit(set(&key(count), vec![1; 9000])).await {
-                Ok(_) => count += 1,
-                Err(Error::StoreFull) => {
-                    // Merging may still find some space.
-                    wait_for("nothing to do", || {
-                        store.shared.is_idle() || store.status().fill != Fill::Full
-                    })
-                    .await;
-                    if store.status().fill == Fill::Full {
-                        break count - first;
-                    }
-                }
-                Err(error) => panic!("{error}"),
-            }
-        };
+        while fits(&store, set(&key(count), vec![1; 9000])).await {
+            count += 1;
+        }
+        let filled = count - first;
         // All of the deleted space can be used again. It just takes a few steps.
         most = most.max(filled);
         assert!(filled > 900 && filled > most / 10 * 9, "{round}: {filled}");
@@ -278,7 +282,7 @@ async fn compacting_ends_while_commits_go_on() {
     let disk = FakeDisk::new(1);
     let store = Arc::new(start(&disk, SMALL).await.unwrap());
     let key = |number: usize| format!("key{number}");
-    for number in 0..1500 {
+    for number in 0..6000 {
         store
             .commit(set(&key(number), vec![1; 5000]))
             .await
@@ -294,7 +298,7 @@ async fn compacting_ends_while_commits_go_on() {
             let mut random = Random(1);
             let mut count = 0;
             while !stop.load(Ordering::Relaxed) {
-                let number = 1000 + random.below(500);
+                let number = 1000 + random.below(5000);
                 store
                     .commit(set(&key(number), vec![2; 5000]))
                     .await
@@ -332,7 +336,7 @@ async fn compacting_ends_while_commits_go_on() {
     }
     // The deletes were before it, so nothing is left of those keys.
     store.compact().await.unwrap();
-    assert_eq!(store.shared.saved_objects(), 500);
+    assert_eq!(store.shared.saved_objects(), 5000);
     Arc::into_inner(store).unwrap().close().await;
 }
 
