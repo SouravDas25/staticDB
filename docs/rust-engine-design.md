@@ -132,7 +132,15 @@ let large = disk.upload(key, input).await?;              // written now, saved w
 Which bytes belong to a key, in which slots they are and how the WAL is used cannot be seen from
 outside. Only what moves a partition is added to this, see below.
 
-**Inside the disk,** one part alone handles `pages.dat`. It takes a stream of any size and gives back
+**Inside the disk** are three parts:
+
+| Part | What it is |
+|---|---|
+| Memory | One map from key to object, for all collections. It serves the reads, see [Memory](#memory) |
+| Log | Adds to the end of a file. The WAL and the manifest use it. Each save is there completely or not at all |
+| Pages | `pages.dat`, the real store of all objects |
+
+Only Pages handles `pages.dat`. It takes a stream of any size and gives back
 a place, reads any part of what is at a place, and frees a place. Slots and blocks are known only
 there. The rest of the disk packs small objects into tables, and saves the places in the manifest
 without looking into them. The disk does not keep a list of every object, because that would take
@@ -269,7 +277,7 @@ Files get a new format version, and older stores cannot be opened.
 3. The table of partitions instead of ranges, and one partition key for each commit.
 4. Moving partitions, and then joint commits are removed.
 5. The crash tests for all of it, with a crash at every step of a move.
-6. The cache for objects that are already in `pages.dat`.
+6. The memory of a disk as one map with a size limit, instead of only the newest objects.
 7. Structs.
 
 Queries come later. A query over a whole collection can then ask all SSDs at the same time.
@@ -278,7 +286,7 @@ Queries come later. A query over a whole collection can then ask all SSDs at the
 
 - **How many partitions?** With 10 TB of data, each of 4,096 has about 2.4 GB, and copying that takes
   a few seconds. More partitions are smaller and move faster, but the table gets larger.
-- **How large is the cache by default?** To be measured, together with how much faster it makes reads
+- **How much memory for objects by default?** To be measured, together with how much faster it makes reads
   than the cache of the operating system alone.
 - **How long do writes wait during a move?** The simplest way is for the whole copy. If that is too
   long, only the changes since the start are copied while they wait.
@@ -671,8 +679,9 @@ In a test, 60 million objects with 20-byte keys and 100-byte values took 127 byt
 They were written at about 810,000 objects per second and then replaced in random order at about
 590,000, merging included. No commit took longer than 0.13 seconds, and the program never used
 more than 360 MB of memory. For 1 billion objects that means about 127 GB on disk, and an
-estimated 0.4 GB of memory for indexes and filters. The first version has no cache of its own for
-objects, because the operating system already keeps recently read blocks in memory.
+estimated 0.4 GB of memory for indexes and filters. Today only the newest objects are kept in memory,
+and the operating system keeps recently read blocks. The [plan](#memory) is one map for both new and
+often read objects.
 
 **Large values.** A value over 256 KiB is stored in its own slots, and the sorted tables hold
 only a pointer to it. At that size at most 20% of the space is wasted in the last slot. The
@@ -1580,7 +1589,7 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 | Question | Needed before |
 |---|---|
 | Should every key also be kept on two SSDs of the same machine? That survives a dead SSD before replication exists, but takes twice the space | After step 6 |
-| How large is the own cache for objects by default? It is part of the [plan](#memory). On Windows, 16 callers get about 180,000 to 240,000 objects per second out of the system's cache | When it is built |
+| How much [memory](#memory) does a disk use for objects by default? On Windows, 16 callers get about 180,000 to 240,000 objects per second out of the system's cache | When it is built |
 | Which memory allocator should the server use? On Windows, the tests with many threads ran about eight times faster with `mimalloc` than with the system's own | Step 9 |
 | How do programs log in to the server? | Step 9 |
 | Which HTTP library? It has to run on Tokio, for example `axum` | Step 9 |
