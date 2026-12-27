@@ -27,6 +27,8 @@ use crate::wal::Recovery;
 const QUEUE: usize = 1024;
 /// How many threads read from the disk. An SSD does many reads at once.
 const READERS: usize = 16;
+/// How many threads merge tables at the same time.
+const MERGERS: usize = 4;
 /// The longest that commits are held up at once so that merging can keep up.
 const MOST_PAUSE: Duration = Duration::from_millis(100);
 
@@ -259,9 +261,10 @@ fn start_saver(shared: &Arc<Shared>, merger: Signal) -> io::Result<Background> {
 /// Starts the thread that merges sorted tables.
 fn start_merger(shared: &Arc<Shared>) -> io::Result<Background> {
     let shared = Arc::clone(shared);
-    let mut reader = shared.reader()?;
+    let readers: io::Result<Vec<_>> = (0..MERGERS).map(|_| shared.reader()).collect();
+    let mut readers = readers?;
     let merger = Background::start("staticdb-merger", move || {
-        shared.merge_tables(&mut reader, false)
+        shared.merge_tables(&mut readers, false)
     })?;
     // The program can have ended before everything was merged.
     merger.signal.wake();

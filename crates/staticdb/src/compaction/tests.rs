@@ -30,6 +30,7 @@ struct Bench {
     tables: Tables,
     model: Model,
     last_commit: u64,
+    threads: usize,
 }
 
 impl Bench {
@@ -44,6 +45,7 @@ impl Bench {
             tables: Tables::default(),
             model: Model::new(),
             last_commit: 0,
+            threads: 1,
         }
     }
 
@@ -77,10 +79,12 @@ impl Bench {
     }
 
     fn run(&self, step: &Step) -> Result<Vec<Part>, Failure> {
-        let mut reader = Reader::open(&self.disk).unwrap();
+        let mut readers: Vec<_> = (0..self.threads)
+            .map(|_| Reader::open(&self.disk).unwrap())
+            .collect();
         let is_closing = AtomicBool::new(false);
         let blocks = self.limits.table;
-        step.run(&self.pages, &self.hasher, &mut reader, blocks, &is_closing)
+        step.run(&self.pages, &self.hasher, &mut readers, blocks, &is_closing)
     }
 
     /// Does one step, and gives `false` if there is nothing to do.
@@ -163,6 +167,7 @@ fn merging_never_changes_what_is_found() {
     for seed in 0..60 {
         let mut random = Random(seed);
         let mut bench = Bench::new(SMALL);
+        bench.threads = 1 + random.below(4);
         let keys = [20, 300, 3000][random.below(3)];
         for _ in 0..60 {
             let changes = random_changes(&mut random, keys);
@@ -313,12 +318,14 @@ fn a_damaged_table_is_left_alone() {
         while let Some(step) = bench.pick(true) {
             match bench.run(&step) {
                 Ok(finished) => step.apply(&mut bench.tables, finished),
-                Err(Failure::Read(Error::Damaged { .. })) => failed += 1,
+                Err(Failure::Read(Error::Damaged { .. })) => {
+                    failed += 1;
+                    assert_eq!(failed, 1, "it was tried again");
+                }
                 Err(error) => panic!("{error:?}"),
             }
         }
     }
-    // It was tried once, and never again.
     assert_eq!(failed, 1);
     let is_damaged = |part: &Part| part.table.owner() == damaged.owner;
     assert!(bench.tables.levels[0].iter().any(is_damaged));
@@ -334,17 +341,48 @@ fn closing_interrupts_a_step() {
     }
     let before = bench.slots_in_use();
     let step = bench.pick(false).unwrap();
-    let mut reader = Reader::open(&bench.disk).unwrap();
     let result = step.run(
         &bench.pages,
         &bench.hasher,
-        &mut reader,
+        &mut [Reader::open(&bench.disk).unwrap()],
         SMALL.table,
         &AtomicBool::new(true),
     );
     assert!(matches!(result, Err(Failure::Interrupted)));
     assert_eq!(bench.slots_in_use(), before);
     bench.check();
+}
+
+#[test]
+fn slices_cover_everything_once() {
+    let bound = |hash, key: Option<&str>| Bound {
+        hash: KeyHash(hash),
+        key: key.map(Into::into),
+    };
+    for (start, end, count, expected) in [
+        (Bound::START, None, 4, 4),
+        (Bound::START, None, 0, 1),
+        (bound(1000, Some("a")), Some(bound(1010, None)), 3, 3),
+        // There is not enough room between these, as in one large key group.
+        (bound(5, None), Some(bound(6, None)), 4, 1),
+        (bound(5, Some("a")), Some(bound(5, Some("b"))), 4, 1),
+        (bound(u64::MAX, None), None, 4, 1),
+    ] {
+        let whole = Slice {
+            start: start.clone(),
+            end: end.clone(),
+        };
+        let slices = whole.split(count);
+        assert_eq!(slices.len(), expected);
+        assert_eq!(
+            (&slices[0].start, &slices[expected - 1].end),
+            (&start, &end)
+        );
+        for pair in slices.windows(2) {
+            assert_eq!(pair[0].end.as_ref(), Some(&pair[1].start));
+            assert!(pair[0].start < pair[1].start);
+        }
+    }
 }
 
 /// Compares with looking at every part.

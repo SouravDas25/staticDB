@@ -108,8 +108,8 @@ fn scan(
 
 /// One step of merging. Gives `false` if there is nothing to do.
 fn merge(store: &Store, everything: bool) -> io::Result<bool> {
-    let mut reader = store.shared().reader().unwrap();
-    store.shared().merge_tables(&mut reader, everything)
+    let mut readers = [store.shared().reader().unwrap()];
+    store.shared().merge_tables(&mut readers, everything)
 }
 
 /// Merges until there is nothing left to do.
@@ -272,6 +272,10 @@ fn live(seed: u64) -> [u64; 8] {
                     }
                     assert_eq!(objects(&store), now);
                     check_reads(&store, &now);
+                    if store.shared().is_stopped() {
+                        // Nobody knows which slots the disk says are in use.
+                        assert!(store.shared().pages.take(1).is_err());
+                    }
                 }
             }
             Err(Error::Io(_)) => failed_opens += 1,
@@ -1024,9 +1028,9 @@ fn save_tables_until(done: &AtomicBool, shared: &Shared) {
 }
 
 fn merge_tables_until(done: &AtomicBool, shared: &Shared) {
-    let mut reader = shared.reader().unwrap();
+    let mut readers = [(); 3].map(|()| shared.reader().unwrap());
     while !done.load(Ordering::Relaxed) {
-        if !shared.merge_tables(&mut reader, false).unwrap() {
+        if !shared.merge_tables(&mut readers, false).unwrap() {
             std::thread::yield_now();
         }
     }

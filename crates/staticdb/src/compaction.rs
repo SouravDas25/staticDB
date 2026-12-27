@@ -11,9 +11,11 @@ mod tests;
 use std::cmp::Ordering;
 use std::io;
 use std::ops::Range;
+use std::panic::resume_unwind;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
+use std::thread::{self, ScopedJoinHandle};
 
 use crate::disk::WriteError;
 use crate::error::Error;
@@ -262,37 +264,88 @@ fn overlap(level: &[Part], start: &Bound, end: Option<&Bound>) -> Range<usize> {
 impl Step {
     /// Merges the tables and gives those that take their place. They are flushed, but
     /// nobody knows about them yet.
+    ///
+    /// It uses one thread for each reader, as far as there is enough to do.
     pub fn run(
         &self,
         pages: &Pages,
         hasher: &KeyHasher,
-        reader: &mut Reader,
+        readers: &mut [Reader],
         table_blocks: u32,
         is_closing: &AtomicBool,
     ) -> Result<Vec<Part>, Failure> {
-        let is_deepest = self.level == 0;
         let mut first_commit = CommitNo(u64::MAX);
         for part in self.from.iter().chain(&self.into) {
-            first_commit = first_commit.min(part.table.first_commit(reader)?);
+            first_commit = first_commit.min(part.table.first_commit(&mut readers[0])?);
         }
+        let merge = |slice: &Slice, reader: &mut Reader| {
+            let size = self.size_of(slice, reader)?;
+            // All tables get about the same size, instead of a small one at the end.
+            let tables = (size + table_blocks / 2) / table_blocks;
+            let output = Output {
+                pages,
+                has_filter: self.level > 0,
+                table_blocks: size / tables.max(1),
+                first_commit,
+                first_start: slice.start.clone(),
+                building: None,
+                finished: Vec::new(),
+            };
+            self.merge(slice, output, hasher, reader, is_closing)
+        };
+
+        let whole = Slice {
+            start: self.start().clone(),
+            end: self.end.clone(),
+        };
+        let most = self.size_of(&whole, &mut readers[0])? / table_blocks;
+        let slices = whole.split(readers.len().min(most as usize));
+        let results: Vec<_> = if let [slice] = &slices[..] {
+            vec![merge(slice, &mut readers[0])]
+        } else {
+            thread::scope(|scope| {
+                let merge = &merge;
+                let start = |(slice, reader)| scope.spawn(move || merge(slice, reader));
+                let threads: Vec<_> = slices.iter().zip(readers).map(start).collect();
+                let join = |thread: ScopedJoinHandle<'_, _>| match thread.join() {
+                    Ok(result) => result,
+                    Err(panic) => resume_unwind(panic),
+                };
+                threads.into_iter().map(join).collect()
+            })
+        };
+        let mut finished = Vec::new();
+        for result in results {
+            finished.extend(result?);
+        }
+        let (starts, tables): (Vec<_>, Vec<_>) = finished.into_iter().unzip();
+        let tables = Unflushed::flush(tables, pages).map_err(Failure::Write)?;
+        let parts = starts.into_iter().zip(tables).map(|(start, table)| Part {
+            table: Arc::new(table),
+            start,
+        });
+        Ok(parts.collect())
+    }
+
+    /// Merges one slice on its own.
+    fn merge(
+        &self,
+        slice: &Slice,
+        mut output: Output<'_>,
+        hasher: &KeyHasher,
+        reader: &mut Reader,
+        is_closing: &AtomicBool,
+    ) -> Result<Vec<(Bound, Unflushed)>, Failure> {
+        let is_deepest = self.level == 0;
         let mut runs = Vec::with_capacity(self.from.len() + 1);
         let from = self.from.iter().map(slice::from_ref);
-        for parts in from.chain([&self.into[..]]) {
-            runs.push(Run::open(parts, hasher, reader)?);
+        for parts in from.chain([self.deeper_in(slice)]) {
+            runs.push(Run::open(parts, &slice.start, hasher, reader)?);
         }
-        let mut output = Output {
-            pages,
-            has_filter: !is_deepest,
-            table_blocks,
-            first_commit,
-            first_start: self.start().clone(),
-            building: None,
-            finished: Vec::new(),
-        };
         while let Some(newest) = next_object(&runs) {
             let cursor = runs[newest].cursor.as_ref().expect("it has an object");
             let key = cursor.key();
-            if let Some(end) = &self.end
+            if let Some(end) = &slice.end
                 && end.is_before(key.hash, key.key)
             {
                 break;
@@ -303,7 +356,7 @@ impl Step {
             }
             // Older changes to the same key are gone from now on.
             for at in 0..runs.len() {
-                if at != newest && runs[at].place() == runs[newest].place() {
+                if at != newest && runs[at].is_at_same_key(&runs[newest]) {
                     runs[at].advance(hasher, reader)?;
                 }
             }
@@ -312,7 +365,23 @@ impl Step {
                 return Err(Failure::Interrupted);
             }
         }
-        output.finish()
+        output.finish_table()?;
+        Ok(output.finished)
+    }
+
+    /// The tables of the deeper level that are in this slice.
+    fn deeper_in(&self, slice: &Slice) -> &[Part] {
+        &self.into[overlap(&self.into, &slice.start, slice.end.as_ref())]
+    }
+
+    /// About how many blocks have to be read for this slice.
+    fn size_of(&self, slice: &Slice, reader: &mut Reader) -> Result<u32, Error> {
+        let mut size = 0;
+        for part in self.from.iter().chain(self.deeper_in(slice)) {
+            let start = (&part.start).max(&slice.start);
+            size += part.table.blocks_in(start, slice.end.as_ref(), reader)?;
+        }
+        Ok(size)
     }
 
     /// Where the range starts. The first new table takes over all of it.
@@ -373,17 +442,54 @@ impl Step {
     }
 }
 
+/// A range of keys that one thread merges.
+struct Slice {
+    start: Bound,
+    end: Option<Bound>,
+}
+
+impl Slice {
+    /// Cuts it into this many slices, or fewer. Hashes are spread evenly, so each has about
+    /// as many objects, unless most of them are in one large key group.
+    fn split(self, count: usize) -> Vec<Self> {
+        let first = self.start.hash.0;
+        let last = self.end.as_ref().map_or(u64::MAX, |end| end.hash.0);
+        let count = count.max(1) as u64;
+        let mut slices = vec![self];
+        for number in 1..count {
+            let cut = Bound {
+                hash: KeyHash(first + (last - first) / count * number),
+                key: None,
+            };
+            let rest = slices.last_mut().expect("there is at least one");
+            if cut > rest.start && rest.end.as_ref().is_none_or(|end| cut < *end) {
+                let end = rest.end.replace(cut.clone());
+                slices.push(Self { start: cut, end });
+            }
+        }
+        slices
+    }
+}
+
 /// Tables that follow each other in the sort order, read one after another.
 struct Run<'a> {
     later: slice::Iter<'a, Part>,
+    /// Nothing before this is read.
+    start: &'a Bound,
     /// It is `None` at the end.
     cursor: Option<Cursor>,
 }
 
 impl<'a> Run<'a> {
-    fn open(parts: &'a [Part], hasher: &KeyHasher, reader: &mut Reader) -> Result<Self, Error> {
+    fn open(
+        parts: &'a [Part],
+        start: &'a Bound,
+        hasher: &KeyHasher,
+        reader: &mut Reader,
+    ) -> Result<Self, Error> {
         let mut run = Self {
             later: parts.iter(),
+            start,
             cursor: None,
         };
         run.next_table(hasher, reader)?;
@@ -395,7 +501,8 @@ impl<'a> Run<'a> {
         while self.cursor.is_none()
             && let Some(part) = self.later.next()
         {
-            self.cursor = Cursor::open(&part.table, &part.start, hasher, reader)?;
+            let start = self.start.max(&part.start);
+            self.cursor = Cursor::open(&part.table, start, hasher, reader)?;
         }
         Ok(())
     }
@@ -409,8 +516,11 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    fn place(&self) -> Option<(KeyHash, &[u8])> {
-        self.cursor.as_ref().map(Cursor::place)
+    fn is_at_same_key(&self, other: &Self) -> bool {
+        match (&self.cursor, &other.cursor) {
+            (Some(a), Some(b)) => a.compare(b) == Ordering::Equal,
+            _ => false,
+        }
     }
 }
 
@@ -420,10 +530,10 @@ fn next_object(runs: &[Run<'_>]) -> Option<usize> {
     let mut best: Option<(usize, &Cursor)> = None;
     for (at, run) in runs.iter().enumerate() {
         let Some(cursor) = &run.cursor else { continue };
-        let is_better = best.is_none_or(|(_, best)| {
-            let place = cursor.place().cmp(&best.place());
-            let place = place.then_with(|| best.commit_no().cmp(&cursor.commit_no()));
-            place == Ordering::Less
+        let is_better = best.is_none_or(|(_, best)| match cursor.compare(best) {
+            Ordering::Less => true,
+            Ordering::Equal => cursor.commit_no() > best.commit_no(),
+            Ordering::Greater => false,
         });
         if is_better {
             best = Some((at, cursor));
@@ -477,16 +587,5 @@ impl Output<'_> {
             self.finished.push((start, builder.finish()?));
         }
         Ok(())
-    }
-
-    fn finish(mut self) -> Result<Vec<Part>, Failure> {
-        self.finish_table()?;
-        let (starts, tables): (Vec<_>, Vec<_>) = self.finished.into_iter().unzip();
-        let tables = Unflushed::flush(tables, self.pages).map_err(Failure::Write)?;
-        let parts = starts.into_iter().zip(tables).map(|(start, table)| Part {
-            table: Arc::new(table),
-            start,
-        });
-        Ok(parts.collect())
     }
 }

@@ -1,6 +1,7 @@
 # StaticDB in Rust: design
 
-Status: steps 1 to 3 are done: setup, the WAL with memory tables, and sorted tables on disk.
+Status: steps 1 to 4 are done: setup, the WAL with memory tables, sorted tables on disk, and
+merging them.
 Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
 
 ## Goal
@@ -252,6 +253,9 @@ Compaction never frees a large value's slots, so nothing can be freed twice.
 **Freeing sorted tables.** Compaction frees the old tables' slots in the same manifest change
 that adds the new tables.
 
+**After a failed flush,** nobody knows which slots the disk says are in use. The store then gives
+out no more slots until it is opened again.
+
 **Tracking.** One bit per slot is enough, about 4 MB of memory for a 2 TB SSD. The manifest and
 the WAL together say which slots are used, so the map is rebuilt on opening. If two owners
 claim one slot, or a slot is outside the file, the store is damaged and does not open.
@@ -372,8 +376,8 @@ before the save has finished, commits wait for it. If saving fails, for example 
 is full, nothing is lost: the table stays in memory, commits are refused once there is no more
 room, and the next one tries again.
 
-**Read.** Look in the memory tables, then in the sorted tables from newest to oldest.
-Filters skip most tables that do not hold the key.
+**Read.** Look in the memory tables, then in the new sorted tables from newest to oldest, then in
+one table of each level. Filters skip most tables that do not hold the key.
 
 Each read uses a snapshot: the tables in use and the shard's last finished commit when the
 read started. Newer changes are ignored, so a read never sees half a commit, and it never
@@ -402,10 +406,38 @@ only a pointer to it. At that size at most 20% of the space is wasted in the las
 when it is read, and gives an error for that key only. Damage in a sorted table gives an error
 for the keys in that block, and compaction leaves that table alone instead of dropping them.
 
-**Compaction.** Background threads merge sorted tables into levels, each about ten
-times larger than the one before. This drops old values and, at the deepest level,
-delete markers. It runs by itself; the `compact` command forces a full pass. If it
-falls behind, writes are slowed down instead of letting tables pile up.
+**Compaction** merges sorted tables in the background, so that old values and deleted keys stop
+taking up space and reads have fewer tables to look in:
+
+```
+memory → new tables      up to 20, any of them can hold any key
+         level 3         1% of the data
+         level 2         10% of the data
+         level 1         everything else, the oldest data
+```
+
+- **Levels.** In a level, each key is in one table at most, so a read looks in one table per level.
+  The deepest level has no size limit, and each one above it is a tenth of the size of the next.
+  A level that would be smaller than 256 MiB is left out. A store therefore has one level up to
+  2.5 GiB, two up to 25 GiB and so on. Old values take at most about a tenth of the space.
+- **When.** Once there are 4 new tables, they are merged into the highest level. A level that has
+  become too large passes on the table that is worth it most: the one that moves much data and
+  needs little rewritten.
+- **Deletes** are small but set much space free. Each one counts as much as an average object of the
+  deepest level, so deleting large objects starts merging by itself. A delete is forgotten once it
+  reaches the deepest level.
+- **Small steps.** A step handles one range of keys and rewrites about 256 MiB of the deeper level.
+  What was moved no longer counts in the table it came from: the manifest records from which key on
+  the table still counts. All steps together never need more than about 800 MiB of free space,
+  however large the store is.
+- **Threads.** A step is cut into up to 4 ranges, which are merged at the same time. Then there is
+  one flush, and one manifest change makes all of it count.
+- **Falling behind.** With more than 8 new tables, commits are slowed down, more with each table.
+  With 20, saving memory tables waits, and commits wait with it.
+- **Failures.** A step that fails changes nothing and is tried again later. A table with a damaged
+  block is left as it is, and merging goes on without it.
+
+It runs by itself; the `compact` command forces a full pass, after which no old data is left.
 
 **Threads.** Waiting is async, and disk work runs on ordinary threads. See
 [Tokio and threads](#tokio-and-threads). All disk and clock access goes through a small
@@ -436,8 +468,8 @@ A file with an unknown version or flag, or the wrong number for its name or stor
 is refused. A file starting with the old `staticDB V1.0` signature gets a clear "old
 format" error. New files are written under a temporary name, flushed and then renamed.
 
-Owner numbers are random 64-bit numbers. None is ever used twice in practice, also after a
-crash, and nothing has to be saved to make sure of it.
+Owner numbers have 64 bits. Each time a store is opened, they start at a random place, so none is
+ever used twice in practice, also after a crash, and nothing has to be saved to make sure of it.
 
 ### Store file
 
@@ -558,9 +590,9 @@ small object needs one 4 KiB read, or two if it continues into the next block.
 refer to them by number, starting at 1. `0` means `block`.
 
 **The filter** is a Bloom filter with 10 bits for each key and 7 probes. It rules out more than
-99% of the keys that are not in the table. An empty one means that there is no filter, as planned
-for the deepest level. It uses the hash of the whole key, because all keys of a group have the
-same place in the sort order.
+99% of the keys that are not in the table. An empty one means that there is no filter, as in the
+deepest level. It uses the hash of the whole key, because all keys of a group have the same place
+in the sort order.
 
 **The footer:**
 
@@ -574,9 +606,9 @@ same place in the sort order.
 | 28 | 4 | Length of the data types |
 | 32 | 4 | Length of the filter |
 
-A smaller filter for keys with large values is added in step 5. A table is as large as the
+A smaller filter for keys with large values is added in step 5. A new table is as large as the
 memory table it comes from, about 60 MiB for objects of 100 bytes and up to about 190 MiB
-for medium-sized values.
+for medium-sized values. A table in a level has between 43 and 96 MiB, unless there is less data.
 
 ### Manifest
 
@@ -592,13 +624,18 @@ change, so for example a finished compaction happens entirely or not at all. Its
 
 | Kind | The rest |
 |---|---|
-| `1` Table added | Owner number (8), number of blocks (4), slot ranges in order: first slot (4) and count (4) |
+| `1` Table added | Owner number (8), number of blocks (4), of keys (4) and of deletes among them (4), level (1), reserved (1), start, slot ranges in order: first slot (4) and count (4) |
 | `2` Table removed | Owner number (8) |
 | `3` WAL start | Number of the first WAL file that is still needed (8), number of its first group (8) |
 | `4` Shard | Shard number (8), last commit number in sorted tables (8) |
+| `5` Table start | Owner number (8), start |
 
-Tables are listed from oldest to newest. Later steps add more kinds: levels of tables, slots of
-large values, and shards that are split or moved.
+A start says from which place in the sort order on a table counts: the length of a key (2), a hash
+(8) and the key. Without a key, it is before all keys with that hash. In a level, a table ends where
+the next one starts, so a key is only needed where a large key group is split between two tables.
+
+The deepest level is `1`. New tables have level `0`, and are listed from oldest to newest. Later
+steps add more kinds: slots of large values, and shards that are split or moved.
 
 When a manifest grows large, a new one with only the current list is written, flushed and renamed
 over it. A crash leaves either the old one or the new one, and both say the same.
@@ -822,7 +859,7 @@ The license stays GPL v3.
 
 ## Rust structure
 
-The modules up to step 3 exist. The others are planned, and the code samples are sketches.
+The modules up to step 4 exist. The others are planned, and the code samples are sketches.
 
 ### Modules
 
@@ -837,6 +874,7 @@ The `staticdb` crate, roughly from the top layer down:
 | `worker` | A store's threads and queues | Step 2 |
 | `store` | A store's logic: opening, recovery, commits and reads | Step 2 |
 | `compaction` | Chooses and merges sorted tables | Step 4 |
+| `levels` | Which sorted tables there are, and which of them can hold a key | Step 4 |
 | `memtable` | Recent changes in memory | Step 2 |
 | `table` | Builds and reads sorted tables. Keeps their indexes and filters in memory | Step 3 |
 | `manifest` | Which tables, shards and slots are in use | Step 3 |
@@ -863,7 +901,8 @@ and one writer can save many commits with one flush.
 | Waiting for a commit or a read | Tokio |
 | WAL | 1 writer thread per store |
 | Reading slots, and writing and flushing uploads | 16 disk threads per store, each with `pages.dat` opened for itself |
-| Saving full memory tables, and later compaction and moving shards | 1 background thread per store for each |
+| Saving full memory tables | 1 thread per store |
+| Merging sorted tables | 1 thread per store, which uses up to 4 more during a step |
 
 The thread counts are starting values, to be tuned by measuring. On Windows, reads through one
 open file run one at a time. In a test, 16 threads sharing one were no faster than a single
@@ -1017,11 +1056,9 @@ two steps, but they are the hardest.
    hashed keys, with the writer thread, an async `commit` and the folder lock. There is no limit
    for large values yet other than the 64 MiB for one commit. Tested on Windows only.
 3. **Page file, sorted tables and manifest.** Done. Data can be larger than memory, and opening
-   replays only recent changes. Sorted tables are not merged yet, so replaced and deleted data
-   still takes up space, and reads get slower as the number of tables grows. Tested on Windows
-   only.
-4. **Compaction.**
-   Done when a crash at any point loses nothing, and all the slot tests below pass.
+   replays only recent changes. Tested on Windows only.
+4. **Compaction.** Done. Old data no longer takes up space for good, and reads look in only a few
+   tables. The `compact` command itself comes with the query language. Tested on Windows only.
 5. **Large values and space limits.** Stream readers, size limits and metrics.
    Done when a value larger than the memory allowed can be stored and read back, a failed
    upload leaves nothing behind, and the space, waiting and cancelling tests below pass.
@@ -1080,6 +1117,8 @@ the disk that the folder is on.
 - **Saving a table.** Fail and cut the power at every step. Nothing may be lost, and commits must
   work again once the SSD does.
 - **Reuse.** Replace and delete data many times over. The page file must stop growing.
+- **Merging.** Fail and cut the power at every step. Every key must keep its newest value, no
+  deleted key may come back, and each table must be where it belongs.
 - **Slots still being read.** Free data while it is being read. Its slots must not be reused until
   the read ends.
 

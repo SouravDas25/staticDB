@@ -62,7 +62,6 @@ fn scan(table: &Arc<Table>, start: &Bound, reader: &mut Reader) -> Vec<(String, 
         });
         let commit_no = now.commit_no();
         let key = now.key();
-        assert_eq!(now.place(), (key.hash, key.key.as_bytes()));
         assert_eq!(key.whole, hasher.with_hashes(key.key).whole);
         all.push((key.key.to_owned(), Found { commit_no, object }));
         if !now.advance(&hasher, reader).unwrap() {

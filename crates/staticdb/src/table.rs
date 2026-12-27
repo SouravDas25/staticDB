@@ -129,6 +129,22 @@ impl Table {
         Ok(self.head(reader)?.first_commit)
     }
 
+    /// About how many blocks there are between these places.
+    pub fn blocks_in(
+        self: &Arc<Self>,
+        start: &Bound,
+        end: Option<&Bound>,
+        reader: &mut Reader,
+    ) -> Result<u32, Error> {
+        let head = self.head(reader)?;
+        let block = |bound: &Bound| {
+            let key = bound.key.as_deref().unwrap_or_default();
+            head.index.find(bound.hash, key).unwrap_or(0)
+        };
+        let end = end.map_or(head.object_blocks, |end| block(end) + 1);
+        Ok(end.saturating_sub(block(start)))
+    }
+
     /// The head for something else than a lookup. It is not kept in memory, because tables
     /// that are read from front to back are often removed right after.
     fn head(self: &Arc<Self>, reader: &mut Reader) -> Result<Arc<Head>, Error> {

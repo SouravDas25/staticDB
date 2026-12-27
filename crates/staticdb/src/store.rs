@@ -296,8 +296,9 @@ impl Shared {
     /// Does the next step of merging sorted tables, and gives `false` if there is nothing
     /// to do. If it fails, everything can still be read, and nothing is lost.
     ///
-    /// With `everything`, it goes on until no old data takes up space any more.
-    pub fn merge_tables(&self, reader: &mut Reader, everything: bool) -> io::Result<bool> {
+    /// With `everything`, it goes on until no old data takes up space any more. It uses up
+    /// to one thread for each reader.
+    pub fn merge_tables(&self, readers: &mut [Reader], everything: bool) -> io::Result<bool> {
         let _one_at_a_time = lock(&self.merging);
         let layers = self.now().0;
         let Some(step) = compaction::pick(&layers.tables, &self.limits, everything) else {
@@ -307,7 +308,7 @@ impl Shared {
         let result = step.run(
             &self.pages,
             &self.hasher,
-            reader,
+            readers,
             self.limits.table,
             &self.closing,
         );

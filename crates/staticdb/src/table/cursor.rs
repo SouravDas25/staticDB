@@ -1,5 +1,6 @@
 //! Reads a table from front to back.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::{ObjectHead, Objects, PIECE, PUT, Table};
@@ -106,11 +107,17 @@ impl Cursor {
         }
     }
 
-    /// Where the object is in the sort order. This is quicker than comparing keys.
-    pub fn place(&self) -> (KeyHash, &[u8]) {
-        let start = self.objects.at;
-        let key = &self.objects.bytes[start..start + self.now.head.key_length];
-        (self.now.hash, key)
+    /// Which of two objects comes first in the sort order.
+    pub fn compare(&self, other: &Self) -> Ordering {
+        let key = |cursor: &Self| {
+            let start = cursor.objects.at;
+            start..start + cursor.now.head.key_length
+        };
+        // The keys are needed only for the same hash, which is rare.
+        self.now
+            .hash
+            .cmp(&other.now.hash)
+            .then_with(|| self.objects.bytes[key(self)].cmp(&other.objects.bytes[key(other)]))
     }
 
     pub const fn commit_no(&self) -> CommitNo {
