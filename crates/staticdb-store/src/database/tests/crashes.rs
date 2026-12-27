@@ -13,13 +13,26 @@ use crate::mover::choose;
 use crate::opening::{Opened, open_stores};
 use crate::router::{Map, lock};
 use staticdb_disk::testing::{
-    Answer, Change, NO_LIMIT, Objects, SMALL, Waiting, check_slots, objects, read, waiting,
+    Answer, Change, NO_LIMIT, Objects, SMALL, Waiting, check_readers, check_slots, objects, read,
+    waiting, with_cache,
 };
 use staticdb_disk::{OpenStore, Ticket, Transfer};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_joint::{JointHead, JointNo, Reply, Then, Wake};
-use staticdb_types::testing::Random;
-use staticdb_types::{DataType, HashRange, KeyHash};
+use staticdb_types::testing::{ODD_GROUP, Random, joined, odd_key};
+use staticdb_types::{DataType, HashRange, Key, KeyHash};
+
+/// How many keys the commits share.
+const KEYS: usize = 60;
+
+/// Some of them are not text, and some of those are in one group.
+fn key(number: usize) -> Key {
+    match number {
+        0..40 => Key::from(format!("key{number}").as_bytes()),
+        40..50 => odd_key(number - 40),
+        _ => joined(&[ODD_GROUP, &odd_key(number - 50)]),
+    }
+}
 
 /// What the caller of a commit was told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +69,8 @@ struct Stores {
     /// What everything has to be, not counting `commits`.
     objects: Objects,
     names: u64,
+    /// It decides how much they keep in their caches.
+    seed: u64,
 }
 
 fn source(disk: &FakeDisk) -> Source {
@@ -67,13 +82,13 @@ fn source(disk: &FakeDisk) -> Source {
     }
 }
 
-fn open(disks: &[FakeDisk], missing: Option<usize>) -> Result<Opened, Error> {
+fn open(disks: &[FakeDisk], missing: Option<usize>, seed: u64) -> Result<Opened, Error> {
     let there = disks
         .iter()
         .enumerate()
         .filter(|(at, _)| Some(*at) != missing);
     let sources = there.map(|(_, disk)| source(disk)).collect();
-    open_stores(sources, SMALL, true)
+    open_stores(sources, with_cache(SMALL, seed), true)
 }
 
 impl Stores {
@@ -81,7 +96,7 @@ impl Stores {
         let disks: Vec<_> = (0..count as u64)
             .map(|at| FakeDisk::new(seed + at))
             .collect();
-        let opened = open(&disks, None).unwrap();
+        let opened = open(&disks, None, seed).unwrap();
         let map = Map::new(
             opened.stores.iter().map(|(store, _)| store.territory()),
             true,
@@ -105,6 +120,7 @@ impl Stores {
             commits: Vec::new(),
             objects: Objects::new(),
             names: 0,
+            seed,
         }
     }
 
@@ -114,17 +130,17 @@ impl Stores {
     }
 
     /// Which disk this key is on.
-    fn place(&self, key: &str) -> Option<usize> {
+    fn place(&self, key: &[u8]) -> Option<usize> {
         let store = lock(&self.map).find(self.hash(key)).ok()?;
         Some(self.stores[store].0)
     }
 
-    fn hash(&self, key: &str) -> KeyHash {
+    fn hash(&self, key: &[u8]) -> KeyHash {
         self.stores[0].1.shared().hasher().hash(key)
     }
 
     /// Whether commits to this key have to wait.
-    fn is_closed(&self, key: &str) -> bool {
+    fn is_closed(&self, key: &[u8]) -> bool {
         let moving = self.moving.as_ref();
         moving.is_some_and(|(range, _)| range.contains(self.hash(key)))
     }
@@ -134,7 +150,7 @@ impl Stores {
         for _ in 0..500 {
             self.names += 1;
             let key = format!("mark{}", self.names);
-            if self.place(&key) == Some(at) && !self.is_closed(&key) {
+            if self.place(key.as_bytes()) == Some(at) && !self.is_closed(key.as_bytes()) {
                 return Some(key);
             }
         }
@@ -151,7 +167,7 @@ impl Stores {
         let places: Vec<_> = marks.iter().map(|(at, _)| *at).collect();
         let mut changes = Changes::new();
         for _ in 0..random.below(8) {
-            let key = format!("key{}", random.below(60));
+            let key = key(random.below(KEYS));
             let is_here = self.place(&key).is_some_and(|at| places.contains(&at));
             if !is_here || self.is_closed(&key) {
                 continue;
@@ -316,8 +332,21 @@ impl Stores {
                 self.start(&places, random);
             }
             self.work(there[random.below(there.len())], random);
+            if random.chance(3) {
+                self.check_readers();
+            }
             if self.disks.iter().any(FakeDisk::power_is_off) {
                 break;
+            }
+        }
+    }
+
+    /// Whatever has moved, been saved or failed so far, readers find what the stores have.
+    fn check_readers(&self) {
+        for (_, store) in &self.stores {
+            // Until everything is settled, readers do not see all of it, and some may be in doubt.
+            if !store.has_pending() && !store.shared().is_stopped() {
+                check_readers(store, (0..KEYS).map(key));
             }
         }
     }
@@ -379,7 +408,7 @@ impl Stores {
             let there: Vec<_> = commit
                 .marks
                 .iter()
-                .map(|(_, mark)| found.contains_key(mark))
+                .map(|(_, mark)| found.contains_key(mark.as_bytes()))
                 .collect();
             let is_there = there[0];
             assert!(
@@ -402,8 +431,10 @@ impl Stores {
         let wrong: Vec<_> = keys
             .filter(|key| found.get(*key) != self.objects.get(*key))
             .collect();
-        let missing = |key: &&String| !found.contains_key(*key);
-        let missing: Vec<_> = wrong.iter().copied().filter(missing).collect();
+        let name = |key: &&Key| key.escape_ascii().to_string();
+        let missing = wrong.iter().filter(|key| !found.contains_key(**key));
+        let missing: Vec<_> = missing.map(name).collect();
+        let wrong: Vec<_> = wrong.iter().map(name).collect();
         assert!(wrong.is_empty(), "{wrong:?}, missing: {missing:?}");
         unknown
     }
@@ -412,7 +443,7 @@ impl Stores {
     fn open_again(&mut self, disks: Vec<FakeDisk>, missing: Option<usize>) {
         self.stores.clear();
         self.queues.iter_mut().for_each(VecDeque::clear);
-        let opened = open(&disks, missing).unwrap();
+        let opened = open(&disks, missing, self.seed).unwrap();
         let shared = opened.stores.iter().map(|(store, _)| store.territory());
         let map = Map::new(shared, missing.is_none()).unwrap();
         self.map = Arc::new(Mutex::new(map));
@@ -436,14 +467,14 @@ impl Stores {
         let mut unsure = HashSet::new();
         for commit in &self.commits {
             // By now, a mark can be in another store, or in doubt because its range was moving.
-            let marks = commit.marks.iter().map(|(_, mark)| mark);
+            let marks = commit.marks.iter().map(|(_, mark)| mark.as_bytes());
             let there = marks.filter_map(|mark| Some(self.read(self.place(mark)?, mark)));
             let there: Vec<_> = there.collect();
             let certain = there.iter().flatten().map(Option::is_some);
             let certain: Vec<_> = certain.collect();
             assert!(certain.iter().all(|other| *other == certain[0]));
             in_doubt += usize::from(certain.len() < there.len());
-            let keys = commit.changes.iter().map(|(key, _)| key.to_owned());
+            let keys = commit.changes.iter().map(|(key, _)| Key::from(key));
             match certain.first() {
                 None => unsure.extend(keys),
                 Some(true) => {
@@ -456,12 +487,14 @@ impl Stores {
                 Some(false) => assert_ne!(commit.told, Told::Saved),
             }
         }
-        for number in 0..60 {
-            let key = format!("key{number}");
+        for key in (0..KEYS).map(key) {
             let Some(at) = self.place(&key) else { continue };
             match self.read(at, &key) {
                 Ok(_) if unsure.contains(&key) => {}
-                Ok(found) => assert!(found.as_ref() == newest.get(&key), "{key}"),
+                Ok(found) => {
+                    let is_right = found.as_ref() == newest.get(&key);
+                    assert!(is_right, "{}", key.escape_ascii());
+                }
                 Err(Error::Unavailable) => {
                     // Then nothing can be written there either.
                     let (_, store) = self.stores.iter().find(|(disk, _)| *disk == at).unwrap();
@@ -474,7 +507,7 @@ impl Stores {
     }
 
     /// Reads the way a program does.
-    fn read(&self, at: usize, key: &str) -> Result<Option<Object>, Error> {
+    fn read(&self, at: usize, key: &[u8]) -> Result<Option<Object>, Error> {
         let (_, store) = self.stores.iter().find(|(disk, _)| *disk == at).unwrap();
         let shared = store.shared();
         let mut file = shared.open_file().unwrap();
@@ -506,7 +539,7 @@ fn apply(objects: &mut Objects, changes: &Changes) {
     for (key, change) in changes.iter() {
         match change {
             Change::Set(object) => {
-                objects.insert(key.to_owned(), object.clone());
+                objects.insert(Key::from(key), object.clone());
             }
             Change::Delete => {
                 objects.remove(key);

@@ -109,7 +109,8 @@ async fn values_of_every_size_come_back() {
     let exact = expected.iter().filter(|(_, bytes)| bytes.len() == PART);
     let count = 2 * large.count() + exact.count();
     assert_eq!(store.status().large_values, count);
-    assert_eq!(store.shared.unknown_slots(), 0);
+    // A table may just be saved in the background.
+    wait_for("free slots", || store.shared.unknown_slots() == 0).await;
     store.close().await;
 
     let store = start(&disk.after_power_cut(1), SMALL).await.unwrap();

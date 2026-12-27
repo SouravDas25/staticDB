@@ -120,7 +120,11 @@ impl Database {
         // It reads much from the disks, so it needs a thread of its own.
         let open = move || {
             let open = || {
-                let opened = open_stores(sources, settings.disk, options.without_missing)?;
+                let disk = staticdb_disk::Settings {
+                    cache: options.cache_memory,
+                    ..settings.disk
+                };
+                let opened = open_stores(sources, disk, options.without_missing)?;
                 let router = Arc::new(Router::start(opened, &options)?);
                 // Without all stores, nothing can move, and with only one, there is nowhere to
                 // move to.
@@ -200,12 +204,12 @@ impl Database {
     /// * [`Error::Unavailable`]: a folder is missing, or the database has to be opened again.
     pub async fn upload(
         &self,
-        key: &str,
+        key: impl AsRef<[u8]>,
         input: impl AsyncRead,
         size: Option<u64>,
     ) -> Result<Upload, Error> {
         let router = &self.router;
-        let store = router.store_of(key)?;
+        let store = router.store_of(key.as_ref())?;
         if size.is_some_and(|size| size > router.largest_value()) {
             return Err(VALUE_TOO_LARGE);
         }
@@ -214,7 +218,8 @@ impl Database {
         router.count_refused(store.upload(input, size, router.largest_value()).await)
     }
 
-    /// The object of this key, or `None` if there is none. It never waits for commits.
+    /// The object of this key, or `None` if there is none. It never waits for commits. The key
+    /// can be text or any other bytes.
     ///
     /// The whole value is read into memory. See [`Database::get_stream`] for large ones.
     ///
@@ -226,7 +231,11 @@ impl Database {
     /// * [`Error::Unavailable`]: the folder that has the key is missing, or nobody can tell
     ///   whether its last change was saved.
     /// * [`Error::Io`]: the disk could not be read.
-    pub async fn get(&self, key: &str) -> Result<Option<Object>, Error> {
+    pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Object>, Error> {
+        self.find(key.as_ref()).await
+    }
+
+    async fn find(&self, key: &[u8]) -> Result<Option<Object>, Error> {
         let mut route = self.router.route(key)?;
         loop {
             let store = self.router.next_store(&mut route)?;
@@ -247,7 +256,11 @@ impl Database {
     /// # Errors
     ///
     /// The same as for [`Database::get`].
-    pub async fn get_stream(&self, key: &str) -> Result<Option<ValueStream>, Error> {
+    pub async fn get_stream(&self, key: impl AsRef<[u8]>) -> Result<Option<ValueStream>, Error> {
+        self.find_stream(key.as_ref()).await
+    }
+
+    async fn find_stream(&self, key: &[u8]) -> Result<Option<ValueStream>, Error> {
         let mut route = self.router.route(key)?;
         loop {
             let store = self.router.next_store(&mut route)?;

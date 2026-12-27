@@ -381,7 +381,7 @@ mod tests {
     use staticdb_files::fake::{FakeDisk, Fault};
     use staticdb_files::testing::{SLOT_DATA, place_info};
     use staticdb_types::HashRange;
-    use staticdb_types::testing::Random;
+    use staticdb_types::testing::{Random, odd_key};
 
     fn table(random: &mut Random) -> TableInfo {
         let slots: Vec<_> = (0..=random.below(3))
@@ -414,10 +414,10 @@ mod tests {
     }
 
     fn bound(random: &mut Random) -> Bound {
-        let key = random.chance(30).then(|| "k".repeat(1 + random.below(20)));
+        let key = random.chance(30).then(|| odd_key(random.below(500)));
         Bound {
             hash: KeyHash(random.next()),
-            key: key.map(Into::into),
+            key,
         }
     }
 
@@ -506,7 +506,7 @@ mod tests {
                 level: 2,
                 start: Bound {
                     hash: KeyHash(6),
-                    key: Some("abc".into()),
+                    key: Some((*b"abc").into()),
                 },
                 // 40 blocks, the last one with 36 bytes.
                 place: place_info(OwnerId(7), 159_156, &[(3, 2), (9, 1)]),

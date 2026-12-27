@@ -1,6 +1,8 @@
 //! Crash, damage and random tests. They all run on the test disk, on one thread, and
 //! print a seed or step that repeats a failure exactly.
 
+mod cached;
+
 use super::commits::*;
 use super::shared::*;
 use super::testing::*;
@@ -19,15 +21,16 @@ use crate::table::{Builder, Entry, UnflushedTable};
 use crate::wal;
 use staticdb_files::Disk;
 use staticdb_joint::{Joint, JointHead, JointNo};
-use staticdb_types::{CommitNo, DataType, Error, HashRange, KeyHash, Object, Ranges};
+use staticdb_types::{CommitNo, DataType, Error, HashRange, Key, KeyHash, MAX_KEY, Object, Ranges};
 
 use crate::entries::write_commits;
 use crate::table::TableInfo;
+use crate::transfer::Transfer;
 use crate::wal::Recovery;
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::slots_in_use;
 use staticdb_files::{GROUP_HEAD, HEADER, Place, Room, Writing, write_group};
-use staticdb_types::testing::Random;
+use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, joined, odd_key};
 
 const FIRST_WAL: &str = "wal/000001.wal";
 /// Everything stays in one memory table.
@@ -82,17 +85,20 @@ fn wal_files(disk: &FakeDisk) -> Vec<String> {
     disk.list(wal::FOLDER).unwrap()
 }
 
-fn set(key: &str, value: &[u8]) -> Changes {
+fn set(key: impl AsRef<[u8]>, value: &[u8]) -> Changes {
     let mut changes = Changes::new();
     changes.set(key, value, DataType::Block).unwrap();
     changes
 }
 
-/// The names of all keys that [`random_changes`] uses. Some are in groups.
-fn random_key(number: usize) -> String {
+/// All keys that [`random_changes`] uses. Some are in groups, and some are not text.
+fn random_key(number: usize) -> Key {
     match number {
-        0..12 => format!("{{group{}}}key{}", number / 4, number % 4),
-        _ => format!("key{number}"),
+        0..8 => Key::from(format!("{{group{}}}key{}", number / 4, number % 4).as_bytes()),
+        // Two of them are the start of the other two.
+        8..12 => joined(&[ODD_GROUP, &odd_key([0, 1, 6, 7][number - 8])]),
+        12..20 => odd_key(number - 12),
+        _ => Key::from(format!("key{number}").as_bytes()),
     }
 }
 
@@ -131,7 +137,7 @@ fn after(objects: &Objects, group: &[Changes]) -> Objects {
     let mut objects = objects.clone();
     for (key, change) in group.iter().flat_map(Changes::iter) {
         match change {
-            KeyChange::Set(object) => objects.insert(key.to_owned(), object.clone()),
+            KeyChange::Set(object) => objects.insert(Key::from(key), object.clone()),
             KeyChange::Delete => objects.remove(key),
             KeyChange::SetLarge(..) => panic!("it is only used before the commit"),
         };
@@ -141,16 +147,32 @@ fn after(objects: &Objects, group: &[Changes]) -> Objects {
 
 /// Reads the way a program does, and compares every key that ever existed.
 fn check_reads(store: &Store, expected: &Objects) {
+    let missing = [
+        &b"{group1}key4"[..],
+        b"missing",
+        b"{\xFE\0}",
+        b"\0\xFF",
+        b"\xFF\xFF",
+    ];
+    let missing = missing.map(Key::from);
+    check_keys(
+        store,
+        (0..RANDOM_KEYS).map(random_key).chain(missing),
+        expected,
+    );
+}
+
+fn check_keys(store: &Store, keys: impl IntoIterator<Item = Key>, expected: &Objects) {
     let shared = store.shared();
     let mut file = shared.open_file().unwrap();
-    let missing = ["{group1}key4", "missing"].map(str::to_owned);
-    for key in (0..RANDOM_KEYS).map(random_key).chain(missing) {
+    for key in keys {
         let value = match shared.get(&key).unwrap() {
             Answer::Known(value) => value,
             Answer::OnDisk(search) => shared.search(&search, &mut file).unwrap(),
         };
         let object = here(value).map(|value| read(value, &mut file));
-        assert_eq!(object.as_ref(), expected.get(&key), "{key}");
+        let expected = expected.get(&key);
+        assert_eq!(object.as_ref(), expected, "{}", key.escape_ascii());
     }
 }
 
@@ -169,6 +191,7 @@ fn here(found: Found) -> Option<Value> {
 fn live(seed: u64) -> [u64; 8] {
     let mut random = Random(seed);
     let mut disk = FakeDisk::new(seed);
+    let settings = with_cache(SMALL, seed);
     let mut possible = vec![Objects::new()];
     let [mut saved, mut not_saved, mut unknown, mut failed_opens] = [0; 4];
     let [mut saved_tables, mut failed_tables] = [0; 2];
@@ -182,7 +205,7 @@ fn live(seed: u64) -> [u64; 8] {
             6 => Fault::Forget(step),
             _ => Fault::Broken(step),
         });
-        match open(&disk, SMALL) {
+        match open(&disk, settings) {
             Ok((mut store, _)) => {
                 let mut now = objects(&store);
                 assert!(possible.contains(&now), "a commit was lost or invented");
@@ -192,6 +215,8 @@ fn live(seed: u64) -> [u64; 8] {
                 // Uploads that never end, and readers of values that are replaced meanwhile.
                 let mut uploads: Vec<Writing> = Vec::new();
                 let mut reading: Vec<(Arc<Place>, Vec<u8>)> = Vec::new();
+                // Reads that take long, with every value that their key had since they began.
+                let mut slow: Vec<(Search, Vec<Option<Object>>)> = Vec::new();
                 for _ in 0..random.below(20) {
                     if random.chance(15) {
                         let size = random.chance(50).then(|| 1 + random.below(200_000) as u64);
@@ -211,10 +236,25 @@ fn live(seed: u64) -> [u64; 8] {
                     }
                     if random.chance(20) {
                         uploads.clear();
+                        // They hold on to tables that may be merged by now.
+                        slow.clear();
                         for (value, bytes) in reading.drain(..) {
                             assert_eq!(read_large(&value, &mut file), bytes);
                         }
                         check_slots(&store);
+                    }
+                    if random.chance(30) {
+                        let key = random_key(random.below(RANDOM_KEYS));
+                        if let Answer::OnDisk(search) = store.shared().get(&key).unwrap() {
+                            slow.push((search, vec![now.get(&key).cloned()]));
+                        }
+                    }
+                    if !slow.is_empty() && random.chance(30) {
+                        let (search, values) = slow.swap_remove(random.below(slow.len()));
+                        let found = store.shared().search(&search, &mut file).unwrap();
+                        let object = here(found).map(|value| read(value, &mut file));
+                        assert!(values.contains(&object), "{}", search.key.escape_ascii());
+                        assert_eq!(objects(&store), now);
                     }
                     // Usually a full table is saved some time before it has to be.
                     if store.shared().has_full_table() && random.chance(30) {
@@ -239,6 +279,9 @@ fn live(seed: u64) -> [u64; 8] {
                         Ok(_) => {
                             now = next;
                             possible = vec![now.clone()];
+                            for (search, values) in &mut slow {
+                                values.push(now.get(&search.key).cloned());
+                            }
                             saved += 1;
                         }
                         Err(Error::NotSaved(_)) => not_saved += 1,
@@ -249,7 +292,8 @@ fn live(seed: u64) -> [u64; 8] {
                         Err(Error::Unavailable) => assert!(store.is_stopped()),
                         Err(error) => panic!("{error}"),
                     }
-                    if uploads.is_empty() && reading.is_empty() && !store.is_stopped() {
+                    let holds_nothing = uploads.is_empty() && reading.is_empty() && slow.is_empty();
+                    if holds_nothing && !store.is_stopped() {
                         check_slots(&store);
                     }
                     assert_eq!(objects(&store), now);
@@ -445,7 +489,7 @@ fn missing_and_repeated_groups_are_noticed() {
     let (mut store, _) = open(&disk, LARGE).unwrap();
     let mut ends = vec![HEADER];
     for i in 0..3 {
-        store.commit(&[set(&format!("key{i}"), b"1")]).unwrap();
+        store.commit(&[set(format!("key{i}"), b"1")]).unwrap();
         ends.push(disk.read(FIRST_WAL).len());
     }
     let bytes = disk.read(FIRST_WAL);
@@ -732,7 +776,7 @@ fn before_merging() -> (FakeDisk, Objects) {
             let value = vec![round; 1700];
             changes.set(&key, value, DataType::Block).unwrap();
         }
-        changes.delete(&format!("key{round}")).unwrap();
+        changes.delete(format!("key{round}")).unwrap();
         commit(&mut store, &[changes]).unwrap();
         if round < 14 {
             merge_all(&store, false);
@@ -821,22 +865,22 @@ fn a_failed_merge_changes_nothing() {
 #[test]
 fn a_value_that_was_just_replaced_is_looked_up_again() {
     let disk = FakeDisk::new(1);
-    let (mut store, _) = open(&disk, SMALL).unwrap();
+    let settings = Settings { cache: 0, ..SMALL };
+    let (mut store, _) = open(&disk, settings).unwrap();
     let shared = Arc::clone(store.shared());
     let mut file = shared.open_file().unwrap();
     commit(&mut store, &[set("key", &[1; 50_000])]).unwrap();
     store.save_early().unwrap();
     shared.save_full_table().unwrap();
     // The table is opened again, so that its filter is not in memory yet.
-    let (layers, limit) = shared.now();
-    let Ok(Answer::OnDisk(search)) = shared.look("key", layers, limit) else {
+    let Ok(Answer::OnDisk(search)) = shared.look(b"key", shared.view()) else {
         panic!("it is in a sorted table");
     };
     let old = shared.find(&search, &mut file).unwrap();
-    assert!(shared.resolve("key", old.clone()).is_some());
+    assert!(shared.resolve(b"key", old.clone()).is_some());
 
     commit(&mut store, &[set("key", &[2; 50_000])]).unwrap();
-    assert!(shared.resolve("key", old.clone()).is_none());
+    assert!(shared.resolve(b"key", old.clone()).is_none());
     let Found::Here(Some(value)) = shared.search(&search, &mut file).unwrap() else {
         panic!("it has a new value");
     };
@@ -845,7 +889,7 @@ fn a_value_that_was_just_replaced_is_looked_up_again() {
     let mut delete = Changes::new();
     delete.delete("key").unwrap();
     commit(&mut store, &[delete]).unwrap();
-    assert!(shared.resolve("key", old).is_none());
+    assert!(shared.resolve(b"key", old).is_none());
     let found = shared.search(&search, &mut file).unwrap();
     assert!(matches!(found, Found::Here(None)));
 }
@@ -853,20 +897,24 @@ fn a_value_that_was_just_replaced_is_looked_up_again() {
 /// The lists of a store can only disagree after damage. Reading has to end even then.
 #[test]
 fn a_large_value_that_is_not_listed_is_damage() {
+    (0..3).for_each(|seed| unlisted_value_is_damage(with_cache(SMALL, seed)));
+}
+
+fn unlisted_value_is_damage(settings: Settings) {
     let disk = FakeDisk::new(1);
-    let (mut store, _) = open(&disk, SMALL).unwrap();
+    let (mut store, _) = open(&disk, settings).unwrap();
     commit(&mut store, &[set("large", &[1; 50_000]), set("a", b"1")]).unwrap();
     let is_damaged = |store: &Store| {
         let mut file = store.shared().open_file().unwrap();
-        let result = match store.shared().get("large") {
+        let result = match store.shared().get(b"large") {
             Ok(Answer::OnDisk(search)) => store.shared().search(&search, &mut file).map(drop),
             result => result.map(drop),
         };
         matches!(result, Err(Error::Damaged { .. }))
     };
     assert!(!is_damaged(&store));
-    let id = store.shared().hasher.id("large");
-    let hash = store.shared().hasher.hash("large");
+    let id = store.shared().hasher.id(b"large");
+    let hash = store.shared().hasher.hash(b"large");
     let value = store.shared().large.write().unwrap().set(id, hash, None);
     assert!(is_damaged(&store));
     // The same once it is in a sorted table.
@@ -931,7 +979,7 @@ fn values_are_never_taken_for_commits() {
     let before = objects(&store);
     store.commit(&[changes]).unwrap();
     let complete = objects(&store);
-    assert_eq!(complete["own"].bytes[..], own);
+    assert_eq!(complete[&b"own"[..]].bytes[..], own);
 
     let bytes = disk.read(FIRST_WAL);
     for cut in own.len()..=bytes.len() {
@@ -979,10 +1027,14 @@ fn a_commit_that_was_not_saved_never_comes_back() {
 /// Readers never see a commit half done, also while tables are saved.
 #[test]
 fn readers_see_whole_commits() {
+    (0..3).for_each(|seed| check_whole_commits(with_cache(SMALL, seed)));
+}
+
+fn check_whole_commits(settings: Settings) {
     let disk = FakeDisk::new(1);
     let settings = Settings {
         memory_table: 500_000,
-        ..SMALL
+        ..settings
     };
     let (mut store, _) = open(&disk, settings).unwrap();
     let keys: Vec<_> = (0..1000).map(|i| format!("key{i}")).collect();
@@ -1013,10 +1065,10 @@ fn readers_see_whole_commits() {
                 scope.spawn(move || {
                     let mut file = shared.open_file().unwrap();
                     while !done.load(Ordering::Relaxed) {
-                        let (layers, limit) = shared.now();
+                        let view = shared.view();
+                        let limit = view.limit;
                         let mut read = |key: &String| {
-                            let layers = Arc::clone(&layers);
-                            let stored = match shared.look(key, layers, limit).unwrap() {
+                            let stored = match shared.look(key.as_bytes(), view.clone()).unwrap() {
                                 Answer::Known(Found::Here(stored)) => stored,
                                 Answer::Known(Found::Elsewhere) => panic!("there is no other"),
                                 Answer::OnDisk(search) => shared.find(&search, &mut file).unwrap(),
@@ -1081,10 +1133,14 @@ fn merge_tables_until(done: &AtomicBool, shared: &Shared) {
 /// one may be in their sorted tables. Commits that are just being saved must not vanish.
 #[test]
 fn layers_and_commits_always_fit_together() {
+    (0..3).for_each(|seed| check_layers_and_commits(with_cache(SMALL, seed)));
+}
+
+fn check_layers_and_commits(settings: Settings) {
     let disk = FakeDisk::new(1);
     let settings = Settings {
         memory_table: 1,
-        ..SMALL
+        ..settings
     };
     let (mut store, _) = open(&disk, settings).unwrap();
     let commit = |store: &mut Store, number: u64| {
@@ -1106,9 +1162,11 @@ fn layers_and_commits_always_fit_together() {
             scope.spawn(move || {
                 let mut file = shared.open_file().unwrap();
                 while !done.load(Ordering::Relaxed) {
-                    let (layers, limit) = shared.now();
+                    let view = shared.view();
+                    let limit = view.limit;
                     let mut read = |key: &str| {
-                        let stored = match shared.look(key, Arc::clone(&layers), limit).unwrap() {
+                        let found = shared.look(key.as_bytes(), view.clone());
+                        let stored = match found.unwrap() {
                             Answer::Known(Found::Here(stored)) => stored,
                             Answer::Known(Found::Elsewhere) => panic!("there is no other"),
                             Answer::OnDisk(search) => shared.find(&search, &mut file).unwrap(),
@@ -1194,10 +1252,99 @@ fn save_all(store: &mut Store) -> Result<(), Error> {
 /// Only the changes to keys that the store has.
 fn own_changes(store: &Store, random: &mut Random) -> Changes {
     let territory = store.shared().territory();
-    let is_elsewhere = |key: &str| !territory.own.contains(store.shared().hasher.hash(key));
+    let is_elsewhere = |key: &[u8]| !territory.own.contains(store.shared().hasher.hash(key));
     let parts = random_changes(random).split(|key| usize::from(is_elsewhere(key)));
     let own = parts.into_iter().find(|(part, _)| *part == 0);
     own.map(|(_, changes)| changes).unwrap_or_default()
+}
+
+/// Keys that are not text come back from everywhere: from memory, the WAL, new and merged
+/// tables, the manifest and another store. Some of them have large values.
+#[test]
+fn any_bytes_can_be_a_key() {
+    for seed in 0..3 {
+        any_bytes_come_back(with_cache(LARGE, seed), with_cache(SMALL, seed));
+    }
+}
+
+fn any_bytes_come_back(large: Settings, small: Settings) {
+    let keys = all_kinds_of_keys();
+    let mut random = Random(1);
+    let check = |store: &Store, expected: &Objects| {
+        assert!(objects(store) == *expected);
+        let missing = keys.iter().map(|key| joined(&[key, b"?"]));
+        check_keys(store, keys.iter().cloned().chain(missing), expected);
+        check_slots(store);
+    };
+    let mut expected = Objects::new();
+    let mut set_all = |store: &mut Store, keys: &[Key], expected: &mut Objects| {
+        let mut changes = Changes::new();
+        for key in keys {
+            let is_large = random.chance(10) || key.len() == MAX_KEY;
+            let value = random.bytes(if is_large { 9000 } else { 200 });
+            changes.set(key, value, DataType::Block).unwrap();
+        }
+        *expected = after(expected, std::slice::from_ref(&changes));
+        commit(store, &[changes]).unwrap();
+    };
+
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, large).unwrap();
+    for keys in keys.chunks(50) {
+        set_all(&mut store, keys, &mut expected);
+    }
+    assert!(tables(&store) == 0 && store.shared().large_values() > 10);
+    check(&store, &expected);
+    // Now all of them come from the WAL.
+    let disk = disk.after_power_cut(1);
+    let (mut store, recovery) = open(&disk, small).unwrap();
+    assert_eq!(recovery.commits, keys.len().div_ceil(50) as u64);
+    check(&store, &expected);
+    save_all(&mut store).unwrap();
+    check(&store, &expected);
+
+    let mut changes = Changes::new();
+    for key in keys.iter().step_by(3) {
+        changes.delete(key).unwrap();
+    }
+    expected = after(&expected, std::slice::from_ref(&changes));
+    commit(&mut store, &[changes]).unwrap();
+    save_all(&mut store).unwrap();
+    merge_all(&store, true);
+    check(&store, &expected);
+    // The group is in several tables, so the manifest has the keys that they start with.
+    let tables = infos(&store);
+    let starts = tables.iter().filter_map(|table| table.start.key.as_ref());
+    assert!(starts.filter(|key| key.starts_with(ODD_GROUP)).count() > 5);
+    let disk = disk.after_power_cut(1);
+    let (mut store, _) = open(&disk, small).unwrap();
+    assert_eq!(infos(&store), tables);
+    check(&store, &expected);
+
+    // Some are only in memory when they move. The other store hashes them in the same way, and
+    // has to be without keys to get them.
+    set_all(&mut store, &keys[100..400], &mut expected);
+    let other = FakeDisk::new(2);
+    drop(open(&other, small).unwrap());
+    other.overwrite(STORE, &disk.read(STORE));
+    let (mut new, _) = open(&other, small).unwrap();
+    hand_over(&mut new, Handover::Give(HashRange::ALL)).unwrap();
+    save_all(&mut new).unwrap();
+    merge_all(&new, false);
+    let mut transfer = Transfer::new(store.shared(), new.shared()).unwrap();
+    let prepared = transfer.prepare(HashRange::ALL, u64::MAX, u64::MAX);
+    assert_eq!(prepared.unwrap().0, HashRange::ALL);
+    let [give, take] = transfer.copy(HashRange::ALL).unwrap();
+    hand_over(&mut store, give.handover().unwrap().clone()).unwrap();
+    hand_over(&mut new, take.handover().unwrap().clone()).unwrap();
+    assert!(objects(&store).is_empty());
+    check(&new, &expected);
+    drop((take, new));
+    let (mut new, _) = open(&other.after_power_cut(1), small).unwrap();
+    check(&new, &expected);
+    save_all(&mut new).unwrap();
+    merge_all(&new, true);
+    check(&new, &expected);
 }
 
 /// Half of all keys.
@@ -1235,7 +1382,8 @@ fn check_ranges(store: &Store) {
             let hash = shared.hasher.hash(&key);
             let mut given = borders.territory.given.iter();
             let is_listed = given.any(|(range, _)| range.contains(hash));
-            assert!(borders.territory.own.contains(hash) || is_listed, "{key}");
+            let is_known = borders.territory.own.contains(hash) || is_listed;
+            assert!(is_known, "{}", key.escape_ascii());
         }
     }
 }
@@ -1341,8 +1489,8 @@ fn faults_while_a_range_goes_away_and_comes_back() {
             outcomes[3 + usize::from(is_given)] += 1;
             if is_given {
                 // Old values do not come back together with the range.
-                let keys = (0..).map(|number| format!("new{number}"));
-                let is_inside = |key: &String| HALF.contains(store.shared().hasher.hash(key));
+                let keys = (0..).map(|number| Key::from(format!("new{number}").as_bytes()));
+                let is_inside = |key: &Key| HALF.contains(store.shared().hasher.hash(key));
                 let object = Object {
                     data_type: DataType::Block,
                     bytes: b"1"[..].into(),
@@ -1393,7 +1541,7 @@ fn ranges_are_forgotten_one_after_another() {
     let disk = FakeDisk::new(1);
     let (mut store, _) = open(&disk, SMALL).unwrap();
     for number in 0..RANDOM_KEYS {
-        commit(&mut store, &[set(&random_key(number), &[1; 900])]).unwrap();
+        commit(&mut store, &[set(random_key(number), &[1; 900])]).unwrap();
         merge_all(&store, false);
     }
     let all = objects(&store);
@@ -1451,7 +1599,7 @@ fn cleaning_waits_until_it_is_switched_on() {
     let disk = FakeDisk::new(1);
     let (mut store, _) = open(&disk, SMALL).unwrap();
     for number in 0..RANDOM_KEYS {
-        commit(&mut store, &[set(&random_key(number), &[1; 900])]).unwrap();
+        commit(&mut store, &[set(random_key(number), &[1; 900])]).unwrap();
         merge_all(&store, false);
     }
     save_all(&mut store).unwrap();
@@ -1483,7 +1631,7 @@ async fn a_running_store_forgets_ranges_by_itself() {
     let disk = FakeDisk::new(1);
     let (mut store, recovery) = open(&disk, SMALL).unwrap();
     for number in 0..RANDOM_KEYS {
-        commit(&mut store, &[set(&random_key(number), &[1; 900])]).unwrap();
+        commit(&mut store, &[set(random_key(number), &[1; 900])]).unwrap();
     }
     hand_over(&mut store, Handover::Give(quarter(1))).unwrap();
     assert_eq!(store.shared().territory().given.len(), 1);
@@ -1502,6 +1650,10 @@ async fn a_running_store_forgets_ranges_by_itself() {
 /// What has just come must never look like something that was given away.
 #[test]
 fn ranges_move_while_tables_are_saved_and_merged() {
+    (0..3).for_each(|seed| check_moving_ranges(with_cache(SMALL, seed)));
+}
+
+fn check_moving_ranges(settings: Settings) {
     let disk = FakeDisk::new(1);
     let settings = Settings {
         memory_table: 100_000,
@@ -1509,13 +1661,13 @@ fn ranges_move_while_tables_are_saved_and_merged() {
             new_tables: 1,
             ..SMALL.merging
         },
-        ..SMALL
+        ..settings
     };
     let (mut store, _) = open(&disk, settings).unwrap();
     let shared = Arc::clone(store.shared());
-    let keys: Vec<_> = (0..40).map(|number| format!("key{number}")).collect();
+    let keys: Vec<_> = (0..40).map(odd_key).collect();
     let values = |range: HashRange, number: u32| -> Objects {
-        let inside = |key: &&String| range.contains(shared.hasher.hash(key));
+        let inside = |key: &&Key| range.contains(shared.hasher.hash(key));
         let object = Object {
             data_type: DataType::Block,
             bytes: number.to_le_bytes()[..].into(),
@@ -1580,8 +1732,10 @@ fn ranges_move_while_tables_are_saved_and_merged() {
                 let is_here = territory.own.contains(shared.hasher.hash(key));
                 assert_eq!(matches!(found, Found::Here(_)), is_here);
                 if is_here {
+                    let expected = expected.get(key);
                     let object = here(found).map(|value| read(value, &mut file));
-                    assert_eq!(object.as_ref(), expected.get(key), "{key}, round {number}");
+                    let key = key.escape_ascii();
+                    assert_eq!(object.as_ref(), expected, "{key}, round {number}");
                 }
             }
             if taken == 1000 {

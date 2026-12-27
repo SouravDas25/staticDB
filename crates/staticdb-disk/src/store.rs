@@ -6,7 +6,8 @@
 //!
 //! New changes are in a memory table. When it is full, a new one is started, and the full
 //! one is saved as a sorted table. Sorted tables are merged into levels in the background.
-//! A read looks through all of them, newest first.
+//! A read looks through all of them, newest first. What was read or saved lately is also in a
+//! cache, so that most reads do not need the disk.
 //!
 //! Large values are written to a place of their own before the commit. The store knows the
 //! current one of every key, so its room is free again as soon as a commit replaces it.
@@ -38,6 +39,9 @@ pub use shared::{Answer, Found, Shared, Value};
 pub struct Settings {
     /// A memory table is full when it takes this many bytes.
     pub memory_table: usize,
+    /// The most memory for objects that are in sorted tables. With 0, none are kept. Memory tables
+    /// do not count.
+    pub cache: usize,
     /// The most memory for the indexes and filters of sorted tables.
     pub heads: usize,
     /// The fewest bytes that the page file grows by at once.
@@ -55,6 +59,7 @@ pub struct Settings {
 impl Settings {
     pub const NORMAL: Self = Self {
         memory_table: 128 << 20,
+        cache: 256 << 20,
         heads: 512 << 20,
         growth: 64 << 20,
         manifest: 1 << 20,

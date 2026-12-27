@@ -5,6 +5,12 @@ use std::sync::Arc;
 
 use crate::error::Error;
 
+/// A key that belongs to whoever has it. Everybody else uses `&[u8]`.
+///
+/// Only this line says what it is made of. It is always made from a slice, so it takes no more
+/// memory than its length says.
+pub type Key = Vec<u8>;
+
 /// The longest key, in bytes.
 pub const MAX_KEY: usize = u16::MAX as usize;
 /// The longest name of a data type.
@@ -75,7 +81,7 @@ pub struct CommitNo(pub u64);
 
 /// Whether this can be a key.
 #[doc(hidden)]
-pub fn check_key(key: &str) -> Result<(), Error> {
+pub fn check_key(key: &[u8]) -> Result<(), Error> {
     if key.is_empty() {
         return Err(Error::Invalid("a key cannot be empty"));
     }
@@ -88,6 +94,16 @@ pub fn check_key(key: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_bytes_can_be_a_key() {
+        for key in crate::testing::all_kinds_of_keys() {
+            assert!(check_key(&key).is_ok());
+        }
+        assert!(matches!(check_key(b""), Err(Error::Invalid(_))));
+        let too_long = vec![0xFF; MAX_KEY + 1];
+        assert!(matches!(check_key(&too_long), Err(Error::TooLarge(_))));
+    }
 
     #[test]
     fn labels_are_checked() {

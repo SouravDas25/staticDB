@@ -1,6 +1,6 @@
 //! Finds the block in which an object starts.
 
-use staticdb_types::{Input, KeyHash, Problem, write_short};
+use staticdb_types::{Input, Key, KeyHash, Problem, write_short};
 
 /// One entry for each block in which an object starts, about the first such object.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -11,13 +11,13 @@ pub struct Index {
     blocks: Vec<u32>,
     /// The keys of some of those objects, each with its entry's number. A key is needed
     /// only if the object before it has the same hash, as in a large key group.
-    keys: Vec<(u32, Box<str>)>,
+    keys: Vec<(u32, Key)>,
 }
 
 impl Index {
     /// Adds the first object of a block. Its key is needed if the object before it has
     /// the same hash.
-    pub fn add(&mut self, block: u32, hash: KeyHash, key: Option<&str>) {
+    pub fn add(&mut self, block: u32, hash: KeyHash, key: Option<&[u8]>) {
         let entry = u32::try_from(self.hashes.len()).expect("there are fewer than 2^32 blocks");
         if self.blocks.is_empty() && block != entry {
             self.blocks = (0..entry).collect();
@@ -32,7 +32,7 @@ impl Index {
     }
 
     /// The only block in which this key can start, or `None` if it is not in the table.
-    pub fn find(&self, hash: KeyHash, key: &str) -> Option<u32> {
+    pub fn find(&self, hash: KeyHash, key: &[u8]) -> Option<u32> {
         // The last entry that does not come after the key.
         let same = self.hashes.partition_point(|&first| first < hash);
         let later = self.hashes.partition_point(|&first| first <= hash);
@@ -75,7 +75,7 @@ impl Index {
             out.extend_from_slice(&hash.0.to_le_bytes());
             if let Some((_, key)) = key {
                 write_short(out, key.len() as u64);
-                out.extend_from_slice(key.as_bytes());
+                out.extend_from_slice(key);
             }
             last = Some(block);
         }
@@ -101,8 +101,7 @@ impl Index {
             let key = if skipped & 1 == 1 {
                 let length = input.short().ok_or(SHORT)?;
                 let length = usize::try_from(length).map_err(|_| SHORT)?;
-                let key = str::from_utf8(input.take(length).ok_or(SHORT)?);
-                Some(key.map_err(|_| "a key is not UTF-8")?)
+                Some(input.take(length).ok_or(SHORT)?)
             } else {
                 None
             };
@@ -119,7 +118,7 @@ impl Index {
     pub fn memory(&self) -> usize {
         self.hashes.capacity() * size_of::<KeyHash>()
             + self.blocks.capacity() * size_of::<u32>()
-            + self.keys.capacity() * size_of::<(u32, Box<str>)>()
+            + self.keys.capacity() * size_of::<(u32, Key)>()
             + self.keys.iter().map(|(_, key)| key.len()).sum::<usize>()
     }
 }
@@ -127,7 +126,7 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use staticdb_types::testing::Random;
+    use staticdb_types::testing::{Random, odd_key};
 
     fn read(bytes: &[u8], blocks: u32) -> Result<Index, Problem> {
         let mut input = Input(bytes);
@@ -139,6 +138,10 @@ mod tests {
     /// Checks every key, also missing ones, against a list of what starts where.
     #[test]
     fn it_finds_the_right_block() {
+        let key = |number: usize| match number % 4 {
+            0 => odd_key(number),
+            _ => Key::from(format!("{number:02}").as_bytes()),
+        };
         for seed in 0..2000 {
             let mut random = Random(seed);
             // Few hashes and keys, so that many are the same.
@@ -146,14 +149,14 @@ mod tests {
             let mut objects: Vec<_> = (0..random.below(40))
                 .map(|_| {
                     let hash = KeyHash(random.below(hashes) as u64 * 2 + 1);
-                    (hash, format!("{:02}", random.below(50) * 2))
+                    (hash, key(random.below(50) * 2))
                 })
                 .collect();
             objects.sort();
             objects.dedup();
             let (mut index, mut starts) = (Index::default(), Vec::new());
             let mut block = 0;
-            let mut before: Option<&(KeyHash, String)> = None;
+            let mut before: Option<&(KeyHash, Key)> = None;
             let gaps = random.chance(50);
             for object in &objects {
                 let is_first = starts.last().is_none_or(|&(_, last)| last != block);
@@ -173,8 +176,8 @@ mod tests {
             assert_eq!(read(&bytes, block + 1).unwrap(), index);
 
             for hash in 0..=2 * hashes as u64 + 1 {
-                for key in 0..=100 {
-                    let target = (KeyHash(hash), format!("{key:02}"));
+                for number in 0..=100 {
+                    let target = (KeyHash(hash), key(number));
                     let found = index.find(target.0, &target.1);
                     if let Some((_, block)) = starts.iter().find(|(object, _)| **object == target) {
                         assert_eq!(found, Some(*block), "seed {seed}, {target:?}");
@@ -202,7 +205,7 @@ mod tests {
     fn nonsense_is_an_error() {
         let mut index = Index::default();
         index.add(0, KeyHash(5), None);
-        index.add(2, KeyHash(5), Some("key"));
+        index.add(2, KeyHash(5), Some(b"key"));
         index.add(7, KeyHash(6), None);
         let mut bytes = Vec::new();
         index.write(&mut bytes);

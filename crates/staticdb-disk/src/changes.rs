@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::handover::Handover;
 use crate::stored::{MOST_SMALL, Pointer, Stored};
 use staticdb_files::{Place, PlaceInfo};
-use staticdb_types::{DataType, Error, Object, check_key};
+use staticdb_types::{DataType, Error, Key, Object, check_key};
 
 /// The most that the changes of one commit can take.
 pub const MAX_CHANGES: usize = 64 << 20;
@@ -45,7 +45,7 @@ impl Upload {
 /// so it is cheap to keep a copy for trying again.
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
-    by_key: BTreeMap<String, Change>,
+    by_key: BTreeMap<Key, Change>,
     /// A range of keys that moves to another store, or comes from one.
     handover: Option<Handover>,
     /// How many bytes the changes take in the WAL.
@@ -82,7 +82,7 @@ impl Changes {
         Self::default()
     }
 
-    /// Adds or replaces a value.
+    /// Adds or replaces a value. The key can be text or any other bytes.
     ///
     /// Values over 256 KiB are written to the disk on their own before the commit. If they
     /// do not fit in memory, use `Database::upload` instead.
@@ -94,12 +94,12 @@ impl Changes {
     /// are kept.
     pub fn set(
         &mut self,
-        key: &str,
+        key: impl AsRef<[u8]>,
         value: impl Into<Arc<[u8]>>,
         data_type: DataType,
     ) -> Result<(), Error> {
         let bytes = value.into();
-        self.change(key, Change::Set(Object { data_type, bytes }))
+        self.change(key.as_ref(), Change::Set(Object { data_type, bytes }))
     }
 
     /// Adds or replaces a value that was uploaded before.
@@ -109,13 +109,13 @@ impl Changes {
     /// The same as for [`Changes::set`].
     pub fn set_uploaded(
         &mut self,
-        key: &str,
+        key: impl AsRef<[u8]>,
         value: Upload,
         data_type: DataType,
     ) -> Result<(), Error> {
         match value.0 {
             Uploaded::Small(bytes) => self.set(key, bytes, data_type),
-            Uploaded::Large(large) => self.change(key, Change::SetLarge(data_type, large)),
+            Uploaded::Large(large) => self.change(key.as_ref(), Change::SetLarge(data_type, large)),
         }
     }
 
@@ -124,8 +124,8 @@ impl Changes {
     /// # Errors
     ///
     /// The same as for [`Changes::set`].
-    pub fn delete(&mut self, key: &str) -> Result<(), Error> {
-        self.change(key, Change::Delete)
+    pub fn delete(&mut self, key: impl AsRef<[u8]>) -> Result<(), Error> {
+        self.change(key.as_ref(), Change::Delete)
     }
 
     /// The part of one store when a range of keys moves.
@@ -149,7 +149,7 @@ impl Changes {
 
     /// Adds a change that was in another commit before.
     #[doc(hidden)]
-    pub fn add(&mut self, key: String, change: Change) {
+    pub fn add(&mut self, key: Key, change: Change) {
         self.size += change_size(&key, &change);
         let before = self.by_key.insert(key, change);
         assert!(before.is_none(), "each key is only in one of them");
@@ -157,7 +157,7 @@ impl Changes {
 
     /// Splits a commit by what this says about each key.
     #[doc(hidden)]
-    pub fn split(self, part_of: impl Fn(&str) -> usize) -> Vec<(usize, Self)> {
+    pub fn split(self, part_of: impl Fn(&[u8]) -> usize) -> Vec<(usize, Self)> {
         let mut parts = BTreeMap::<usize, Self>::new();
         for (key, change) in self.by_key {
             parts.entry(part_of(&key)).or_default().add(key, change);
@@ -183,10 +183,7 @@ impl Changes {
 
     /// The keys whose value was uploaded, but not to this place.
     #[doc(hidden)]
-    pub fn uploaded_elsewhere(
-        &self,
-        is_here: impl Fn(&Place) -> bool,
-    ) -> Vec<(String, Arc<Place>)> {
+    pub fn uploaded_elsewhere(&self, is_here: impl Fn(&Place) -> bool) -> Vec<(Key, Arc<Place>)> {
         let mut elsewhere = Vec::new();
         for (key, change) in &self.by_key {
             if let Change::SetLarge(_, large) = change
@@ -216,10 +213,8 @@ impl Changes {
     }
 
     #[doc(hidden)]
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &Change)> {
-        self.by_key
-            .iter()
-            .map(|(key, change)| (key.as_str(), change))
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Change)> {
+        self.by_key.iter().map(|(key, change)| (&**key, change))
     }
 
     /// Whether there are values that need room, other than those that are on the disk
@@ -257,18 +252,18 @@ impl Changes {
 
     /// The keys that are changed.
     #[doc(hidden)]
-    pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.by_key.keys().map(String::as_str)
+    pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.by_key.keys().map(|key| &**key)
     }
 
     /// The values that are too large for sorted tables, but not on the disk yet.
     #[doc(hidden)]
-    pub fn large(&self, most_small: usize) -> impl Iterator<Item = (&str, &[u8])> {
+    pub fn large(&self, most_small: usize) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.by_key
             .iter()
             .filter_map(move |(key, change)| match change {
                 Change::Set(object) if object.bytes.len() > most_small => {
-                    Some((key.as_str(), &object.bytes[..]))
+                    Some((&**key, &object.bytes[..]))
                 }
                 _ => None,
             })
@@ -276,7 +271,7 @@ impl Changes {
 
     /// Puts a value that is on the right disk now in the place of the one from before.
     #[doc(hidden)]
-    pub fn set_large(&mut self, key: &str, large: Place) -> Result<(), Error> {
+    pub fn set_large(&mut self, key: &[u8], large: Place) -> Result<(), Error> {
         let data_type = match self.by_key.get(key) {
             Some(Change::Set(object)) => object.data_type.clone(),
             Some(Change::SetLarge(data_type, _)) => data_type.clone(),
@@ -286,7 +281,7 @@ impl Changes {
         self.change(key, Change::SetLarge(data_type, Arc::new(large)))
     }
 
-    fn change(&mut self, key: &str, change: Change) -> Result<(), Error> {
+    fn change(&mut self, key: &[u8], change: Change) -> Result<(), Error> {
         check_key(key)?;
         let replaced = self.by_key.get(key).map_or(0, |old| change_size(key, old));
         let size = self.size - replaced + change_size(key, &change);
@@ -294,12 +289,12 @@ impl Changes {
             return Err(Error::TooLarge("one commit can hold at most 64 MiB"));
         }
         self.size = size;
-        self.by_key.insert(key.to_owned(), change);
+        self.by_key.insert(key.into(), change);
         Ok(())
     }
 }
 
-fn change_size(key: &str, change: &Change) -> usize {
+fn change_size(key: &[u8], change: &Change) -> usize {
     let label = |data_type: &DataType| match data_type {
         DataType::Block => 0,
         label @ DataType::Label(_) => label.as_str().len(),
@@ -324,12 +319,30 @@ mod tests {
     fn keys_are_checked() {
         let mut changes = Changes::new();
         assert!(matches!(changes.delete(""), Err(Error::Invalid(_))));
-        assert!(changes.delete(&"k".repeat(65_535)).is_ok());
+        assert!(changes.delete("k".repeat(65_535)).is_ok());
         assert!(matches!(
-            changes.delete(&"k".repeat(65_536)),
+            changes.delete("k".repeat(65_536)),
             Err(Error::TooLarge(_))
         ));
         assert_eq!(changes.len(), 1);
+    }
+
+    /// Text is only another way to write the same bytes.
+    #[test]
+    fn keys_can_be_text_or_bytes() {
+        let mut changes = Changes::new();
+        let value = || (*b"value", DataType::Block);
+        changes.set("schlüssel", value().0, value().1).unwrap();
+        changes.delete(String::from("schlüssel")).unwrap();
+        changes.delete("schlüssel".as_bytes()).unwrap();
+        changes.delete(Vec::from("schlüssel")).unwrap();
+        assert_eq!(changes.len(), 1);
+        changes.delete(b"schl\xFCssel").unwrap();
+        let upload = Upload(Uploaded::Small(value().0.into()));
+        changes.set_uploaded([0xFF, 0], upload, value().1).unwrap();
+        let keys: Vec<_> = changes.keys().collect();
+        let expected = ["schlüssel".as_bytes(), b"schl\xFCssel", b"\xFF\0"];
+        assert_eq!(keys, expected);
     }
 
     #[test]

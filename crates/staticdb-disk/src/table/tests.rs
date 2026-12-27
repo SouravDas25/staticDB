@@ -7,13 +7,13 @@ use crate::manifest::{Change, Manifest};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::{self, SLOT, slots_for, slots_in_use};
 use staticdb_files::{Disk, PAGES, Pages, SaveError, WriteError};
-use staticdb_types::testing::Random;
-use staticdb_types::{KeyHash, KeyHasher, Ranges};
+use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, joined, odd_key};
+use staticdb_types::{Key, KeyHash, KeyHasher, Ranges};
 
 const FIRST: CommitNo = CommitNo(1000);
 const NO_LIMIT: usize = usize::MAX;
 
-type Objects = BTreeMap<(KeyHash, String), Found>;
+type Objects = BTreeMap<(KeyHash, Key), Found>;
 /// Gives a random key length and value length.
 type Sizes = fn(&mut Random) -> (usize, usize);
 
@@ -57,7 +57,7 @@ fn build_with(
 }
 
 /// Everything in a table from a place on, in order.
-fn scan(table: &Arc<Table>, start: &Bound, file: &mut PageFile) -> Vec<(String, Found)> {
+fn scan(table: &Arc<Table>, start: &Bound, file: &mut PageFile) -> Vec<(Key, Found)> {
     let hasher = hasher();
     let mut all = Vec::new();
     let mut cursor = Cursor::open(table, start, &hasher, file).unwrap();
@@ -66,7 +66,7 @@ fn scan(table: &Arc<Table>, start: &Bound, file: &mut PageFile) -> Vec<(String, 
         let commit_no = now.commit_no();
         let key = now.key();
         assert_eq!(key.whole, hasher.with_hashes(key.key).whole);
-        all.push((key.key.to_owned(), Found { commit_no, stored }));
+        all.push((Key::from(key.key), Found { commit_no, stored }));
         if !now.advance(&hasher, file).unwrap() {
             cursor = None;
         }
@@ -80,10 +80,13 @@ fn random_objects(random: &mut Random, count: usize, sizes: Sizes) -> Objects {
     let mut objects = Objects::new();
     for number in 0..count {
         let (key, value) = sizes(random);
-        let key = match random.below(3) {
-            // A large group, in which all keys have the same hash.
-            0 => format!("{{group}}{number}{}", "k".repeat(key)),
-            _ => format!("{number}{}", "k".repeat(key)),
+        let (text, odd) = (number.to_string().into_bytes(), odd_key(number));
+        let key = match random.below(5) {
+            // Two large groups, in which all keys have the same hash.
+            0 => joined(&[b"{group}", &text, &b"k".repeat(key)]),
+            1 => joined(&[ODD_GROUP, &odd, &b"\xFE".repeat(key)]),
+            2 => joined(&[&odd, &b"\xFE".repeat(key)]),
+            _ => joined(&[&text, &b"k".repeat(key)]),
         };
         let data_type = DataType::label(labels[random.below(4)]).unwrap();
         let stored = match random.below(20) {
@@ -117,11 +120,11 @@ fn check_lookups(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
         let found = table.get(&hasher.with_hashes(key), &heads, &mut file);
         assert_eq!(found.unwrap().as_ref(), Some(expected));
         // Keys that are not there, close to one that is.
-        for missing in [format!("{key}x"), format!("{{group}}{key}")] {
+        for missing in [joined(&[key, b"x"]), joined(&[b"{group}", key])] {
             if !objects.contains_key(&(hasher.hash(&missing), missing.clone())) {
                 let key = hasher.with_hashes(&missing);
                 assert_eq!(table.get(&key, &heads, &mut file).unwrap(), None);
-                assert!(!table.rules_out(&hasher.with_hashes("")) || !objects.is_empty());
+                assert!(!table.rules_out(&hasher.with_hashes(b"")) || !objects.is_empty());
             }
         }
     }
@@ -137,11 +140,8 @@ fn check_scans(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
     let places = objects.keys().step_by(objects.len().div_ceil(9));
     let mut starts = vec![Bound::START];
     for (hash, key) in places {
-        for key in [None, Some(key.clone()), Some(format!("{key}\0"))] {
-            starts.push(Bound {
-                hash: *hash,
-                key: key.map(Into::into),
-            });
+        for key in [None, Some(key.clone()), Some(joined(&[key, b"\0"]))] {
+            starts.push(Bound { hash: *hash, key });
         }
     }
     starts.push(Bound {
@@ -196,6 +196,29 @@ fn every_object_is_found() {
     }
 }
 
+#[test]
+fn any_bytes_can_be_a_key() {
+    let hasher = hasher();
+    let mut random = Random(1);
+    let objects: Objects = all_kinds_of_keys()
+        .into_iter()
+        .map(|key| {
+            let stored = random.chance(80).then(|| {
+                Stored::Small(Object {
+                    data_type: DataType::Block,
+                    bytes: random.bytes(20).into(),
+                })
+            });
+            let commit_no = FIRST;
+            ((hasher.hash(&key), key), Found { commit_no, stored })
+        })
+        .collect();
+    let disk = FakeDisk::new(1);
+    let pages = new_pages(&disk);
+    let table = build(&pages, &objects).unwrap();
+    check(&disk, &table, &objects);
+}
+
 /// A small object costs few bytes on top of its key and value.
 #[test]
 fn small_objects_take_little_space() {
@@ -203,7 +226,7 @@ fn small_objects_take_little_space() {
     let bytes: Arc<[u8]> = [7; 100].into();
     let mut objects = Objects::new();
     for number in 0..100_000_u64 {
-        let key = format!("key{number:017}");
+        let key = Key::from(format!("key{number:017}").as_bytes());
         let data_type = DataType::label("application/json").unwrap();
         let stored = Some(Stored::Small(Object {
             data_type,
@@ -221,7 +244,7 @@ fn small_objects_take_little_space() {
     let heads = Heads::new(NO_LIMIT);
     let mut file = disk_file(&disk);
     table
-        .get(&hasher.with_hashes("a"), &heads, &mut file)
+        .get(&hasher.with_hashes(b"a"), &heads, &mut file)
         .unwrap();
     let head = heads::loaded(&table).unwrap();
     assert_eq!(head.index.memory(), 8 * head.object_blocks as usize);
