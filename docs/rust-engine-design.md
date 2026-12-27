@@ -2,7 +2,9 @@
 
 Status: steps 1 to 5 are done: setup, the WAL with memory tables, sorted tables on disk, merging
 them, and large values with a space limit. The code of step 6, several SSDs, is done too, but some of
-its tests were put off. See [Still to test](#still-to-test). Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
+its tests were put off. See [Still to test](#still-to-test). It will be made simpler before anything
+else is built on it: see [Planned: collections and partition keys](#planned-collections-and-partition-keys).
+Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
 
 ## Goal
 
@@ -80,6 +82,146 @@ Machine
 CockroachDB also gives each store its own LSM engine and never puts two copies of
 the same data on one machine
 ([storage layer](https://www.cockroachlabs.com/docs/stable/architecture/storage-layer)).
+
+## Planned: collections and partition keys
+
+Decided on 2026-12-27, not built yet. The goal is the simplest logic that is still safe, with little
+CPU and memory. Where this section says something else than the ones below it, this one is the plan
+and the others describe the code as it is now.
+
+**The model.** Every object is in a collection, which is like a table. There is no global one. An
+object has an address of three parts:
+
+| Part | Example | What it does |
+|---|---|---|
+| Collection | `orders` | Says which table the object is in. It has to be created first |
+| Partition key | `user1` | Decides on which SSD the object is |
+| Key | `order-17` | Tells the objects of one partition key apart |
+
+- A collection is created with or without a partition key, and that never changes. Without one, the
+  key itself decides on which SSD the object is.
+- Reading needs the partition key too. A key is only unique within its partition key.
+- Everything under one partition key has to fit on one SSD. A user ID works well, a country does not.
+- The same partition key means the same SSD, in all collections.
+
+**One commit, one partition key.** A commit can change many objects in many collections, but all of
+them have the same partition key. It is therefore always on one SSD and takes one flush there. All or
+nothing across SSDs, as it is built now, is given up for this. A program that changes two partition
+keys makes two commits, and after a crash it can find only the first one.
+
+### Layers
+
+| Layer | Knows | Does not know |
+|---|---|---|
+| API | Structs and how they become bytes | Where anything is |
+| Engine | Collections, which SSD has which partition, when to move one | Files, WAL, tables, slots |
+| Store, one per SSD | How to save, find and free bytes, and how to survive a crash | Other SSDs, collections, how a partition is chosen |
+| Disk | Files | What is in them |
+
+The engine gives the store a partition number, a key and a value, all as plain bytes and numbers. How
+the store keeps them is its own business. The crates get the same names: what is `staticdb-engine`
+today becomes `staticdb-store`, and what `staticdb` does with several stores becomes
+`staticdb-engine`.
+
+### Which SSD
+
+The partition key is hashed with the same SipHash as today. The first 12 bits of the hash are the
+partition, a number from 0 to 4,095. A table in memory says which SSD has each partition. So finding
+the SSD costs one hash and one lookup, and the table takes a few KB.
+
+This is simpler than consistent hashing, and the engine can move any partition off an SSD that gets
+too full. The number of partitions can never change for an existing database.
+
+Each store writes down only which partitions it has. The engine puts the table together when the
+database opens. Every partition has to be in exactly one store.
+
+### Moving a partition
+
+From store A to store B, with one moment that decides:
+
+1. The data is copied to B. New writes to this partition wait from the start of the last part on.
+   Once B has everything, it writes down that the copy is complete, but does not use it yet.
+2. **A writes down that B has the partition now.** This one flush decides it.
+3. The engine changes its table, and the writes go on in B.
+4. B writes down that the partition is its own, and A deletes its data.
+
+| After a crash or without one SSD | What it means |
+|---|---|
+| A has not written it down | A has the partition. B deletes the copy |
+| A has written it down | B has the partition, with a complete copy |
+| A is missing, B has only the copy | Nobody can tell. This one partition gives an error until A is back |
+| B is missing | A knows whether it still has the partition. If not, it gives an error |
+
+A read keeps the table that it started with, and A deletes nothing while a read still uses the old
+one. So a store never has to answer that a key is somewhere else. A store does not take a partition
+back before its old data is gone. Nothing moves while an SSD is missing.
+
+### Inside the store
+
+The store stays as it is: WAL, memory table, sorted tables and slots. Because the partition is the
+first part of the hash, and objects are sorted by hash, the data of each partition is already next to
+each other in every table. The key that the store saves becomes:
+
+| Field | Size |
+|---|---|
+| Length of the partition key, `0` if the collection has none | 2 |
+| Partition key | |
+| Number of the collection | 4 |
+| Key | |
+
+The hash that sorts the objects is the one of the partition key. Collections have numbers so that
+their names are not repeated in every key. The list of collections is in the `STORE` file of every
+SSD, next to the list of stores, and the highest version of it wins in the same way.
+
+### Structs instead of data types
+
+This is only how it looks from outside, so it comes after the rest. A program saves a struct and gets
+a struct back:
+
+```rust
+#[derive(Serialize, Deserialize, Record)]
+struct Order {
+    #[partition_key]
+    user: String,
+    #[key]
+    id: String,
+    price: u32,
+}
+
+let orders = db.collection::<Order>("orders").await?;
+orders.put(&order).await?;
+let order: Option<Order> = orders.get("user1", "order-17").await?;
+```
+
+The API turns it into MessagePack, with the names of the fields. Other languages can read that, and
+fields with a default can be added later. The names cost some bytes in every object. Data types go
+away. Photos and other files get collections of plain bytes, which are streamed as today.
+
+### What goes away
+
+- Joint commits, with `Ticket` and the crate `staticdb-joint`.
+- Shards as ranges of any size, `Give` and `Take`, and the answer that a key is elsewhere.
+- Key groups with `{braces}`. The partition key does the same in the open.
+- Data types, once structs are there.
+
+Files get a new format version, and older stores cannot be opened.
+
+### Order of work
+
+1. Collections and addresses of three parts.
+2. The table of partitions instead of ranges, and one partition key for each commit.
+3. Moving partitions, and then joint commits are removed.
+4. The crash tests for all of it, with a crash at every step of a move.
+5. Structs.
+
+Queries come later. A query over a whole collection can then ask all SSDs at the same time.
+
+### Still open
+
+- **How many partitions?** With 10 TB of data, each of 4,096 has about 2.4 GB, and copying that takes
+  a few seconds. More partitions are smaller and move faster, but the table gets larger.
+- **How long do writes wait during a move?** The simplest way is for the whole copy. If that is too
+  long, only the changes since the start are copied while they wait.
 
 ## Shards
 
@@ -1235,7 +1377,9 @@ two steps, but they are the hardest.
    Tested on Windows only.
 6. **Shards and several SSDs.** The code is done: commits over several SSDs are all or nothing, and
    data moves between them. The library is split into five crates. Tested on Windows only, and with
-   only one real SSD. It counts as done once what is listed under [Still to test](#still-to-test) is.
+   only one real SSD. Before step 7, it is made simpler with
+   [collections and partition keys](#planned-collections-and-partition-keys). It counts as done once
+   that is built and tested.
 7. **Database API and query language.**
    Done when every query above works, and bad input and old C++ databases give a clear error.
 8. **Command-line shell.**
@@ -1346,6 +1490,10 @@ the disk that the folder is on.
   reported as saved must never disappear.
 
 ### Still to test
+
+The planned change to [collections and partition keys](#planned-collections-and-partition-keys)
+removes joint commits and changes how data moves. It makes sense to do these checks after it, and
+those about joint commits are then no longer needed.
 
 Step 6 works and has tests for all of its parts, but these checks were put off while the code was
 split into several crates:
