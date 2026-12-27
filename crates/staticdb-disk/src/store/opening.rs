@@ -9,6 +9,7 @@ use super::Settings;
 use super::commits::Store;
 use super::layers::{Doubt, Extra, FullTable, Layers, Listed, Move, Recent};
 use super::shared::{Shared, lock};
+use crate::cache::Cache;
 use crate::entries::{Commit, Entry};
 use crate::handover::HandoverInfo;
 use crate::large::LargeValues;
@@ -245,6 +246,7 @@ impl Opening {
             layers: RwLock::new(Arc::new(layers)),
             visible: AtomicU64::new(state.last_commit.0),
             pages: self.pages,
+            cache: Cache::new(self.settings.cache),
             heads: Heads::new(self.settings.heads),
             manifest: Mutex::new(self.manifest),
             large: RwLock::new(values),

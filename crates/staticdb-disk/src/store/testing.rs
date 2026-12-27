@@ -1,6 +1,7 @@
 //! What tests need to look inside a store, here and in other crates.
 
 use super::commits::*;
+use super::layers::Layers;
 use super::shared::*;
 use super::*;
 use std::collections::BTreeMap;
@@ -31,6 +32,7 @@ pub const STORE: &str = "STORE";
 /// manifest is often written again.
 pub const SMALL: Settings = Settings {
     memory_table: 6000,
+    cache: 1 << 20,
     heads: 1500,
     growth: 4 * SLOT,
     manifest: 300,
@@ -50,7 +52,20 @@ pub const SMALL: Settings = Settings {
     },
 };
 
+/// The same with a cache that keeps nothing, hardly anything or everything.
+pub const fn with_cache(settings: Settings, seed: u64) -> Settings {
+    let cache = match seed % 3 {
+        0 => 0,
+        1 => 6000,
+        _ => 1 << 20,
+    };
+    Settings { cache, ..settings }
+}
+
 pub type Objects = BTreeMap<Key, Object>;
+
+/// The newest change to each key in some layers.
+type Newest = BTreeMap<Key, (CommitNo, Option<Stored>)>;
 
 pub fn waiting(changes: Changes, ticket: Ticket) -> Waiting {
     Waiting {
@@ -115,8 +130,8 @@ pub fn objects(store: &Store) -> Objects {
     let shared = store.shared();
     let layers = shared.now().0;
     let mut file = shared.open_file().unwrap();
-    let mut newest = BTreeMap::new();
-    let mut add = |key: Key, commit_no: CommitNo, stored: Option<Stored>| {
+    let mut newest = Newest::new();
+    let add = |newest: &mut Newest, key: Key, commit_no: CommitNo, stored: Option<Stored>| {
         if !layers.territory.own.contains(shared.hasher.hash(&key)) {
             return;
         }
@@ -136,19 +151,20 @@ pub fn objects(store: &Store) -> Objects {
                     depth > 0 || stored.is_some(),
                     "a delete is kept for nothing"
                 );
-                add(key, commit_no, stored);
+                add(&mut newest, key, commit_no, stored);
             }
         }
     }
     for part in layers.tables.taken.iter().chain(&layers.tables.new) {
         for (key, commit_no, stored) in scan(shared, part, &mut file) {
-            add(key, commit_no, stored);
+            add(&mut newest, key, commit_no, stored);
         }
     }
+    check_cache(shared, &layers, &newest);
     let full = layers.full.iter().map(|full| &full.recent);
     for recent in full.chain([&layers.recent]) {
         let result: Result<(), ()> = recent.memory.each_newest(|key, commit_no, stored| {
-            add(Key::from(key), commit_no, stored.cloned());
+            add(&mut newest, Key::from(key), commit_no, stored.cloned());
             Ok(())
         });
         result.unwrap();
@@ -174,6 +190,63 @@ pub fn objects(store: &Store) -> Objects {
         "a large value is left over"
     );
     objects
+}
+
+/// Everything in the cache has to be what the sorted tables have. If a memory table could not be
+/// saved, it can also be from there.
+fn check_cache(shared: &Shared, layers: &Layers, saved: &Newest) {
+    let mut waiting = Vec::new();
+    for full in &layers.full {
+        let result: Result<(), ()> = full.recent.memory.each_newest(|key, commit_no, stored| {
+            waiting.push((Key::from(key), commit_no, stored.cloned()));
+            Ok(())
+        });
+        result.unwrap();
+    }
+    for (key, commit_no, stored) in shared.cache.objects() {
+        let hash = shared.hasher.hash(&key);
+        if !layers.territory.own.contains(hash) {
+            // It must be gone before the range can come back.
+            let mut given = layers.territory.given.iter();
+            let is_listed = given.any(|(range, _)| range.contains(hash));
+            assert!(is_listed, "{} is still in the cache", key.escape_ascii());
+            continue;
+        }
+        let change = (commit_no, Some(stored));
+        let is_right = saved.get(&key) == Some(&change)
+            || waiting.contains(&(key.clone(), change.0, change.1.clone()));
+        assert!(is_right, "{} is wrong in the cache", key.escape_ascii());
+    }
+}
+
+/// Readers find the same as what is in the layers, whether it is in the cache or not. Nothing may
+/// wait to be shown to them.
+pub fn check_readers(store: &Store, keys: impl IntoIterator<Item = Key>) {
+    let shared = store.shared();
+    let expected = objects(store);
+    let mut file = shared.open_file().unwrap();
+    for key in keys {
+        // The second time, it usually comes from the cache.
+        for _ in 0..2 {
+            let found = match shared.get(&key).unwrap() {
+                Answer::Known(found) => found,
+                Answer::OnDisk(search) => shared.search(&search, &mut file).unwrap(),
+            };
+            let Found::Here(value) = found else {
+                assert!(!expected.contains_key(&key));
+                continue;
+            };
+            let object = value.map(|value| read(value, &mut file));
+            assert_eq!(
+                object.as_ref(),
+                expected.get(&key),
+                "{}",
+                key.escape_ascii()
+            );
+        }
+    }
+    // Reading has put more into the cache.
+    objects(store);
 }
 
 /// The whole value.

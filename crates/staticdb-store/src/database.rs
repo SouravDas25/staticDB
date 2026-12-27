@@ -120,7 +120,11 @@ impl Database {
         // It reads much from the disks, so it needs a thread of its own.
         let open = move || {
             let open = || {
-                let opened = open_stores(sources, settings.disk, options.without_missing)?;
+                let disk = staticdb_disk::Settings {
+                    cache: options.cache_memory,
+                    ..settings.disk
+                };
+                let opened = open_stores(sources, disk, options.without_missing)?;
                 let router = Arc::new(Router::start(opened, &options)?);
                 // Without all stores, nothing can move, and with only one, there is nowhere to
                 // move to.

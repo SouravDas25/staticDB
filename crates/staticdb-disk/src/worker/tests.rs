@@ -12,7 +12,7 @@ use super::*;
 use crate::changes::Upload;
 use crate::compaction::Limits;
 use crate::space::Reserve;
-use crate::store::testing::waiting;
+use crate::store::testing::{waiting, with_cache};
 use crate::store::{Settings, Value};
 use crate::stream::ValueStream;
 use staticdb_files::fake::{FakeDisk, Fault};
@@ -24,6 +24,7 @@ use staticdb_types::{DataType, Object};
 /// Memory tables are full after a few commits, and not all heads fit in memory.
 const SMALL: Settings = Settings {
     memory_table: 100_000,
+    cache: 1 << 20,
     heads: 10_000,
     growth: 16 * SLOT,
     manifest: 2000,
@@ -182,8 +183,15 @@ fn start(disk: &FakeDisk, settings: Settings) -> impl Future<Output = Result<Sto
 
 /// Opens a store with small tables on the real disk.
 fn open_folder(folder: impl Into<PathBuf>) -> impl Future<Output = Result<Store, Error>> {
+    open_folder_with(folder, SMALL)
+}
+
+fn open_folder_with(
+    folder: impl Into<PathBuf>,
+    settings: Settings,
+) -> impl Future<Output = Result<Store, Error>> {
     let folder = folder.into();
-    Store::start(move || RealDisk::new(&folder), SMALL, Options::default())
+    Store::start(move || RealDisk::new(&folder), settings, Options::default())
 }
 
 /// Waits until this is true. It fails if that takes too long.
@@ -359,11 +367,12 @@ async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(String, 
 async fn many_tasks_share_a_store_with_many_tables() {
     let folder = temporary_folder("many-tables");
     for round in 0..3 {
-        let store = Arc::new(open_folder(&folder).await.unwrap());
+        let settings = with_cache(SMALL, round);
+        let store = Arc::new(open_folder_with(&folder, settings).await.unwrap());
         let expected = commit_from_many_tasks(&store, round).await;
         Arc::into_inner(store).unwrap().close().await;
 
-        let store = open_folder(&folder).await.unwrap();
+        let store = open_folder_with(&folder, settings).await.unwrap();
         assert!(store.recovery().commits < 2000);
         for (key, value) in &expected {
             let object = store.get(key).await.unwrap().unwrap();

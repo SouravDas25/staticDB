@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::*;
 use crate::opening::OpenDisk;
 use crate::options::Pace;
-use staticdb_disk::testing::{NO_LIMIT, SMALL};
+use staticdb_disk::testing::{NO_LIMIT, SMALL, with_cache};
 use staticdb_files::Disk;
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_types::DataType;
@@ -23,6 +23,14 @@ pub(crate) const SMALL_STEPS: Settings = Settings {
         check: Duration::from_millis(5),
     },
 };
+
+/// Options for a cache that keeps nothing, hardly anything or everything.
+pub(crate) fn some_cache(seed: u64) -> Options {
+    Options {
+        cache_memory: with_cache(SMALL, seed).cache,
+        ..Options::default()
+    }
+}
 
 /// Opens a database on these disks, with small tables.
 pub(crate) async fn open(disks: &[FakeDisk], options: Options) -> Result<Database, Error> {
@@ -326,4 +334,32 @@ async fn nothing_is_shown_before_all_stores_have_it() {
         assert_eq!(value(&database, key).await.unwrap(), b"new");
     }
     database.close().await;
+}
+
+/// The limit in the options is for each folder, and 0 switches the cache off.
+#[tokio::test]
+async fn the_cache_has_the_limit_from_the_options() {
+    assert_eq!(Options::default().cache_memory, 256 << 20);
+    for (seed, is_kept) in [(0, false), (1, true), (2, true)] {
+        let disks = new_disks(2);
+        let database = open(&disks, some_cache(seed)).await.unwrap();
+        for number in 0..40 {
+            for store_no in [1, 2] {
+                let key = key_in(&database, store_no, number);
+                database.commit(set(&key, [7; 1000])).await.unwrap();
+            }
+        }
+        database.compact().await.unwrap();
+        for store_no in [1, 2] {
+            let count = database.shared(store_no).cached_objects();
+            assert_eq!(count > 0, is_kept, "{count}");
+            // Only the largest of them has room for all.
+            assert_eq!(count == 40, seed == 2, "{count}");
+        }
+        let key = key_in(&database, 1, 0);
+        for _ in 0..3 {
+            assert_eq!(value(&database, &key).await, Some(vec![7; 1000]));
+        }
+        database.close().await;
+    }
 }

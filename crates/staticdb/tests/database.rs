@@ -99,7 +99,11 @@ async fn any_bytes_can_be_a_key() {
         match round {
             0 => {
                 database.close().await;
-                database = Database::open(&folder).await.unwrap();
+                // Otherwise they would never leave memory.
+                let mut options = Options::default();
+                options.cache_memory = 0;
+                let folders = [Folder::new(&folder)];
+                database = Database::open_with(folders, options).await.unwrap();
             }
             1 => database.compact().await.unwrap(),
             _ => {}

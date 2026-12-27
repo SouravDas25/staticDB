@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
 use crate::database::Database;
-use crate::database::tests::{key_in, new_disks, open, set, value};
+use crate::database::tests::{key_in, new_disks, open, set, some_cache, value};
 use crate::options::Options;
 use staticdb_files::fake::FakeDisk;
 use staticdb_types::testing::{ODD_GROUP, Random, joined, odd_key};
@@ -256,13 +256,19 @@ async fn check(database: &Database, rounds: &[u64]) {
 /// A database gets a second and a third folder. Data moves there while it is in use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn data_moves_to_new_folders_while_it_is_used() {
+    for seed in 0..3 {
+        move_to_new_folders(some_cache(seed)).await;
+    }
+}
+
+async fn move_to_new_folders(options: Options) {
     let mut disks = new_disks(1);
-    let database = Arc::new(open(&disks, Options::default()).await.unwrap());
+    let database = Arc::new(open(&disks, options.clone()).await.unwrap());
     let mut rounds = Load::start(&database).await.stop().await;
     Arc::into_inner(database).unwrap().close().await;
     for seed in [20, 30] {
         disks.push(FakeDisk::new(seed));
-        let database = Arc::new(open(&disks, Options::default()).await.unwrap());
+        let database = Arc::new(open(&disks, options.clone()).await.unwrap());
         check(&database, &rounds).await;
         let load = Load::start(&database).await;
         let fair = 1.0 / disks.len() as f64;
@@ -288,7 +294,7 @@ async fn data_moves_to_new_folders_while_it_is_used() {
             .map(|disk| disk.after_power_cut(seed))
             .collect();
     }
-    let database = open(&disks, Options::default()).await.unwrap();
+    let database = open(&disks, options.clone()).await.unwrap();
     check(&database, &rounds).await;
     let large = database
         .stores()
@@ -302,8 +308,14 @@ async fn data_moves_to_new_folders_while_it_is_used() {
 /// Everything moves out of one folder. Afterwards, the database works without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_folder_can_be_emptied_and_removed() {
+    for seed in 0..3 {
+        empty_and_remove(some_cache(seed)).await;
+    }
+}
+
+async fn empty_and_remove(options: Options) {
     let mut disks = new_disks(3);
-    let database = Arc::new(open(&disks, Options::default()).await.unwrap());
+    let database = Arc::new(open(&disks, options.clone()).await.unwrap());
     let load = Load::start(&database).await;
     database.drain(2).await.unwrap();
     assert_eq!(shares(&database)[1], 0.0);
@@ -322,16 +334,16 @@ async fn a_folder_can_be_emptied_and_removed() {
     check(&database, &rounds).await;
     Arc::into_inner(database).unwrap().close().await;
 
-    let error = open(&disks, Options::default()).await.err().unwrap();
+    let error = open(&disks, options.clone()).await.err().unwrap();
     assert!(matches!(error, Error::Invalid(_)), "{error}");
     disks.truncate(1);
-    let database = open(&disks, Options::default()).await.unwrap();
+    let database = open(&disks, options.clone()).await.unwrap();
     assert!(database.missing().is_empty());
     check(&database, &rounds).await;
     // The number of a store is never used again.
     database.close().await;
     disks.push(FakeDisk::new(50));
-    let database = open(&disks, Options::default()).await.unwrap();
+    let database = open(&disks, options.clone()).await.unwrap();
     let numbers: Vec<_> = database.stores().iter().map(|store| store.store).collect();
     assert_eq!(numbers, [1, 4]);
     database.close().await;

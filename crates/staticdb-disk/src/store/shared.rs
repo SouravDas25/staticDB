@@ -1,10 +1,13 @@
 //! What all threads of a store use: reading, writing large values, saving memory tables and
 //! merging.
 
+use std::convert::Infallible;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::thread;
 
+use crate::cache::{Cache, Moment};
 use crate::changes::Changes;
 use crate::compaction::{Borders, Failure, Goal, Limits, Step};
 use crate::large::LargeValues;
@@ -45,6 +48,9 @@ pub struct Shared {
     /// changes are in memory, so nobody sees half a commit.
     pub(super) visible: AtomicU64,
     pub(super) pages: Pages,
+    /// What reads found in the sorted tables, and what came there from memory. The layers always
+    /// come first: which keys the store has, and then the memory tables.
+    pub(super) cache: Cache,
     pub(super) heads: Heads,
     pub(super) manifest: Mutex<Manifest>,
     /// The current large value of every key that has one. It changes together with
@@ -98,8 +104,17 @@ pub struct Search {
     pub(super) key: Key,
     pub(super) hash: KeyHash,
     pub(super) whole: u64,
-    pub(super) limit: CommitNo,
+    pub(super) view: View,
+}
+
+/// What a read can see. It stays the same whatever happens meanwhile.
+#[derive(Clone)]
+pub(super) struct View {
+    /// It is from before the layers were taken. See [`crate::cache`].
+    pub(super) moment: Moment,
     pub(super) layers: Arc<Layers>,
+    /// The last commit that counts. All commits up to it are in these layers.
+    pub(super) limit: CommitNo,
 }
 
 impl Shared {
@@ -109,6 +124,18 @@ impl Shared {
         // last visible one are in the layers that are taken here.
         let layers = self.layers.read().unwrap_or_else(PoisonError::into_inner);
         (Arc::clone(&layers), self.last_commit())
+    }
+
+    /// What a read that starts now can see.
+    pub(super) fn view(&self) -> View {
+        // If a memory table leaves the layers in between, the read must not count as a later one.
+        let moment = self.cache.now();
+        let (layers, limit) = self.now();
+        View {
+            moment,
+            layers,
+            limit,
+        }
     }
 
     /// The layers, and what the manifest says about ranges. Both change together when a memory
@@ -145,7 +172,7 @@ impl Shared {
         if let Some(value) = self.resolve(&search.key, stored) {
             return Ok(Found::Here(value));
         }
-        match self.get_after(&search.key, Some(search.limit))? {
+        match self.get_after(&search.key, Some(search.view.limit))? {
             Answer::Known(found) => Ok(found),
             Answer::OnDisk(again) => self.search(&again, file),
         }
@@ -158,13 +185,13 @@ impl Shared {
         mut last: Option<CommitNo>,
     ) -> Result<Answer, Error> {
         loop {
-            let (layers, limit) = self.now();
-            if last == Some(limit) {
+            let view = self.view();
+            if last == Some(view.limit) {
                 let problem = "a large value is not listed";
                 return Err(Error::damaged(MANIFEST, 0, problem));
             }
-            last = Some(limit);
-            match self.look(key, layers, limit)? {
+            last = Some(view.limit);
+            match self.look(key, view)? {
                 Answer::OnDisk(search) => return Ok(Answer::OnDisk(search)),
                 Answer::Known(Found::Elsewhere) => return Ok(Answer::Known(Found::Elsewhere)),
                 Answer::Known(Found::Here(stored)) => {
@@ -192,15 +219,10 @@ impl Shared {
         }))
     }
 
-    /// Looks for a key as it was at the time of this commit. All commits up to it have to
-    /// be in these layers.
-    pub(super) fn look(
-        &self,
-        key: &[u8],
-        layers: Arc<Layers>,
-        limit: CommitNo,
-    ) -> Result<Answer<Stored>, Error> {
+    /// Looks for a key without using the disk.
+    pub(super) fn look(&self, key: &[u8], view: View) -> Result<Answer<Stored>, Error> {
         let key = self.hasher.with_hashes(key);
+        let layers = &view.layers;
         let doubt = &layers.doubt;
         if !doubt.is_empty()
             && (doubt.ranges.contains(key.hash) || doubt.keys.contains(&self.hasher.id(key.key)))
@@ -212,9 +234,12 @@ impl Shared {
         }
         let full = layers.full.iter().rev().map(|full| &full.recent);
         for recent in std::iter::once(&layers.recent).chain(full) {
-            if let Some(stored) = recent.memory.get(key.hash, key.key, limit) {
+            if let Some(stored) = recent.memory.get(key.hash, key.key, view.limit) {
                 return Ok(Answer::Known(Found::Here(stored)));
             }
+        }
+        if let Some(stored) = self.cache.get(&key, view.limit) {
+            return Ok(Answer::Known(Found::Here(Some(stored))));
         }
         let mut tables = layers.tables.with_key(&key);
         if tables.all(|table| table.rules_out(&key)) {
@@ -225,12 +250,11 @@ impl Shared {
             key: key.key.into(),
             hash: key.hash,
             whole: key.whole,
-            limit,
-            layers,
+            view,
         }))
     }
 
-    /// Reads what [`Shared::look`] did not find in memory.
+    /// Reads what [`Shared::look`] did not find in memory, and keeps it there.
     pub(super) fn find(
         &self,
         search: &Search,
@@ -241,11 +265,16 @@ impl Shared {
             hash: search.hash,
             whole: search.whole,
         };
-        for table in search.layers.tables.with_key(&key) {
+        let view = &search.view;
+        for table in view.layers.tables.with_key(&key) {
             if let Some(found) = table.get(&key, &self.heads, file)? {
-                if found.commit_no > search.limit {
+                if found.commit_no > view.limit {
                     let problem = "a table has a commit that does not exist yet";
                     return Err(Error::damaged(MANIFEST, 0, problem));
+                }
+                if let Some(stored) = &found.stored {
+                    let since = view.moment;
+                    self.cache.keep(&key, found.commit_no, stored, since);
                 }
                 return Ok(found.stored);
             }
@@ -468,6 +497,12 @@ impl Shared {
         parts.map(|part| part.table.objects()).sum()
     }
 
+    /// How many objects are in the cache.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn cached_objects(&self) -> usize {
+        self.cache.objects().len()
+    }
+
     /// How many slots are in use without belonging to a table or to the large value of a
     /// key.
     #[cfg(any(test, feature = "testing"))]
@@ -545,9 +580,16 @@ impl Shared {
             let listed = lock(&self.listed);
             (listed.last_commit, listed.oldest)
         };
-        let table = self
-            .build(&full.recent.memory, CommitNo(last_saved.0 + 1))
-            .map_err(|error| self.write_failed(error))?;
+        let memory = &full.recent.memory;
+        // Both take long, and commits may be waiting. If something fails after this, the memory
+        // table stays, and has the same as the cache.
+        let table = thread::scope(|scope| {
+            if !self.cache.is_off() {
+                scope.spawn(|| self.cache_table(memory));
+            }
+            self.build(memory, CommitNo(last_saved.0 + 1))
+        });
+        let table = table.map_err(|error| self.write_failed(error))?;
         // The store had nothing left from ranges that it gave away before these commits.
         let table = table.map(|table| Part {
             table: Arc::new(table),
@@ -633,6 +675,16 @@ impl Shared {
         Ok(tables.pop())
     }
 
+    /// Lets the objects of a memory table stay in memory when it goes. It has to be done before
+    /// that. See [`crate::cache`].
+    fn cache_table(&self, memory: &Memtable) {
+        let cache = self.cache.change();
+        let Ok(()) = memory.each_newest(|key, commit_no, stored| {
+            cache.set(&self.hasher.with_hashes(key), commit_no, stored);
+            Ok::<_, Infallible>(())
+        });
+    }
+
     /// Saves these changes to the manifest, and then makes them in memory as well.
     pub(super) fn record(
         &self,
@@ -679,6 +731,14 @@ impl Shared {
             return Ok(());
         }
         self.check_running()?;
+        // Once a range is off the list, it can come back with other objects. So its old ones have
+        // to leave the cache before that. Reads that began while the store still had the range
+        // are from before this moment and keep nothing after it, and later ones find that it is
+        // elsewhere. So nothing has to be done in the moment when a range is given or taken, while
+        // all readers wait.
+        let own = &layers.territory.own;
+        let cache = self.cache.change();
+        cache.retain(|key| own.contains(self.hasher.hash(key)));
         let change = Change::Territory(territory.clone());
         self.record_in(manifest, &[change], |layers, listed| {
             layers.territory = Arc::new(layers.territory_after(&territory));

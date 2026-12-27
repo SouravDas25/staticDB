@@ -43,6 +43,12 @@ pub struct Options {
     /// How much memory all uploads, and all downloads of large values, can take together,
     /// 256 MiB by default. Each one takes half a MiB. If there is too little, new ones wait.
     pub stream_memory: usize,
+    /// How much memory each folder can take to keep objects that are saved already, so that reading
+    /// them again does not need the disk. It is 256 MiB by default. The ones that are not read go
+    /// first. It covers objects of up to 256 KiB with their keys, and about 170 bytes more for each.
+    /// With 0, none are kept. The newest changes are always in memory and do not count. They take
+    /// up to about 256 MiB more for each folder.
+    pub cache_memory: usize,
     /// Open the database although some of its folders are missing. Everything that only they
     /// could tell gives [`Error::Unavailable`](crate::Error::Unavailable).
     pub without_missing: bool,
@@ -53,6 +59,7 @@ impl Default for Options {
         Self {
             largest_value: 1 << 30,
             stream_memory: 256 << 20,
+            cache_memory: staticdb_disk::Settings::NORMAL.cache,
             without_missing: false,
         }
     }

@@ -1,7 +1,8 @@
 //! Everything on one disk of StaticDB.
 //!
 //! A [`Store`] saves commits in its log, keeps the newest changes in memory, and saves them as
-//! sorted tables, which are merged in the background. Large values have slots of their own.
+//! sorted tables, which are merged in the background. A cache keeps other objects in memory too,
+//! as far as there is room. Large values have slots of their own.
 //!
 //! It knows which keys it has, but nothing about other stores. Whoever uses several of them
 //! decides which one gets a commit, lets them save joint commits, and moves keys with a
@@ -20,6 +21,7 @@
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod cache;
 mod changes;
 mod compaction;
 mod entries;

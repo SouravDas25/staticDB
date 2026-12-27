@@ -13,7 +13,8 @@ use crate::mover::choose;
 use crate::opening::{Opened, open_stores};
 use crate::router::{Map, lock};
 use staticdb_disk::testing::{
-    Answer, Change, NO_LIMIT, Objects, SMALL, Waiting, check_slots, objects, read, waiting,
+    Answer, Change, NO_LIMIT, Objects, SMALL, Waiting, check_readers, check_slots, objects, read,
+    waiting, with_cache,
 };
 use staticdb_disk::{OpenStore, Ticket, Transfer};
 use staticdb_files::fake::{FakeDisk, Fault};
@@ -68,6 +69,8 @@ struct Stores {
     /// What everything has to be, not counting `commits`.
     objects: Objects,
     names: u64,
+    /// It decides how much they keep in their caches.
+    seed: u64,
 }
 
 fn source(disk: &FakeDisk) -> Source {
@@ -79,13 +82,13 @@ fn source(disk: &FakeDisk) -> Source {
     }
 }
 
-fn open(disks: &[FakeDisk], missing: Option<usize>) -> Result<Opened, Error> {
+fn open(disks: &[FakeDisk], missing: Option<usize>, seed: u64) -> Result<Opened, Error> {
     let there = disks
         .iter()
         .enumerate()
         .filter(|(at, _)| Some(*at) != missing);
     let sources = there.map(|(_, disk)| source(disk)).collect();
-    open_stores(sources, SMALL, true)
+    open_stores(sources, with_cache(SMALL, seed), true)
 }
 
 impl Stores {
@@ -93,7 +96,7 @@ impl Stores {
         let disks: Vec<_> = (0..count as u64)
             .map(|at| FakeDisk::new(seed + at))
             .collect();
-        let opened = open(&disks, None).unwrap();
+        let opened = open(&disks, None, seed).unwrap();
         let map = Map::new(
             opened.stores.iter().map(|(store, _)| store.territory()),
             true,
@@ -117,6 +120,7 @@ impl Stores {
             commits: Vec::new(),
             objects: Objects::new(),
             names: 0,
+            seed,
         }
     }
 
@@ -328,8 +332,21 @@ impl Stores {
                 self.start(&places, random);
             }
             self.work(there[random.below(there.len())], random);
+            if random.chance(3) {
+                self.check_readers();
+            }
             if self.disks.iter().any(FakeDisk::power_is_off) {
                 break;
+            }
+        }
+    }
+
+    /// Whatever has moved, been saved or failed so far, readers find what the stores have.
+    fn check_readers(&self) {
+        for (_, store) in &self.stores {
+            // Until everything is settled, readers do not see all of it, and some may be in doubt.
+            if !store.has_pending() && !store.shared().is_stopped() {
+                check_readers(store, (0..KEYS).map(key));
             }
         }
     }
@@ -426,7 +443,7 @@ impl Stores {
     fn open_again(&mut self, disks: Vec<FakeDisk>, missing: Option<usize>) {
         self.stores.clear();
         self.queues.iter_mut().for_each(VecDeque::clear);
-        let opened = open(&disks, missing).unwrap();
+        let opened = open(&disks, missing, self.seed).unwrap();
         let shared = opened.stores.iter().map(|(store, _)| store.territory());
         let map = Map::new(shared, missing.is_none()).unwrap();
         self.map = Arc::new(Mutex::new(map));
