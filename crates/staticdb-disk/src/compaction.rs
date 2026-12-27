@@ -551,7 +551,7 @@ impl Step {
             let own = &borders.territory.own;
             self.merge(slice, output, own, hasher, file, is_closing)
         };
-        let mut finished = Vec::new();
+        let mut finished = Vec::with_capacity(slices.len());
         // There can be more slices than threads, if only some of the tables are needed.
         for slices in slices.chunks(files.len()) {
             finished.extend(on_threads(slices, files, &merge)?);
@@ -772,7 +772,7 @@ fn on_threads(
         };
         threads.into_iter().map(join).collect()
     });
-    let mut finished = Vec::new();
+    let mut finished = Vec::with_capacity(results.len());
     for result in results {
         finished.extend(result?);
     }

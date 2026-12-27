@@ -61,7 +61,7 @@ pub(crate) fn open_stores(
     settings: Settings,
     without_missing: bool,
 ) -> Result<Opened, Error> {
-    let mut places = Vec::new();
+    let mut places = Vec::with_capacity(sources.len());
     // One after another, so that the same folder twice is always noticed.
     for source in sources {
         let place = Place::open((source.open)()?, source.limit);

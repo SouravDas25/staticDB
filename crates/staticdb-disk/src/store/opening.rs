@@ -224,7 +224,7 @@ impl Opening {
                 extra: Mutex::new(extra),
             }))
         };
-        let mut full = Vec::new();
+        let mut full = Vec::with_capacity(state.full.len());
         for (building, table) in state.full {
             let recent = build(building)?;
             full.push(Arc::new(FullTable { recent, ..table }));

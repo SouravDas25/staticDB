@@ -49,7 +49,8 @@ impl Shared {
         let alone = tables.taken.iter().chain(&tables.new);
         let alone = alone.map(std::slice::from_ref);
         let levels = tables.levels.iter().map(|level| &level[in_range(level)]);
-        let mut runs = Vec::new();
+        let count = tables.taken.len() + tables.new.len() + tables.levels.len();
+        let mut runs = Vec::with_capacity(count);
         for parts in alone.chain(levels) {
             runs.push(Run::open(parts, &start, &self.hasher, file)?);
         }

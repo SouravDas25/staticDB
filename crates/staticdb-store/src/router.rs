@@ -243,7 +243,7 @@ impl Router {
             let stores = self.stores.iter().enumerate();
             stores.filter(|(_, store)| store.number() != store_no)
         };
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(self.stores.len());
         for (at, _) in others().filter(|(_, store)| !self.is_removed(store.number())) {
             let (reply, result) = oneshot::channel();
             self.send_alone(at, Changes::new(), reply);
