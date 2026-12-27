@@ -1350,8 +1350,9 @@ the disk that the folder is on.
 Step 6 works and has tests for all of its parts, but these checks were put off while the code was
 split into several crates:
 
-- **Long crash runs with moves.** Commits over several stores survived 14,000 random runs with five
-  lives each before data could move. With moves and cleaning up, only short runs were done.
+- **Longer crash runs with moves.** So far, 6,000 random runs with five lives each were done, with
+  46,000 moves and 352,000 confirmed commits. Nothing was lost. Large values that move, and stores
+  that are nearly full, are rare in them.
 - **Power cuts at every step** of a move, of emptying a store and of taking it off the list.
 - **Deliberate breaks.** Break each safety rule of joint commits, moves and cleaning up, one at a
   time. A test has to notice every one.
