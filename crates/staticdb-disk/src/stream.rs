@@ -1,8 +1,8 @@
 //! Values as streams, so that they never have to fit in memory.
 //!
-//! A value is read and written in parts of nearly 256 KiB. Each part is a job of its own for
-//! the disk threads, so a slow client never holds up a thread. While one part is used, the
-//! next one is already on its way.
+//! A value is read and written in parts that fill one buffer each. Each part is a job of its own
+//! for the disk threads, so a slow client never holds up a thread. A stream has two buffers from
+//! the [pool](crate::buffers). While one part is used, the next one is already on its way.
 
 use std::io;
 use std::pin::Pin;
@@ -10,14 +10,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
+use crate::buffers::Buffer;
 use crate::store::Shared;
 use staticdb_files::{PageFile, Place};
 use staticdb_types::{DataType, Error, Object};
-
-/// How much memory a stream takes: a part on each side.
-pub const STREAM_MEMORY: usize = 512 << 10;
 
 /// Work for a disk thread.
 pub type DiskJob = Box<dyn FnOnce(&Shared, &mut PageFile) + Send>;
@@ -46,7 +44,8 @@ pub fn no_answer(_: oneshot::error::RecvError) -> Error {
 /// `Database::get_stream`.
 ///
 /// It gives the value as it was when it was opened, even if it is replaced or deleted
-/// meanwhile. Until it is dropped, the value keeps its place on the disk.
+/// meanwhile. Until it is dropped, the value keeps its place on the disk, and a large one also
+/// keeps memory that other streams may wait for.
 ///
 /// Reading fails if the disk no longer has what was written to it, or if the store is closed
 /// meanwhile. Everything before that was right.
@@ -63,7 +62,7 @@ pub struct ValueStream {
 #[derive(Debug)]
 enum Part {
     Whole(Arc<[u8]>),
-    Loaded(Vec<u8>),
+    Loaded(Buffer),
 }
 
 /// The part of a large value that is not in memory yet.
@@ -72,14 +71,11 @@ struct Rest {
     value: Arc<Place>,
     /// It does not keep the disk threads running, so the store can be closed.
     jobs: mpsc::WeakUnboundedSender<DiskJob>,
-    part_size: usize,
     /// Where the part after the coming one starts.
     next: u64,
-    coming: Option<oneshot::Receiver<Result<Vec<u8>, Error>>>,
+    coming: Option<oneshot::Receiver<Result<Buffer, Error>>>,
     /// Why reading failed. It cannot go on after that.
     error: Option<Error>,
-    /// Makes sure that all streams together do not take too much memory.
-    _memory: OwnedSemaphorePermit,
 }
 
 impl ValueStream {
@@ -97,23 +93,20 @@ impl ValueStream {
         data_type: DataType,
         value: Arc<Place>,
         jobs: mpsc::WeakUnboundedSender<DiskJob>,
-        part_size: usize,
-        memory: OwnedSemaphorePermit,
+        [first, second]: [Buffer; 2],
     ) -> Self {
         let mut rest = Rest {
             value,
             jobs,
-            part_size,
             next: 0,
             coming: None,
             error: None,
-            _memory: memory,
         };
-        rest.request(Vec::new());
+        rest.request(first);
         Self {
             size: rest.value.size(),
             data_type,
-            part: Part::Loaded(Vec::new()),
+            part: Part::Loaded(second),
             at: 0,
             rest: Some(rest),
         }
@@ -133,17 +126,17 @@ impl ValueStream {
 }
 
 impl Rest {
-    /// Asks for the next part, and reuses this memory for it.
-    fn request(&mut self, mut buffer: Vec<u8>) {
+    /// Asks for the next part, and uses this buffer for it. If there is none, the buffer goes back
+    /// to the pool.
+    fn request(&mut self, mut buffer: Buffer) {
         if self.next >= self.value.size() {
             self.coming = None;
             return;
         }
-        let (value, from, most) = (Arc::clone(&self.value), self.next, self.part_size);
-        self.next += most as u64;
+        let (value, from) = (Arc::clone(&self.value), self.next);
+        self.next += buffer.size() as u64;
         let read = move |_: &Shared, file: &mut PageFile| {
-            buffer.clear();
-            file.read_into(&value, from, most, &mut buffer)?;
+            buffer.load(file, &value, from)?;
             Ok(buffer)
         };
         self.coming = Some(match self.jobs.upgrade() {
@@ -153,23 +146,23 @@ impl Rest {
         });
     }
 
-    /// Gives the next part in exchange for the last one, or `None` at the end.
+    /// Puts the next part in the place of the last one. Gives `false` at the end.
     fn poll_next(
         &mut self,
         context: &mut Context<'_>,
-        last: &mut Vec<u8>,
-    ) -> Poll<Result<Option<Vec<u8>>, Error>> {
+        part: &mut Buffer,
+    ) -> Poll<Result<bool, Error>> {
         if let Some(error) = &self.error {
             return Poll::Ready(Err(error.clone()));
         }
         let Some(coming) = &mut self.coming else {
-            return Poll::Ready(Ok(None));
+            return Poll::Ready(Ok(false));
         };
         let result = ready!(Pin::new(coming).poll(context));
         match result.unwrap_or_else(|error| Err(no_answer(error))) {
-            Ok(part) => {
-                self.request(std::mem::take(last));
-                Poll::Ready(Ok(Some(part)))
+            Ok(next) => {
+                self.request(std::mem::replace(part, next));
+                Poll::Ready(Ok(true))
             }
             Err(error) => {
                 self.error = Some(error.clone());
@@ -192,7 +185,7 @@ impl AsyncRead for ValueStream {
         loop {
             let part = match &stream.part {
                 Part::Whole(bytes) => &bytes[..],
-                Part::Loaded(bytes) => &bytes[..],
+                Part::Loaded(buffer) => buffer.bytes(),
             };
             let left = &part[stream.at..];
             if !left.is_empty() {
@@ -201,43 +194,14 @@ impl AsyncRead for ValueStream {
                 stream.at += count;
                 return Poll::Ready(Ok(()));
             }
-            let (Some(rest), Part::Loaded(last)) = (&mut stream.rest, &mut stream.part) else {
+            let (Some(rest), Part::Loaded(buffer)) = (&mut stream.rest, &mut stream.part) else {
                 return Poll::Ready(Ok(()));
             };
-            match ready!(rest.poll_next(context, last)) {
-                Ok(Some(part)) => {
-                    stream.part = Part::Loaded(part);
-                    stream.at = 0;
-                }
-                Ok(None) => return Poll::Ready(Ok(())),
+            match ready!(rest.poll_next(context, buffer)) {
+                Ok(true) => stream.at = 0,
+                Ok(false) => return Poll::Ready(Ok(())),
                 Err(error) => return Poll::Ready(Err(io::Error::other(error))),
             }
         }
     }
-}
-
-/// Fills the buffer from a stream. It ends up shorter than `size` only at the end of the
-/// stream.
-pub async fn read_part(
-    mut input: Pin<&mut impl AsyncRead>,
-    buffer: &mut Vec<u8>,
-    size: usize,
-) -> io::Result<()> {
-    /// How much memory is prepared at once. Most values are much smaller than a part.
-    const STEP: usize = 16 << 10;
-    buffer.clear();
-    let mut filled = 0;
-    while filled < size {
-        if filled == buffer.len() {
-            buffer.resize((filled + STEP.max(filled)).min(size), 0);
-        }
-        let mut free = ReadBuf::new(&mut buffer[filled..]);
-        std::future::poll_fn(|context| input.as_mut().poll_read(context, &mut free)).await?;
-        if free.filled().is_empty() {
-            break;
-        }
-        filled += free.filled().len();
-    }
-    buffer.truncate(filled);
-    Ok(())
 }

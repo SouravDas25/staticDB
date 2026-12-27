@@ -16,15 +16,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncRead;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
+use crate::buffers::{BufferPool, read_full};
 use crate::changes::{Changes, Upload, Uploaded};
 use crate::entries::{MAX_ENTRIES, MOST_ENTRY_HEAD};
 use crate::queue::{Queue, QueuePlace, Received};
 use crate::space::Fill;
 use crate::store;
 use crate::store::{Answer, Found, Shared, Ticket, Value, Waiting};
-use crate::stream::{DiskJob, ValueStream, no_answer, read_part, start_job};
+use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
 use staticdb_joint::Wake;
@@ -308,37 +309,31 @@ impl Store {
         Ok(Found::Here(Some(Object { data_type, bytes })))
     }
 
-    /// The same as a stream. A large value first waits for one of these permits, because it
-    /// takes [`STREAM_MEMORY`](crate::STREAM_MEMORY).
+    /// The same as a stream. A large value first waits for two of these buffers.
     pub async fn get_stream(
         &self,
         key: &[u8],
-        streams: &Arc<Semaphore>,
+        buffers: &Arc<BufferPool>,
     ) -> Result<Found<ValueStream>, Error> {
-        let mut found = self.find(key).await?;
-        let mut memory = None;
-        if matches!(found, Found::Here(Some(Value::Large(..)))) {
-            memory = Some(permit(streams).await);
+        let mut pair = None;
+        loop {
+            let (data_type, value) = match self.find(key).await? {
+                Found::Elsewhere => return Ok(Found::Elsewhere),
+                Found::Here(None) => return Ok(Found::Here(None)),
+                Found::Here(Some(Value::Small(object))) => {
+                    return Ok(Found::Here(Some(ValueStream::small(object))));
+                }
+                Found::Here(Some(Value::Large(data_type, value))) => (data_type, value),
+            };
+            if let Some(pair) = pair {
+                let disk = self.disk.downgrade();
+                let stream = ValueStream::large(data_type, value, disk, pair);
+                return Ok(Found::Here(Some(stream)));
+            }
             // It is looked up again after waiting. Until then, its room can be used again.
-            found = self.find(key).await?;
+            drop(value);
+            pair = Some(buffers.take_pair().await);
         }
-        Ok(match found {
-            Found::Elsewhere => Found::Elsewhere,
-            Found::Here(None) => Found::Here(None),
-            Found::Here(Some(Value::Small(object))) => {
-                Found::Here(Some(ValueStream::small(object)))
-            }
-            Found::Here(Some(Value::Large(data_type, value))) => {
-                let memory = match memory {
-                    Some(memory) => memory,
-                    None => permit(streams).await,
-                };
-                let (disk, part) = (self.disk.downgrade(), self.shared.most_small());
-                Found::Here(Some(ValueStream::large(
-                    data_type, value, disk, part, memory,
-                )))
-            }
-        })
     }
 
     /// Writes the large values of a commit to this store, which it is for. Some may have been
@@ -347,7 +342,7 @@ impl Store {
         &self,
         part: &mut Changes,
         others: &[Arc<Self>],
-        streams: &Semaphore,
+        buffers: &Arc<BufferPool>,
     ) -> Result<(), Error> {
         let most_small = self.shared.most_small();
         let mut written = Vec::new();
@@ -359,7 +354,7 @@ impl Store {
         }
         let elsewhere = part.uploaded_elsewhere(|large| self.shared.has(large));
         for (key, value) in elsewhere {
-            let copy = self.copy_large(&value, others, streams).await?;
+            let copy = self.copy_large(&value, others, buffers).await?;
             written.push((key, copy));
         }
         if !written.is_empty() {
@@ -371,48 +366,45 @@ impl Store {
         Ok(())
     }
 
-    /// Copies a large value from one of the others to this store.
+    /// Copies a large value from one of the others to this store. It may wait for a buffer,
+    /// because a commit holds nothing at this point that a stream needs to go on.
     async fn copy_large(
         &self,
         value: &Arc<Place>,
         others: &[Arc<Self>],
-        streams: &Semaphore,
+        buffers: &Arc<BufferPool>,
     ) -> Result<Unflushed, Error> {
         let mut others = others.iter();
         let from = others.find(|store| store.shared.has(value));
         let from = from.ok_or(Error::Invalid("a value was uploaded to another database"))?;
-        // It is only closed together with the database.
-        let _memory = streams.acquire().await;
+        let mut buffer = buffers.take_one().await;
         let size = value.size();
         let start = move |shared: &Shared, _: &mut PageFile| shared.start_upload(Some(size));
         let mut writing = self.on_disk(start).await?;
-        let most = self.shared.most_small();
-        let mut done = 0;
-        while done < size {
-            let value = Arc::clone(value);
+        while writing.size() < size {
+            let (value, done) = (Arc::clone(value), writing.size());
             let read = move |_: &Shared, file: &mut PageFile| {
-                let mut part = Vec::new();
-                file.read_into(&value, done, most, &mut part)?;
-                Ok(part)
+                buffer.load(file, &value, done)?;
+                Ok(buffer)
             };
-            let part = from.on_disk(read).await?;
-            done += part.len() as u64;
+            buffer = from.on_disk(read).await?;
             let write = move |shared: &Shared, file: &mut PageFile| {
-                shared.write_upload(&mut writing, file, &part)?;
-                Ok(writing)
+                shared.write_upload(&mut writing, file, buffer.bytes())?;
+                Ok((writing, buffer))
             };
-            writing = self.on_disk(write).await?;
+            (writing, buffer) = self.on_disk(write).await?;
         }
         Ok(writing.finish())
     }
 
-    /// Writes a value to the disk while it arrives. It can be at most this large. It takes
-    /// [`STREAM_MEMORY`](crate::STREAM_MEMORY), which the caller has to see to.
+    /// Writes a value to the disk while it arrives. It can be at most this large. Unless its size
+    /// is known to be small, it first waits for two of these buffers.
     pub async fn upload(
         &self,
         input: impl AsyncRead,
         size: Option<u64>,
         largest: u64,
+        buffers: &Arc<BufferPool>,
     ) -> Result<Upload, Error> {
         const WRONG_SIZE: Error = Error::Invalid("the value does not have the size that was given");
         let check_size = |total: u64| match size {
@@ -421,56 +413,66 @@ impl Store {
             _ => Ok(()),
         };
         check_size(size.unwrap_or(0))?;
-        let part_size = self.shared.most_small();
+        let mut input = pin!(input);
+        let from_input = |error| Error::Input(Arc::new(error));
+        let most_small = self.shared.most_small();
+
+        let small = size.and_then(|size| usize::try_from(size).ok());
+        if let Some(size) = small.filter(|size| *size < most_small) {
+            // With room for one byte more, an input that is too long is noticed.
+            let mut bytes = vec![0; size + 1];
+            let count = read_full(input, &mut bytes).await.map_err(from_input)?;
+            if count != size {
+                return Err(WRONG_SIZE);
+            }
+            return Ok(Upload(Uploaded::Small(bytes[..size].into())));
+        }
+
+        let [mut part, mut spare] = buffers.take_pair().await;
         let start = |size| self.on_disk(move |shared, _| shared.start_upload(size));
         // An upload that cannot fit is refused before anything is read.
         let mut upload: Option<Writing> = match size {
-            Some(size) if size > part_size as u64 => Some(start(Some(size)).await?),
-            _ => None,
+            Some(size) => Some(start(Some(size)).await?),
+            None => None,
         };
-
-        let mut input = pin!(input);
-        let from_input = |error| Error::Input(Arc::new(error));
-        let mut part = Vec::new();
-        let mut spare = Vec::new();
         let mut total = 0;
-        let read = read_part(input.as_mut(), &mut part, part_size);
-        read.await.map_err(from_input)?;
-        loop {
-            total += part.len() as u64;
+        part.fill(input.as_mut()).await.map_err(from_input)?;
+        let (writing, pair) = loop {
+            total += part.bytes().len() as u64;
             check_size(total)?;
-            let is_last = part.len() < part_size;
+            let is_last = !part.is_full();
             if is_last && size.is_some_and(|size| size != total) {
                 return Err(WRONG_SIZE);
             }
             let mut writing = match upload.take() {
                 Some(upload) => upload,
-                None if is_last => return Ok(Upload(Uploaded::Small(part.into()))),
+                None if is_last && total < most_small as u64 => {
+                    return Ok(Upload(Uploaded::Small(part.bytes().into())));
+                }
                 None => start(None).await?,
             };
-            if part.is_empty() {
-                upload = Some(writing);
-                break;
+            if part.bytes().is_empty() {
+                break (writing, [part, spare]);
             }
             let written = start_job(&self.disk, move |shared, file| {
-                shared.write_upload(&mut writing, file, &part)?;
+                shared.write_upload(&mut writing, file, part.bytes())?;
                 Ok((writing, part))
             });
             // The next part is read while this one is written.
-            let mut next = std::mem::take(&mut spare);
-            next.clear();
             if !is_last {
-                let read = read_part(input.as_mut(), &mut next, part_size);
+                let read = spare.fill(input.as_mut());
                 read.await.map_err(from_input)?;
             }
             let (writing, used) = written.await.map_err(no_answer)??;
-            upload = Some(writing);
             if is_last {
-                break;
+                break (writing, [used, spare]);
             }
-            (part, spare) = (next, used);
-        }
-        let value = upload.expect("it was started").finish();
+            upload = Some(writing);
+            (part, spare) = (spare, used);
+        };
+        // Others may wait for them.
+        drop(pair);
+        let value = writing.finish();
         let flushed = self.flush().await?;
         Ok(Upload(Uploaded::Large(Arc::new(value.after(&flushed)))))
     }
@@ -508,11 +510,6 @@ impl Store {
         self.jobs.close();
         lock(&self.closed).take()
     }
-}
-
-async fn permit(streams: &Arc<Semaphore>) -> OwnedSemaphorePermit {
-    let permit = Arc::clone(streams).acquire_owned().await;
-    permit.expect("it is only closed together with the database")
 }
 
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {

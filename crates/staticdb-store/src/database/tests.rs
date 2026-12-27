@@ -2,6 +2,7 @@
 
 mod crashes;
 mod folders;
+mod streams;
 
 use std::pin::pin;
 use std::time::Duration;

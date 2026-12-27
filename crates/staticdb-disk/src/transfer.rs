@@ -29,6 +29,9 @@ pub struct Transfer {
     new_file: PageFile,
     copies: Copies,
     most_small: usize,
+    /// For copying large values. It is not from the pool for streams. While a range is closed for
+    /// writes, nobody should have to wait until a slow client gives a buffer back.
+    buffer: Vec<u8>,
 }
 
 impl Transfer {
@@ -37,13 +40,15 @@ impl Transfer {
     }
 
     pub fn new(old: &Arc<Shared>, new: &Arc<Shared>) -> io::Result<Self> {
+        let most_small = old.most_small();
         Ok(Self {
             old: Arc::clone(old),
             new: Arc::clone(new),
             old_file: old.open_file()?,
             new_file: new.open_file()?,
             copies: Copies::new(),
-            most_small: old.most_small(),
+            most_small,
+            buffer: Vec::with_capacity(most_small),
         })
     }
 
@@ -89,15 +94,14 @@ impl Transfer {
 
     fn copy_large(&mut self, value: &Place) -> Result<(Unflushed, OwnerId), Error> {
         let mut writing = self.new.start_upload(Some(value.size()))?;
-        let mut part = Vec::new();
         let mut done = 0;
         while done < value.size() {
-            part.clear();
+            self.buffer.clear();
             self.old_file
-                .read_into(value, done, self.most_small, &mut part)?;
+                .read_into(value, done, self.most_small, &mut self.buffer)?;
             self.new
-                .write_upload(&mut writing, &mut self.new_file, &part)?;
-            done += part.len() as u64;
+                .write_upload(&mut writing, &mut self.new_file, &self.buffer)?;
+            done += self.buffer.len() as u64;
         }
         let owner = writing.owner();
         Ok((writing.finish(), owner))

@@ -1,3 +1,4 @@
+mod buffers;
 mod full;
 mod space;
 mod streams;
@@ -49,7 +50,7 @@ struct Store {
     store: super::Store,
     shared: Arc<Shared>,
     largest_value: u64,
-    streams: Arc<Semaphore>,
+    buffers: Arc<BufferPool>,
 }
 
 /// How it is opened.
@@ -57,6 +58,7 @@ struct Options {
     limit: Option<u64>,
     largest_value: u64,
     stream_memory: usize,
+    stream_buffer: usize,
 }
 
 impl Default for Options {
@@ -65,6 +67,7 @@ impl Default for Options {
             limit: None,
             largest_value: 1 << 30,
             stream_memory: 256 << 20,
+            stream_buffer: SMALL.most_small,
         }
     }
 }
@@ -78,11 +81,12 @@ impl Store {
         let disk = Arc::new(disk()?);
         let (store, recovery) = store::Store::open(disk, settings, options.limit)?;
         let store = super::Store::start(store, recovery)?;
+        let (memory, size) = (options.stream_memory, options.stream_buffer);
         Ok(Self {
             shared: Arc::clone(store.shared()),
             store,
             largest_value: options.largest_value,
-            streams: Arc::new(Semaphore::new(options.stream_memory / crate::STREAM_MEMORY)),
+            buffers: BufferPool::new(memory, size, settings.most_small),
         })
     }
 
@@ -91,7 +95,7 @@ impl Store {
             return Err(Error::TooLarge("the value is too large"));
         }
         let result = async {
-            self.store.prepare(&mut changes, &[], &self.streams).await?;
+            self.store.prepare(&mut changes, &[], &self.buffers).await?;
             let place = self.store.place().await?;
             let (reply, result) = oneshot::channel();
             self.store.send(changes, Ticket::Own(reply), Some(place));
@@ -101,8 +105,8 @@ impl Store {
     }
 
     async fn upload(&self, input: impl AsyncRead, size: Option<u64>) -> Result<Upload, Error> {
-        let _memory = self.streams.acquire().await;
-        let result = self.store.upload(input, size, self.largest_value).await;
+        let (largest, buffers) = (self.largest_value, &self.buffers);
+        let result = self.store.upload(input, size, largest, buffers).await;
         self.count_refused(result)
     }
 
@@ -118,7 +122,7 @@ impl Store {
     }
 
     async fn get_stream(&self, key: &str) -> Result<Option<ValueStream>, Error> {
-        let stream = self.store.get_stream(key.as_bytes(), &self.streams);
+        let stream = self.store.get_stream(key.as_bytes(), &self.buffers);
         stream.await.map(here)
     }
 
@@ -138,12 +142,19 @@ impl Store {
         self.store.recovery()
     }
 
+    /// Closes the store. No streams may be left, so all buffers have to be back.
     async fn close(self) {
+        assert_eq!(self.close_with_streams().await.in_use(), 0);
+    }
+
+    async fn close_with_streams(self) -> Arc<BufferPool> {
         let closed = self.store.close();
+        let buffers = Arc::clone(&self.buffers);
         drop(self);
         if let Some(closed) = closed {
             let _ = closed.await;
         }
+        buffers
     }
 }
 

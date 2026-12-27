@@ -40,9 +40,20 @@ pub struct Options {
     /// The largest value that is accepted, 1 GiB by default. Larger ones that are there
     /// already can still be read.
     pub largest_value: u64,
-    /// How much memory all uploads, and all downloads of large values, can take together,
-    /// 256 MiB by default. Each one takes half a MiB. If there is too little, new ones wait.
+    /// How much memory the buffers for all uploads and all downloads of large values can take
+    /// together, 256 MiB by default. Each of them uses two buffers. If too few are free, new ones
+    /// wait until others have ended.
+    ///
+    /// There are always at least two buffers, even if they take more than this. A buffer is made
+    /// when it is needed for the first time, and is kept until the database is closed. A task that
+    /// uploads what it downloads at the same time needs four. If all buffers belong to such tasks
+    /// that have only two yet, they wait for each other for ever.
     pub stream_memory: usize,
+    /// How large each of these buffers is, 255 KiB by default. That is also how much is read or
+    /// written at once. It is rounded down to a multiple of 4,080 bytes. If it is less than
+    /// 255 KiB, it counts as 255 KiB, and if it is more than half of
+    /// [`stream_memory`](Self::stream_memory), as that half.
+    pub stream_buffer: usize,
     /// How much memory each folder can take to keep objects that are saved already, so that reading
     /// them again does not need the disk. It is 256 MiB by default. The ones that are not read go
     /// first. It covers objects of up to 256 KiB with their keys, and about 170 bytes more for each.
@@ -59,6 +70,7 @@ impl Default for Options {
         Self {
             largest_value: 1 << 30,
             stream_memory: 256 << 20,
+            stream_buffer: staticdb_disk::Settings::NORMAL.most_small,
             cache_memory: staticdb_disk::Settings::NORMAL.cache,
             without_missing: false,
         }

@@ -8,19 +8,19 @@ use tokio::io::{AsyncReadExt, ReadBuf};
 use super::*;
 
 /// How much is read or written at once.
-const PART: usize = SMALL.most_small;
+pub(super) const PART: usize = SMALL.most_small;
 
 /// Gives its bytes in pieces of random sizes, and often has to be asked again.
-struct Input {
+pub(super) struct Input {
     bytes: Vec<u8>,
     at: usize,
     random: Random,
     /// It fails after this many bytes.
-    fail_at: Option<usize>,
+    pub(super) fail_at: Option<usize>,
 }
 
 impl Input {
-    fn new(bytes: &[u8], seed: u64) -> Self {
+    pub(super) fn new(bytes: &[u8], seed: u64) -> Self {
         Self {
             bytes: bytes.to_vec(),
             at: 0,
@@ -54,13 +54,13 @@ impl AsyncRead for Input {
     }
 }
 
-async fn read_all(mut stream: ValueStream) -> io::Result<Vec<u8>> {
+pub(super) async fn read_all(mut stream: ValueStream) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     stream.read_to_end(&mut bytes).await?;
     Ok(bytes)
 }
 
-fn uploaded(key: &str, value: Upload) -> Changes {
+pub(super) fn uploaded(key: &str, value: Upload) -> Changes {
     let mut changes = Changes::new();
     let video = DataType::label("video/mp4").unwrap();
     changes.set_uploaded(key, value, video).unwrap();
@@ -68,7 +68,7 @@ fn uploaded(key: &str, value: Upload) -> Changes {
 }
 
 /// Uploads this value and commits it.
-async fn put(store: &Store, key: &str, bytes: &[u8]) {
+pub(super) async fn put(store: &Store, key: &str, bytes: &[u8]) {
     let value = store.upload(bytes, None).await.unwrap();
     store.commit(uploaded(key, value)).await.unwrap();
 }
@@ -240,7 +240,7 @@ async fn faults_during_an_upload_lose_nothing() {
 }
 
 /// Polls a future this many times and then drops it. Gives its result if it was finished.
-async fn cancel_after<F: Future>(future: F, polls: usize) -> Option<F::Output> {
+pub(super) async fn cancel_after<F: Future>(future: F, polls: usize) -> Option<F::Output> {
     let mut future = std::pin::pin!(future);
     for _ in 0..polls {
         let mut context = Context::from_waker(Waker::noop());
@@ -394,7 +394,7 @@ async fn slow_streams_do_not_hold_up_others() {
     let disk = FakeDisk::new(1);
     let copy = disk.clone();
     let options = Options {
-        stream_memory: 40 * crate::STREAM_MEMORY,
+        stream_memory: 40 * 2 * PART,
         ..Options::default()
     };
     let store = Store::start(move || Ok(copy), SMALL, options);
@@ -534,10 +534,12 @@ async fn a_store_can_be_closed_while_streams_are_open() {
     put(&store, "key", &bytes).await;
     let mut stream = store.get_stream("key").await.unwrap().unwrap();
     let value = store.upload(&bytes[..], None).await.unwrap();
-    store.close().await;
+    let buffers = store.close_with_streams().await;
     // At most two parts were read ahead.
     let mut found = Vec::new();
     assert!(stream.read_to_end(&mut found).await.is_err());
+    drop(stream);
+    assert_eq!(buffers.in_use(), 0);
     assert!(found.len() <= 2 * PART && found[..] == bytes[..found.len()]);
 
     // The slots of this value say nothing about any other store.
