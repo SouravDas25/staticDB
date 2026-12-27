@@ -20,14 +20,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::changes::{Changes, Upload, Uploaded};
 use crate::entries::{MAX_ENTRIES, MOST_ENTRY_HEAD};
-use crate::large::{Large, UnflushedValue, Uploading};
-use crate::queue::{Place, Queue, Received};
+use crate::queue::{Queue, QueuePlace, Received};
 use crate::space::Fill;
 use crate::store;
-use crate::store::{Answer, Flushed, Found, Shared, Ticket, Value, Waiting};
+use crate::store::{Answer, Found, Shared, Ticket, Value, Waiting};
 use crate::stream::{DiskJob, ValueStream, no_answer, read_part, start_job};
 use crate::wal::Recovery;
-use staticdb_files::{Disk, PageFile};
+use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
 use staticdb_joint::Wake;
 use staticdb_types::{CommitNo, Error, Object, Territory};
 
@@ -90,7 +89,7 @@ type Answered<T> = oneshot::Sender<Result<T, Error>>;
 /// Something for the writer thread.
 enum Job {
     /// It has a place in the queue until it is saved, unless it comes from the mover.
-    Commit(Waiting, Option<Place>),
+    Commit(Waiting, Option<QueuePlace>),
     Compact(Answered<()>),
     /// Something was refused because there is too little room, so look for more.
     MakeRoom,
@@ -244,13 +243,13 @@ impl Store {
     }
 
     /// Waits for a place in the queue for commits.
-    pub async fn place(&self) -> Result<Place, Error> {
+    pub async fn place(&self) -> Result<QueuePlace, Error> {
         self.jobs.place().await.ok_or(Error::Unavailable)
     }
 
     /// Puts a commit into the queue. If the writer is gone, whoever waits for the commit gets
     /// an error.
-    pub fn send(&self, changes: Changes, ticket: Ticket, place: Option<Place>) {
+    pub fn send(&self, changes: Changes, ticket: Ticket, place: Option<QueuePlace>) {
         let waiting = Waiting {
             changes,
             ticket,
@@ -302,7 +301,7 @@ impl Store {
         };
         let read = move |_: &Shared, file: &mut PageFile| {
             let mut bytes = Vec::new();
-            value.read(file, 0, usize::MAX, &mut bytes)?;
+            file.read_into(&value, 0, usize::MAX, &mut bytes)?;
             Ok(bytes.into())
         };
         let bytes = self.on_disk(read).await?;
@@ -320,7 +319,7 @@ impl Store {
         let mut memory = None;
         if matches!(found, Found::Here(Some(Value::Large(..)))) {
             memory = Some(permit(streams).await);
-            // It is looked up again after waiting. Until then, its slots can be used again.
+            // It is looked up again after waiting. Until then, its room can be used again.
             found = self.find(key).await?;
         }
         Ok(match found {
@@ -375,10 +374,10 @@ impl Store {
     /// Copies a large value from one of the others to this store.
     async fn copy_large(
         &self,
-        value: &Arc<Large>,
+        value: &Arc<Place>,
         others: &[Arc<Self>],
         streams: &Semaphore,
-    ) -> Result<UnflushedValue, Error> {
+    ) -> Result<Unflushed, Error> {
         let mut others = others.iter();
         let from = others.find(|store| store.shared.has(value));
         let from = from.ok_or(Error::Invalid("a value was uploaded to another database"))?;
@@ -393,7 +392,7 @@ impl Store {
             let value = Arc::clone(value);
             let read = move |_: &Shared, file: &mut PageFile| {
                 let mut part = Vec::new();
-                value.read(file, done, most, &mut part)?;
+                file.read_into(&value, done, most, &mut part)?;
                 Ok(part)
             };
             let part = from.on_disk(read).await?;
@@ -425,7 +424,7 @@ impl Store {
         let part_size = self.shared.most_small();
         let start = |size| self.on_disk(move |shared, _| shared.start_upload(size));
         // An upload that cannot fit is refused before anything is read.
-        let mut upload: Option<Uploading> = match size {
+        let mut upload: Option<Writing> = match size {
             Some(size) if size > part_size as u64 => Some(start(Some(size)).await?),
             _ => None,
         };
@@ -473,7 +472,7 @@ impl Store {
         }
         let value = upload.expect("it was started").finish();
         let flushed = self.flush().await?;
-        Ok(Upload(Uploaded::Large(value.after(&flushed))))
+        Ok(Upload(Uploaded::Large(Arc::new(value.after(&flushed)))))
     }
 
     /// Merges everything that is saved by now. The answer comes when that is done.
@@ -927,7 +926,7 @@ fn run(store: &mut store::Store, background: &Background, counters: &Counters, q
 
 /// Wakes the threads that have something to do now.
 fn wake_others(store: &store::Store, background: &Background) {
-    if store.shared().has_freed_slots() {
+    if store.shared().has_freed_space() {
         background.merger.signal.wake();
     }
     // A full table may have waited for a joint commit.
@@ -938,7 +937,10 @@ fn wake_others(store: &store::Store, background: &Background) {
 
 /// Takes the commits from the front of the queue that fit into one group. Those that need
 /// room in a full store will be refused.
-fn next_group(store: &store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waiting, Option<Place>)> {
+fn next_group(
+    store: &store::Store,
+    jobs: &mut VecDeque<Job>,
+) -> Vec<(Waiting, Option<QueuePlace>)> {
     let mut group = Vec::new();
     let mut size = 0;
     while let Some(Job::Commit(waiting, _)) = jobs.front() {
@@ -1000,7 +1002,7 @@ fn commit(
     store: &mut store::Store,
     saver: &Signal,
     counters: &Counters,
-    group: Vec<(Waiting, Option<Place>)>,
+    group: Vec<(Waiting, Option<QueuePlace>)>,
 ) {
     // The places are free again at the end.
     let (group, _places): (Vec<_>, Vec<_>) = group.into_iter().unzip();

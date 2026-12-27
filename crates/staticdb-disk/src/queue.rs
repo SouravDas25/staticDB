@@ -32,7 +32,7 @@ pub enum Received {
 }
 
 /// Belongs to an item that is in the queue or being worked on.
-pub type Place = OwnedSemaphorePermit;
+pub type QueuePlace = OwnedSemaphorePermit;
 
 impl<T> Queue<T> {
     pub fn new(places: usize) -> Self {
@@ -52,7 +52,7 @@ impl<T> Queue<T> {
     }
 
     /// Waits until there is room for one more. Gives `None` if the thread is gone.
-    pub async fn place(&self) -> Option<Place> {
+    pub async fn place(&self) -> Option<QueuePlace> {
         Arc::clone(&self.places).acquire_owned().await.ok()
     }
 

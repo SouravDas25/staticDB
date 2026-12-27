@@ -16,7 +16,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::members::{self, StoreFile};
 use crate::opening::Opened;
-use staticdb_disk::{Changes, Place, STREAM_MEMORY, Store, Ticket};
+use staticdb_disk::{Changes, QueuePlace, STREAM_MEMORY, Store, Ticket};
 use staticdb_joint::{JointHead, JointNo, Reply, Then};
 use staticdb_types::{Error, HashRange, KeyHash, KeyHasher, Territory, check_key};
 
@@ -336,7 +336,7 @@ impl Router {
         &self,
         version: u64,
         mut parts: Vec<Part>,
-        mut places: Vec<Place>,
+        mut places: Vec<QueuePlace>,
     ) -> Result<Started, Error> {
         // As long as this is locked, no keys can move, and none can be closed.
         let routing = self.routing();
@@ -373,7 +373,13 @@ impl Router {
 
     /// Puts all parts of a joint commit into the queues. `then` is done at the moment when
     /// readers can see it.
-    fn start_joint(&self, parts: Vec<Part>, places: Vec<Place>, reply: Reply, then: Option<Then>) {
+    fn start_joint(
+        &self,
+        parts: Vec<Part>,
+        places: Vec<QueuePlace>,
+        reply: Reply,
+        then: Option<Then>,
+    ) {
         let stores = || parts.iter().map(|(at, _)| &self.stores[*at]);
         let numbers = stores().map(|store| store.number()).collect();
         let wake = stores().map(|store| store.wake()).collect();

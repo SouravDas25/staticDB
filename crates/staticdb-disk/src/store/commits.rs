@@ -9,10 +9,9 @@ use std::sync::{Arc, PoisonError};
 
 use crate::changes::{Change as KeyChange, Changes};
 use crate::handover::{Handover, Taken};
-use crate::large::Large;
 use crate::levels::Part;
 use crate::wal::Wal;
-use staticdb_files::{Lock, SaveError};
+use staticdb_files::{Lock, Place, SaveError};
 use staticdb_joint::{Joint, JointHead, JointNo, JointPart, Reply, Settled, Then, Verdict, Wake};
 use staticdb_types::{Bound, CommitNo, Error, HashRange, KeyHash, KeyHasher, KeyId, Territory};
 
@@ -29,7 +28,7 @@ pub struct Half {
     pub(super) number: CommitNo,
     pub(super) recent: Arc<Recent>,
     /// The new large value of each key that is changed, or `None` if it has none.
-    pub(super) large: Vec<(KeyId, KeyHash, Option<Arc<Large>>)>,
+    pub(super) large: Vec<(KeyId, KeyHash, Option<Arc<Place>>)>,
     pub(super) handover: Option<Handover>,
 }
 
@@ -72,7 +71,7 @@ pub(super) fn make_visible(mut halves: Vec<Half>, then: Option<Then>) {
 
 impl Half {
     /// Lets readers see the changes, and collects the large values that they replace.
-    pub(super) fn show(&self, old: &mut Vec<Arc<Large>>) {
+    pub(super) fn show(&self, old: &mut Vec<Arc<Place>>) {
         let shared = &self.shared;
         let values = shared.large.write();
         let mut values = values.unwrap_or_else(PoisonError::into_inner);
@@ -94,7 +93,7 @@ impl Half {
         &self,
         handover: &Handover,
         layers: &mut Layers,
-        old: &mut Vec<Arc<Large>>,
+        old: &mut Vec<Arc<Place>>,
     ) {
         let values = self.shared.large.write();
         let mut values = values.unwrap_or_else(PoisonError::into_inner);

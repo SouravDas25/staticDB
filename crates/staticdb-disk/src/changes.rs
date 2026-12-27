@@ -4,17 +4,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::handover::Handover;
-use crate::large::Large;
 use crate::stored::{MOST_SMALL, Pointer, Stored};
-use staticdb_files::RANGE;
+use staticdb_files::{Place, PlaceInfo};
 use staticdb_types::{DataType, Error, Object, check_key};
 
 /// The most that the changes of one commit can take.
 pub const MAX_CHANGES: usize = 64 << 20;
 /// What comes before the key of each change.
 pub const CHANGE_HEAD: usize = 8;
-/// The owner number and size of a large value, in front of its slot ranges.
-pub const POINTER_HEAD: usize = 16;
 
 /// A value that was uploaded, but does not belong to a key yet. A large one is on the disk
 /// already. Made with `Database::upload`, and used with
@@ -28,7 +25,7 @@ pub struct Upload(pub Uploaded);
 pub enum Uploaded {
     /// It turned out to be small, so it is saved together with its key.
     Small(Arc<[u8]>),
-    Large(Arc<Large>),
+    Large(Arc<Place>),
 }
 
 impl Upload {
@@ -60,7 +57,7 @@ pub struct Changes {
 pub enum Change {
     Delete,
     Set(Object),
-    SetLarge(DataType, Arc<Large>),
+    SetLarge(DataType, Arc<Place>),
 }
 
 impl Change {
@@ -188,8 +185,8 @@ impl Changes {
     #[doc(hidden)]
     pub fn uploaded_elsewhere(
         &self,
-        is_here: impl Fn(&Large) -> bool,
-    ) -> Vec<(String, Arc<Large>)> {
+        is_here: impl Fn(&Place) -> bool,
+    ) -> Vec<(String, Arc<Place>)> {
         let mut elsewhere = Vec::new();
         for (key, change) in &self.by_key {
             if let Change::SetLarge(_, large) = change
@@ -240,7 +237,7 @@ impl Changes {
     }
 
     #[doc(hidden)]
-    pub fn uploaded(&self) -> impl Iterator<Item = &Large> {
+    pub fn uploaded(&self) -> impl Iterator<Item = &Place> {
         self.by_key.values().filter_map(|change| match change {
             Change::SetLarge(_, large) => Some(&**large),
             _ => None,
@@ -279,14 +276,14 @@ impl Changes {
 
     /// Puts a value that is on the right disk now in the place of the one from before.
     #[doc(hidden)]
-    pub fn set_large(&mut self, key: &str, large: Arc<Large>) -> Result<(), Error> {
+    pub fn set_large(&mut self, key: &str, large: Place) -> Result<(), Error> {
         let data_type = match self.by_key.get(key) {
             Some(Change::Set(object)) => object.data_type.clone(),
             Some(Change::SetLarge(data_type, _)) => data_type.clone(),
             Some(Change::Delete) | None => unreachable!("the changes stay the same meanwhile"),
         };
-        // The slots can be scattered, and then the list of them is long.
-        self.change(key, Change::SetLarge(data_type, large))
+        // Its place can be in many parts, and then what is saved about it is long.
+        self.change(key, Change::SetLarge(data_type, Arc::new(large)))
     }
 
     fn change(&mut self, key: &str, change: Change) -> Result<(), Error> {
@@ -311,12 +308,10 @@ fn change_size(key: &str, change: &Change) -> usize {
         Change::Delete => 0,
         // Whatever is over the limit is moved somewhere else before the commit.
         Change::Set(object) if object.bytes.len() > MOST_SMALL => {
-            label(&object.data_type) + POINTER_HEAD + RANGE
+            label(&object.data_type) + PlaceInfo::SHORTEST
         }
         Change::Set(object) => label(&object.data_type) + object.bytes.len(),
-        Change::SetLarge(data_type, large) => {
-            label(data_type) + POINTER_HEAD + RANGE * large.ranges().len()
-        }
+        Change::SetLarge(data_type, large) => label(data_type) + large.info_length(),
     };
     CHANGE_HEAD + key.len() + rest
 }

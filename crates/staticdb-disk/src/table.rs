@@ -16,12 +16,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::stored::{Pointer, Stored};
-use staticdb_files::{BLOCK_DATA, OwnerId, PAGES, PageFile, Slots};
+use staticdb_files::{OwnerId, PIECE, PageFile, Place};
 use staticdb_types::{
     Bound, CommitNo, DataType, Error, HashedKey, Input, MAX_KEY, Object, Problem,
 };
 
-pub use build::{Builder, Unflushed};
+pub use build::{Builder, UnflushedTable};
 pub use cursor::Cursor;
 pub use heads::Heads;
 pub use info::{TableInfo, read_table, write_table};
@@ -29,12 +29,15 @@ pub use info::{TableInfo, read_table, write_table};
 use filter::Filter;
 use index::Index;
 
+/// A table is cut into blocks of this many bytes. Each is one piece of its place, so reading one
+/// takes a single read of 4 KiB.
+pub const BLOCK: usize = PIECE;
 /// Each block of objects starts with the place of the first object that starts in it.
 const START_SIZE: usize = 2;
 /// No object starts in this block.
 const NO_START: [u8; START_SIZE] = [0xFF; START_SIZE];
 /// How many bytes of objects fit in a block.
-const PIECE: usize = BLOCK_DATA - START_SIZE;
+const OBJECTS: usize = BLOCK - START_SIZE;
 
 /// What an object is. The numbers are part of the format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,14 +54,12 @@ const POINTER: usize = 16;
 const DAMAGED_OBJECT: Problem = "an object is damaged";
 
 pub struct Table {
-    owner: OwnerId,
-    blocks: u32,
+    place: Place,
     /// How many keys it has, deleted ones included.
     objects: u32,
     deletes: u32,
     /// The lowest commit number in the table.
     first_commit: CommitNo,
-    slots: Slots,
     /// Kept in memory while there is room for it.
     head: RwLock<Option<Arc<Head>>>,
     last_used: AtomicU64,
@@ -135,15 +136,17 @@ impl<'a> Entry<'a> {
 }
 
 impl Table {
-    /// A table that is in the manifest, with the slots that it has there.
-    pub const fn new(info: &TableInfo, slots: Slots) -> Self {
+    /// A table that is in the manifest, in the place that it has there.
+    pub const fn new(info: &TableInfo, place: Place) -> Self {
+        Self::with_place(place, info.objects, info.deletes, info.first_commit)
+    }
+
+    const fn with_place(place: Place, objects: u32, deletes: u32, first_commit: CommitNo) -> Self {
         Self {
-            owner: info.owner,
-            blocks: info.blocks,
-            objects: info.objects,
-            deletes: info.deletes,
-            first_commit: info.first_commit,
-            slots,
+            place,
+            objects,
+            deletes,
+            first_commit,
             head: RwLock::new(None),
             last_used: AtomicU64::new(0),
             is_damaged: AtomicBool::new(false),
@@ -153,24 +156,29 @@ impl Table {
     /// What the manifest needs to know. The rest is up to the caller.
     pub fn info(&self, level: u8, start: Bound) -> TableInfo {
         TableInfo {
-            owner: self.owner,
-            blocks: self.blocks,
             objects: self.objects,
             deletes: self.deletes,
             first_commit: self.first_commit,
             clean: CommitNo(0),
             level,
             start,
-            ranges: self.slots.ranges().to_vec(),
+            place: self.place.info(),
         }
     }
 
     pub const fn owner(&self) -> OwnerId {
-        self.owner
+        self.place.owner()
     }
 
-    pub const fn blocks(&self) -> u32 {
-        self.blocks
+    /// Its size, in blocks of 4 KiB.
+    pub fn blocks(&self) -> u32 {
+        let blocks = self.place.size().div_ceil(BLOCK as u64);
+        u32::try_from(blocks).expect("a place has fewer blocks")
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub const fn place(&self) -> &Place {
+        &self.place
     }
 
     /// How many keys it has, deleted ones included.
@@ -248,19 +256,21 @@ impl Table {
     }
 
     fn damaged(&self, block: u32, problem: Problem) -> Error {
-        Error::damaged(
-            PAGES,
-            staticdb_files::position(self.slots.ranges(), block),
-            problem,
-        )
+        self.place.damaged(start_of(block), problem)
     }
 }
 
-impl Head {
-    const FOOTER: usize = 36;
+/// Where a block starts in its table.
+fn start_of(block: u32) -> u64 {
+    u64::from(block) * BLOCK as u64
+}
 
-    fn write_footer(&self, index: usize, labels: usize, filter: usize) -> [u8; Self::FOOTER] {
-        let mut out = [0; Self::FOOTER];
+/// How long the last block of a table is. The others are full.
+const FOOTER: usize = 36;
+
+impl Head {
+    fn write_footer(&self, index: usize, labels: usize, filter: usize) -> [u8; FOOTER] {
+        let mut out = [0; FOOTER];
         // 0 to 4: flags. They are 0 for now, kept for compression.
         out[4..8].copy_from_slice(&self.object_blocks.to_le_bytes());
         out[8..16].copy_from_slice(&self.objects_size.to_le_bytes());
@@ -273,12 +283,9 @@ impl Head {
     }
 
     fn read(table: &Table, file: &mut PageFile) -> Result<Self, Error> {
-        let ranges = table.slots.ranges();
-        let last = table.blocks - 1;
-        let mut footer = Vec::new();
-        file.read(table.owner, ranges, last, 1, |data| {
-            footer.extend_from_slice(&data[..Self::FOOTER]);
-        })?;
+        let last = table.blocks() - 1;
+        let mut footer = Vec::with_capacity(FOOTER);
+        file.read_into(&table.place, start_of(last), FOOTER, &mut footer)?;
         let mut input = Input(&footer);
         let mut number = || input.u32().expect("the footer is long enough");
         let [flags, object_blocks] = [number(), number()];
@@ -290,18 +297,15 @@ impl Head {
             return Err(table.damaged(last, "a table was written by a newer version"));
         }
         let size: usize = lengths.iter().sum();
-        let blocks = size.div_ceil(BLOCK_DATA) as u64;
+        let blocks = size.div_ceil(BLOCK) as u64;
         if u64::from(object_blocks) + blocks != u64::from(last)
-            || objects_size.div_ceil(PIECE as u64) != u64::from(object_blocks)
+            || objects_size.div_ceil(OBJECTS as u64) != u64::from(object_blocks)
         {
             return Err(table.damaged(last, "the parts of a table have the wrong size"));
         }
 
-        let mut bytes = Vec::with_capacity(size.next_multiple_of(BLOCK_DATA));
-        let count = last - object_blocks;
-        file.read(table.owner, ranges, object_blocks, count, |data| {
-            bytes.extend_from_slice(data);
-        })?;
+        let mut bytes = Vec::with_capacity(size);
+        file.read_into(&table.place, start_of(object_blocks), size, &mut bytes)?;
         let mut input = Input(&bytes);
         let [index, labels, filter] =
             lengths.map(|length| Input(input.take(length).expect("there are enough blocks")));
@@ -462,17 +466,22 @@ impl Objects {
         }
         let count = count.max(self.ahead).min(left);
         let mut start = None;
-        let ranges = self.table.slots.ranges();
-        self.bytes.reserve(count as usize * PIECE);
-        file.read(self.table.owner, ranges, self.next_block, count, |data| {
-            let (place, objects) = data.split_at(START_SIZE);
-            start = start.or_else(|| place.try_into().ok());
-            self.bytes.extend_from_slice(objects);
-        })?;
+        self.bytes.reserve(count as usize * OBJECTS);
+        let length = u64::from(count) * BLOCK as u64;
+        file.read(
+            &self.table.place,
+            start_of(self.next_block),
+            length,
+            |data| {
+                let (place, objects) = data.split_at(START_SIZE);
+                start = start.or_else(|| place.try_into().ok());
+                self.bytes.extend_from_slice(objects);
+            },
+        )?;
         self.next_block += count;
         if self.next_block == self.head.object_blocks {
             // The rest of the last block is filled up with zeros.
-            let filler = u64::from(self.next_block) * PIECE as u64 - self.head.objects_size;
+            let filler = u64::from(self.next_block) * OBJECTS as u64 - self.head.objects_size;
             let filler = usize::try_from(filler).expect("it is less than a block");
             self.bytes.truncate(self.bytes.len() - filler);
         }
@@ -483,7 +492,7 @@ impl Objects {
     fn need(&mut self, file: &mut PageFile, count: usize) -> Result<(), Error> {
         let missing = (self.at + count).saturating_sub(self.bytes.len());
         if missing > 0 {
-            let blocks = u32::try_from(missing.div_ceil(PIECE)).unwrap_or(u32::MAX);
+            let blocks = u32::try_from(missing.div_ceil(OBJECTS)).unwrap_or(u32::MAX);
             self.load(file, blocks)?;
             if self.at + count > self.bytes.len() {
                 return Err(self.damaged(DAMAGED_OBJECT));
@@ -543,7 +552,7 @@ impl Objects {
 
     /// The error for something wrong at `at`.
     fn damaged(&self, problem: Problem) -> Error {
-        let block = self.first_block as usize + self.at / PIECE;
+        let block = self.first_block as usize + self.at / OBJECTS;
         let block = u32::try_from(block).unwrap_or(u32::MAX);
         self.table
             .damaged(block.min(self.head.object_blocks - 1), problem)

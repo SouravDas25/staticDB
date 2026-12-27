@@ -7,15 +7,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::changes::Changes;
 use crate::compaction::{Borders, Failure, Goal, Limits, Step};
-use crate::large::{Large, LargeValues, UnflushedValue, Uploading};
+use crate::large::LargeValues;
 use crate::levels::{Part, Tables};
 use crate::manifest::{Change, MANIFEST, Manifest};
 use crate::memtable::Memtable;
 use crate::space::{Fill, Space};
 use crate::stored::{MOST_SMALL, Stored};
-use crate::table::{Builder, Entry, Heads, Table, Unflushed};
+use crate::table::{Builder, Entry, Heads, Table, UnflushedTable};
 use crate::{compaction, wal};
-use staticdb_files::{Disk, OwnerId, PageFile, Pages, SLOT, SaveError, WriteError};
+use staticdb_files::{
+    Disk, Flushed, OwnerId, PageFile, Pages, Place, Room, SaveError, Unflushed, WriteError,
+    Writing, room_for,
+};
 use staticdb_joint::{JointNo, JointPart};
 use staticdb_types::{
     Bound, CommitNo, DataType, Error, HashedKey, KeyHash, KeyHasher, KeyId, Object, Territory,
@@ -23,7 +26,6 @@ use staticdb_types::{
 
 use super::commits::Half;
 use super::layers::{FullTable, Layers, Listed};
-use crate::large::Flushed;
 
 /// With more new tables than this, commits are slowed down, so that merging can keep up.
 pub(super) const MANY_NEW_TABLES: usize = 8;
@@ -74,7 +76,7 @@ pub struct Shared {
 #[derive(Debug, Clone)]
 pub enum Value {
     Small(Object),
-    Large(DataType, Arc<Large>),
+    Large(DataType, Arc<Place>),
 }
 
 /// What a store has for a key.
@@ -327,13 +329,13 @@ impl Shared {
         self.check_disk();
     }
 
-    /// Whether commits have freed slots since this was called last.
-    pub fn has_freed_slots(&self) -> bool {
+    /// Whether commits have freed large values since this was called last.
+    pub fn has_freed_space(&self) -> bool {
         self.freed.swap(false, Ordering::Relaxed)
     }
 
     /// The large value of this key, unless it was replaced since.
-    pub fn large_value(&self, key: KeyId, owner: OwnerId) -> Option<Arc<Large>> {
+    pub fn large_value(&self, key: KeyId, owner: OwnerId) -> Option<Arc<Place>> {
         let values = self.large.read().unwrap_or_else(PoisonError::into_inner);
         values.get(key, owner)
     }
@@ -357,37 +359,41 @@ impl Shared {
     }
 
     /// Whether this large value is in this store.
-    pub fn has(&self, large: &Large) -> bool {
-        large.is_in(&self.pages)
+    pub fn has(&self, large: &Place) -> bool {
+        self.pages.has(large)
     }
 
     /// Starts to write a large value. If its size is known, all of its space is taken now.
-    pub fn start_upload(&self, size: Option<u64>) -> Result<Uploading, Error> {
+    pub fn start_upload(&self, size: Option<u64>) -> Result<Writing, Error> {
         if self.is_stopped() {
             return Err(Error::Unavailable);
         }
         self.check_disk();
-        let _one_at_a_time = lock(&self.admission);
-        self.check_room(Uploading::first_size(size))?;
-        Uploading::start(&self.pages, size).map_err(|error| self.not_written(error))
+        let mut writing = self.pages.start();
+        self.reserve(&mut writing, size.map_or(Room::AtLeast(1), Room::For))?;
+        Ok(writing)
+    }
+
+    /// Takes the room for a part of a large value, if the store is not too full for it.
+    fn reserve(&self, writing: &mut Writing, room: Room) -> Result<(), Error> {
+        if self.pages.missing(writing, room) > 0 {
+            let _one_at_a_time = lock(&self.admission);
+            self.check_room(self.pages.missing(writing, room))?;
+            let result = self.pages.reserve(writing, room);
+            result.map_err(|error| self.not_written(error))?;
+        }
+        Ok(())
     }
 
     /// Writes the next part of a large value.
     pub fn write_upload(
         &self,
-        upload: &mut Uploading,
+        upload: &mut Writing,
         file: &mut PageFile,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        let missing = upload.missing_slots(bytes.len());
-        if missing > 0 {
-            let _one_at_a_time = lock(&self.admission);
-            self.check_room(u64::from(missing) * SLOT as u64)?;
-            let result = upload.reserve(&self.pages, bytes.len());
-            result.map_err(|error| self.not_written(error))?;
-        }
-        upload
-            .write(file, bytes)
+        self.reserve(upload, Room::AtLeast(bytes.len() as u64))?;
+        file.write(upload, bytes)
             .map_err(|error| self.not_written(error))
     }
 
@@ -415,7 +421,7 @@ impl Shared {
         &self,
         changes: &Changes,
         file: &mut PageFile,
-    ) -> Result<Vec<(String, UnflushedValue)>, Error> {
+    ) -> Result<Vec<(String, Unflushed)>, Error> {
         let write = |(key, bytes): (&str, &[u8])| {
             let mut upload = self.start_upload(Some(bytes.len() as u64))?;
             for part in bytes.chunks(MOST_SMALL) {
@@ -435,7 +441,7 @@ impl Shared {
         if self.is_stopped() {
             return Err(Error::Unavailable);
         }
-        let result = Flushed::new(&self.pages);
+        let result = self.pages.flush();
         result.map_err(|error| Error::NotSaved(Arc::new(self.write_failed(error))))
     }
 
@@ -461,16 +467,15 @@ impl Shared {
     /// How many slots are in use without belonging to a table or to the large value of a
     /// key.
     #[cfg(any(test, feature = "testing"))]
-    pub fn unknown_slots(&self) -> u32 {
-        let slots = self.pages.slots();
+    pub fn unknown_slots(&self) -> u64 {
+        use staticdb_files::testing::{slots_for, slots_in_use};
         let tables = &self.now().0.tables;
         let parts = tables.levels.iter().flatten().chain(&tables.new);
         let parts = parts.chain(&tables.taken);
-        let tables = parts.map(|part| part.table.blocks().div_ceil(16));
+        let tables = parts.map(|part| part.table.place().size());
         let values = self.large.read().unwrap();
-        let count = |value: &Arc<Large>| staticdb_files::count_slots(value.ranges()).unwrap();
-        let values = values.iter().map(count);
-        slots.total() - slots.free() - 1 - tables.sum::<u32>() - values.sum::<u32>()
+        let sizes = tables.chain(values.iter().map(|value| value.size()));
+        slots_in_use(&self.pages) - sizes.map(slots_for).sum::<u64>()
     }
 
     /// Whether all commits up to this one are in sorted tables, if their memory table was
@@ -498,7 +503,7 @@ impl Shared {
     /// Refuses everything from now on that would change the disk.
     pub(super) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.pages.slots().close();
+        self.pages.close();
     }
 
     /// Makes long work end early, because the store is being closed.
@@ -620,7 +625,7 @@ impl Shared {
             builder.finish()
         };
         let table = write().map_err(WriteError::Write)?;
-        let mut tables = Unflushed::flush(vec![table], &self.pages)?;
+        let mut tables = UnflushedTable::flush(vec![table], &self.pages)?;
         Ok(tables.pop())
     }
 
@@ -771,8 +776,8 @@ impl Shared {
             .full
             .first()
             .map_or(0, |full| full.recent.memory.memory());
-        let needed = table.div_ceil(SLOT) as u64 + u64::from(self.limits.most_room());
-        let has_room = u64::from(self.pages.room()) >= needed;
+        let needed = room_for(table as u64) + self.limits.most_room();
+        let has_room = self.pages.room() >= needed;
         // If damage keeps the tables from being merged, more of them are the lesser evil.
         (has_room && layers.tables.new.len() < MOST_NEW_TABLES)
             || self.pick(&layers.tables, &borders, self.goal()).is_none()

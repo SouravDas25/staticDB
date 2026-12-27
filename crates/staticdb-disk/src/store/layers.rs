@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::changes::Changes;
 use crate::handover::Handover;
-use crate::large::LargeInfo;
 use crate::levels::{Part, Tables};
 use crate::memtable::Memtable;
 use crate::wal::WalStart;
+use staticdb_files::PlaceInfo;
 use staticdb_joint::{JointNo, JointPart};
 use staticdb_types::{CommitNo, HashRange, KeyHash, KeyHasher, KeyId, Ranges, Territory};
 
@@ -84,7 +84,7 @@ impl Extra {
 }
 
 /// The new large value of a key, or `None` if it no longer has one.
-pub(super) type LargeChanges = HashMap<KeyId, Option<(KeyHash, LargeInfo)>>;
+pub(super) type LargeChanges = HashMap<KeyId, Option<(KeyHash, PlaceInfo)>>;
 
 /// A range that went to another store, or came from one.
 #[derive(Debug, Clone, Copy)]

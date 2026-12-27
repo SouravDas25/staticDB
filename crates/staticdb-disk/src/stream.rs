@@ -12,9 +12,8 @@ use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
-use crate::large::Large;
 use crate::store::Shared;
-use staticdb_files::PageFile;
+use staticdb_files::{PageFile, Place};
 use staticdb_types::{DataType, Error, Object};
 
 /// How much memory a stream takes: a part on each side.
@@ -70,7 +69,7 @@ enum Part {
 /// The part of a large value that is not in memory yet.
 #[derive(Debug)]
 struct Rest {
-    value: Arc<Large>,
+    value: Arc<Place>,
     /// It does not keep the disk threads running, so the store can be closed.
     jobs: mpsc::WeakUnboundedSender<DiskJob>,
     part_size: usize,
@@ -96,7 +95,7 @@ impl ValueStream {
 
     pub fn large(
         data_type: DataType,
-        value: Arc<Large>,
+        value: Arc<Place>,
         jobs: mpsc::WeakUnboundedSender<DiskJob>,
         part_size: usize,
         memory: OwnedSemaphorePermit,
@@ -144,7 +143,7 @@ impl Rest {
         self.next += most as u64;
         let read = move |_: &Shared, file: &mut PageFile| {
             buffer.clear();
-            value.read(file, from, most, &mut buffer)?;
+            file.read_into(&value, from, most, &mut buffer)?;
             Ok(buffer)
         };
         self.coming = Some(match self.jobs.upgrade() {

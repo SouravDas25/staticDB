@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-use crate::large::{LargeInfo, read_large, write_large};
+use crate::large::{read_large, write_large};
 use crate::table::{TableInfo, read_table, write_table};
 use crate::wal::WalStart;
-use staticdb_files::{Disk, FileKind, Log, LogId, OwnerId, SaveError};
+use staticdb_files::{Disk, FileKind, Log, LogId, OwnerId, PlaceInfo, SaveError};
 use staticdb_joint::{JointNo, Notes, Settled, read_joint_no, write_joint_no};
 use staticdb_types::{
     Bound, CommitNo, Error, Input, KeyHash, KeyId, Problem, Ranges, Territory, read_bound,
@@ -45,7 +45,7 @@ pub enum Change {
     /// The last commit that is in sorted tables.
     Saved(CommitNo),
     /// The large value of this key, or that it no longer has one.
-    LargeValue(KeyId, Option<(KeyHash, LargeInfo)>),
+    LargeValue(KeyId, Option<(KeyHash, PlaceInfo)>),
     /// Which keys the store has from now on.
     Territory(Territory),
     /// The database is opened with this number. Everything from before the second one is
@@ -63,7 +63,7 @@ pub struct Contents {
     pub last_commit: CommitNo,
     /// Those that are not in a level are in order, oldest first.
     pub tables: Vec<TableInfo>,
-    pub large: HashMap<KeyId, (KeyHash, LargeInfo)>,
+    pub large: HashMap<KeyId, (KeyHash, PlaceInfo)>,
     pub territory: Territory,
     pub notes: Notes,
 }
@@ -88,7 +88,7 @@ impl Contents {
                     table.level > 0 && old.level == table.level && old.start == table.start
                 };
                 let mut tables = self.tables.iter();
-                if tables.any(|old| old.owner == table.owner || has_same_place(old)) {
+                if tables.any(|old| old.owner() == table.owner() || has_same_place(old)) {
                     return Err("a table is listed twice");
                 }
                 self.tables.push(table);
@@ -134,7 +134,7 @@ impl Contents {
     fn position(&self, owner: OwnerId) -> Result<usize, Problem> {
         let mut tables = self.tables.iter();
         tables
-            .position(|table| table.owner == owner)
+            .position(|table| table.owner() == owner)
             .ok_or("a changed table was never added")
     }
 
@@ -377,40 +377,40 @@ fn read_change(input: &mut Input<'_>) -> Result<Change, Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use staticdb_files::BLOCK_DATA;
+    use staticdb_files::PIECE;
     use staticdb_files::fake::{FakeDisk, Fault};
-    use staticdb_files::{SLOT_BLOCKS, SlotRange};
+    use staticdb_files::testing::{SLOT_DATA, place_info};
     use staticdb_types::HashRange;
     use staticdb_types::testing::Random;
 
     fn table(random: &mut Random) -> TableInfo {
-        let ranges: Vec<_> = (0..=random.below(3))
-            .map(|_| SlotRange {
-                first: random.below(1000).try_into().unwrap(),
-                count: 1 + u32::try_from(random.below(9)).unwrap(),
+        let slots: Vec<_> = (0..=random.below(3))
+            .map(|_| {
+                let first = random.below(1000).try_into().unwrap();
+                (first, 1 + u32::try_from(random.below(9)).unwrap())
             })
             .collect();
-        let slots: u32 = ranges.iter().map(|range| range.count).sum();
+        let count: u32 = slots.iter().map(|(_, count)| count).sum();
+        // The last block has 36 bytes.
+        let blocks = u64::from(count) * 16 - random.below(16) as u64;
+        let size = (blocks - 1) * PIECE as u64 + 36;
         let objects = u32::try_from(random.below(1000)).unwrap();
         TableInfo {
-            owner: OwnerId(random.next()),
-            blocks: slots * SLOT_BLOCKS - u32::try_from(random.below(16)).unwrap(),
             objects,
             deletes: objects / 3,
             first_commit: CommitNo(random.next()),
             clean: CommitNo(random.next()),
             level: u8::try_from(random.below(3)).unwrap(),
             start: bound(random),
-            ranges,
+            place: place_info(OwnerId(random.next()), size, &slots),
         }
     }
 
-    fn large(random: &mut Random) -> LargeInfo {
+    fn large(random: &mut Random) -> PlaceInfo {
         let count = 1 + u32::try_from(random.below(50)).unwrap();
         let first = u32::try_from(random.below(1000)).unwrap();
-        let size = u64::from(count * SLOT_BLOCKS) * BLOCK_DATA as u64;
-        let ranges = vec![SlotRange { first, count }];
-        LargeInfo::new(OwnerId(random.next()), size - 1, ranges).unwrap()
+        let size = u64::from(count) * SLOT_DATA;
+        place_info(OwnerId(random.next()), size - 1, &[(first, count)])
     }
 
     fn bound(random: &mut Random) -> Bound {
@@ -469,7 +469,7 @@ mod tests {
         });
         if contents.tables.len() > 3 {
             let old = &contents.tables[random.below(contents.tables.len())];
-            changes.push(Change::RemoveTable(old.owner));
+            changes.push(Change::RemoveTable(old.owner()));
         }
         let key = KeyId(random.below(10) as u128);
         let is_large = random.chance(60);
@@ -478,8 +478,8 @@ mod tests {
         if let Some(table) = contents.tables.first() {
             let mut start = bound(random);
             start.hash.0 = start.hash.0.saturating_add(table.start.hash.0);
-            if start > table.start && !changes.contains(&Change::RemoveTable(table.owner)) {
-                changes.push(Change::TableStart(table.owner, start));
+            if start > table.start && !changes.contains(&Change::RemoveTable(table.owner())) {
+                changes.push(Change::TableStart(table.owner(), start));
             }
         }
         changes
@@ -499,8 +499,6 @@ mod tests {
         write_change(
             &mut out,
             &Change::AddTable(TableInfo {
-                owner: OwnerId(7),
-                blocks: 40,
                 objects: 30,
                 deletes: 5,
                 first_commit: CommitNo(8),
@@ -510,19 +508,16 @@ mod tests {
                     hash: KeyHash(6),
                     key: Some("abc".into()),
                 },
-                ranges: vec![
-                    SlotRange { first: 3, count: 2 },
-                    SlotRange { first: 9, count: 1 },
-                ],
+                // 40 blocks, the last one with 36 bytes.
+                place: place_info(OwnerId(7), 159_156, &[(3, 2), (9, 1)]),
             }),
         );
-        let mut expected = vec![1, 0, 0, 0, 67, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
-        for number in [40_u32, 30, 5] {
-            expected.extend_from_slice(&number.to_le_bytes());
-        }
+        let mut expected = vec![1, 0, 0, 0, 71, 0, 0, 0, 30, 0, 0, 0, 5, 0, 0, 0];
         expected.extend_from_slice(&8_u64.to_le_bytes());
         expected.extend_from_slice(&4_u64.to_le_bytes());
         expected.extend_from_slice(b"\x02\0\x03\0\x06\0\0\0\0\0\0\0abc");
+        expected.extend_from_slice(&7_u64.to_le_bytes());
+        expected.extend_from_slice(&159_156_u64.to_le_bytes());
         for number in [3_u32, 2, 9, 1] {
             expected.extend_from_slice(&number.to_le_bytes());
         }
@@ -533,11 +528,7 @@ mod tests {
         assert_eq!(out[..8], [5, 0, 0, 0, 18, 0, 0, 0]);
         assert_eq!((out[8], &out[9..]), (7, &[0; 17][..]));
 
-        let info = LargeInfo {
-            owner: OwnerId(7),
-            size: 100_000,
-            ranges: vec![SlotRange { first: 3, count: 2 }],
-        };
+        let info = place_info(OwnerId(7), 100_000, &[(3, 2)]);
         let mut out = Vec::new();
         write_change(
             &mut out,
@@ -733,8 +724,9 @@ mod tests {
         };
         let mut contents = Contents::new(all());
         contents.apply(Change::AddTable(good.clone())).unwrap();
+        let other = place_info(OwnerId(1), 36, &[(1, 1)]);
         let same_place = TableInfo {
-            owner: OwnerId(1),
+            place: other.clone(),
             ..good.clone()
         };
         let new = TableInfo {
@@ -747,7 +739,7 @@ mod tests {
             Change::AddTable(same_place),
             Change::RemoveTable(OwnerId(1)),
             Change::TableStart(OwnerId(1), good.start.clone()),
-            Change::TableStart(good.owner, good.start.clone()),
+            Change::TableStart(good.owner(), good.start.clone()),
             Change::Opening(1, 2),
         ] {
             assert!(contents.clone().apply(bad).is_err());
@@ -764,22 +756,27 @@ mod tests {
             let is_whole = [24, 40, 68, 92].contains(&cut);
             assert_eq!(last.is_ok(), is_whole, "cut {cut}");
         }
-        let mut more_blocks = good.clone();
-        more_blocks.blocks += SLOT_BLOCKS;
-        let mut more_deletes = good;
-        more_deletes.deletes = more_deletes.objects + 1;
-        for bad in [more_blocks, more_deletes] {
+        // The last block of a table always has 36 bytes.
+        let wrong_size = TableInfo {
+            place: place_info(OwnerId(1), 37, &[(1, 1)]),
+            ..good.clone()
+        };
+        let more_deletes = TableInfo {
+            deletes: good.objects + 1,
+            ..good.clone()
+        };
+        for (table, is_good) in [(good, true), (wrong_size, false), (more_deletes, false)] {
             let mut out = Vec::new();
-            write_change(&mut out, &Change::AddTable(bad));
-            assert!(read_change(&mut Input(&out)).is_err());
+            write_change(&mut out, &Change::AddTable(table));
+            assert_eq!(read_change(&mut Input(&out)).is_ok(), is_good);
         }
-        let mut bad = large(&mut random);
-        bad.size += u64::from(SLOT_BLOCKS) * BLOCK_DATA as u64;
+        // The size of a large value does not fit to its slots.
         let mut out = Vec::new();
-        write_change(
-            &mut out,
-            &Change::LargeValue(KeyId(1), Some((KeyHash(1), bad))),
-        );
+        let value = Some((KeyHash(1), other));
+        write_change(&mut out, &Change::LargeValue(KeyId(1), value));
+        assert!(read_change(&mut Input(&out)).is_ok());
+        let size = out.len() - 16..out.len() - 8;
+        out[size].copy_from_slice(&(SLOT_DATA + 1).to_le_bytes());
         assert!(read_change(&mut Input(&out)).is_err());
         assert!(read_change(&mut Input(&[12, 0, 0, 0, 0, 0, 0, 0])).is_err());
         assert!(read_change(&mut Input(&[3, 1, 0, 0, 0, 0, 0, 0])).is_err());

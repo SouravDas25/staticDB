@@ -16,6 +16,7 @@ use crate::store::testing::waiting;
 use crate::store::{Settings, Value};
 use crate::stream::ValueStream;
 use staticdb_files::fake::{FakeDisk, Fault};
+use staticdb_files::testing::SLOT;
 use staticdb_files::{Disk, RealDisk};
 use staticdb_types::testing::Random;
 use staticdb_types::{DataType, Object};
@@ -24,7 +25,7 @@ use staticdb_types::{DataType, Object};
 const SMALL: Settings = Settings {
     memory_table: 100_000,
     heads: 10_000,
-    growth: 16,
+    growth: 16 * SLOT,
     manifest: 2000,
     merging: Limits {
         new_tables: 4,

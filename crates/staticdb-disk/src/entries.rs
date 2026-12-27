@@ -4,7 +4,7 @@
 use crate::changes::{Change, Changes, MAX_CHANGES};
 use crate::handover::{Handover, HandoverInfo};
 use crate::stored::{Pointer, Stored};
-use staticdb_files::{Group, OwnerId, SlotRange, read_ranges, write_ranges};
+use staticdb_files::{Group, PlaceInfo};
 use staticdb_joint::{JointHead, Settled, read_joint_no, write_joint_no};
 use staticdb_types::{CommitNo, DataType, Input, Object, Problem};
 
@@ -76,9 +76,7 @@ fn write_change(out: &mut Vec<u8>, key: &str, change: &Change) {
         Change::Delete => (DELETE, &DataType::Block, &[][..]),
         Change::Set(object) => (PUT, &object.data_type, &object.bytes[..]),
         Change::SetLarge(data_type, large) => {
-            place.extend_from_slice(&large.owner().0.to_le_bytes());
-            place.extend_from_slice(&large.size().to_le_bytes());
-            write_ranges(&mut place, large.ranges());
+            large.info().write(&mut place);
             (PUT_LARGE, data_type, &place[..])
         }
     };
@@ -119,8 +117,8 @@ pub struct Commit {
     pub number: CommitNo,
     /// Set if other stores have a part of it too.
     pub joint: Option<JointHead>,
-    /// `None` deletes the key.
-    pub changes: Vec<(String, Option<Stored>, Vec<SlotRange>)>,
+    /// What is saved for each key, and the place of a large value. `None` deletes the key.
+    pub changes: Vec<(String, Option<Stored>, Option<PlaceInfo>)>,
     pub handover: Option<HandoverInfo>,
 }
 
@@ -175,8 +173,10 @@ fn read_entry(input: &mut Input<'_>) -> Result<Entry, Problem> {
     }))
 }
 
-/// Gives the key, what is saved for it, and the slots of a large value.
-fn read_change(input: &mut Input<'_>) -> Result<(String, Option<Stored>, Vec<SlotRange>), Problem> {
+/// Gives the key, what is saved for it, and the place of a large value.
+fn read_change(
+    input: &mut Input<'_>,
+) -> Result<(String, Option<Stored>, Option<PlaceInfo>), Problem> {
     const SHORT: Problem = "a change is cut off";
     let [kind, label_length] = input.array().ok_or(SHORT)?;
     let key_length = u16::from_le_bytes(input.array().ok_or(SHORT)?);
@@ -197,7 +197,7 @@ fn read_change(input: &mut Input<'_>) -> Result<(String, Option<Stored>, Vec<Slo
             .and_then(|label| DataType::label(label).ok())
             .ok_or("a data type is not printable ASCII")?
     };
-    let mut ranges = Vec::new();
+    let mut place = None;
     let stored = match kind {
         PUT => Some(Stored::Small(Object {
             data_type,
@@ -205,19 +205,16 @@ fn read_change(input: &mut Input<'_>) -> Result<(String, Option<Stored>, Vec<Slo
         })),
         DELETE if label.is_empty() && value.is_empty() => None,
         PUT_LARGE => {
-            let mut input = Input(value);
-            let owner = OwnerId(input.u64().ok_or(SHORT)?);
-            let size = input.u64().ok_or(SHORT)?;
-            ranges = read_ranges(&mut input)?;
+            let info = place.insert(PlaceInfo::read(&mut Input(value))?);
             Some(Stored::Large(Pointer {
                 data_type,
-                owner,
-                size,
+                owner: info.owner(),
+                size: info.size(),
             }))
         }
         _ => return Err("a change is of an unknown kind"),
     };
-    Ok((key.to_owned(), stored, ranges))
+    Ok((key.to_owned(), stored, place))
 }
 
 fn length(length: usize) -> [u8; 4] {
@@ -230,8 +227,9 @@ fn length(length: usize) -> [u8; 4] {
 mod tests {
     use super::*;
     use crate::changes::{Upload, Uploaded};
-    use crate::large::{Large, LargeInfo};
-    use staticdb_files::{GROUP_HEAD, Marker, write_group};
+    use staticdb_files::fake::FakeDisk;
+    use staticdb_files::testing::{SLOT, place_info};
+    use staticdb_files::{GROUP_HEAD, Marker, OwnerId, Pages, Room, write_group};
     use staticdb_joint::JointNo;
 
     const MARKER: Marker = *b"\xFFmarker!";
@@ -247,17 +245,15 @@ mod tests {
 
     #[test]
     fn large_values_are_saved_as_their_place() {
-        let map = staticdb_files::SlotMap::new(10);
-        let ranges = [
-            SlotRange { first: 2, count: 3 },
-            SlotRange { first: 9, count: 1 },
-        ];
-        let info = LargeInfo {
-            owner: OwnerId(77),
-            size: 200_000,
-            ranges: ranges.to_vec(),
-        };
-        let large = Large::new(&info, map.claim(&ranges).unwrap());
+        let disk = FakeDisk::new(1);
+        Pages::create(&disk, 1).unwrap();
+        let pages = Pages::open(std::sync::Arc::new(disk), 1, SLOT).unwrap();
+        // Now the file is long enough.
+        let mut other = pages.start();
+        pages.reserve(&mut other, Room::For(10 * SLOT)).unwrap();
+        drop(other);
+        let info = place_info(OwnerId(77), 200_000, &[(2, 3), (9, 1)]);
+        let large = pages.claim(&info).unwrap();
         let mut changes = Changes::new();
         let text = DataType::label("text").unwrap();
         let upload = Upload(Uploaded::Large(large.into()));
@@ -279,7 +275,7 @@ mod tests {
             owner: OwnerId(77),
             size: 200_000,
         });
-        let change = ("ab".to_owned(), Some(expected), ranges.to_vec());
+        let change = ("ab".to_owned(), Some(expected), Some(info));
         assert_eq!(commits[0].changes, [change]);
     }
 
@@ -343,7 +339,7 @@ mod tests {
         let commit = Commit {
             number: CommitNo(8),
             joint: Some(head),
-            changes: vec![("a".to_owned(), None, Vec::new())],
+            changes: vec![("a".to_owned(), None, None)],
             handover: None,
         };
         assert_eq!(entries, [Entry::Settled(settled), Entry::Commit(commit)]);
@@ -388,7 +384,7 @@ mod tests {
         assert_eq!([read[0].number, read[1].number], [CommitNo(5), CommitNo(6)]);
         let expected: Vec<_> = changes
             .iter()
-            .map(|(key, change)| (key.to_owned(), change.stored(), Vec::new()))
+            .map(|(key, change)| (key.to_owned(), change.stored(), None))
             .collect();
         assert_eq!(read[0].changes, expected);
         assert!(read[1].changes.is_empty());
