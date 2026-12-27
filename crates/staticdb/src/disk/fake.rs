@@ -1,0 +1,531 @@
+//! A disk in memory that can fail or lose power at any step.
+//!
+//! It is meant to be harsher than a real one. After a power cut, only flushed data
+//! is certain. Everything else may be there completely, partly or not at all, and
+//! space that was never written can hold garbage.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::{Disk, DiskFile, Lock};
+
+/// The smallest piece that is written completely or not at all.
+const SECTOR: usize = 512;
+
+/// Repeatable random numbers (`SplitMix64`), so that a failed test can be run again.
+#[derive(Debug, Clone)]
+pub(crate) struct Random(pub u64);
+
+impl Random {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    /// A number from 0 up to, but not including, `limit`.
+    pub fn below(&mut self, limit: usize) -> usize {
+        usize::try_from(self.next() % limit as u64).unwrap()
+    }
+
+    pub fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    pub fn bytes(&mut self, count: usize) -> Vec<u8> {
+        (0..count).map(|_| self.next().to_le_bytes()[0]).collect()
+    }
+}
+
+/// What goes wrong, and at which step. Every call that changes something is a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    None,
+    /// The power goes off during this step. Everything after it fails.
+    PowerCut(u64),
+    /// This step fails. A write may still have written some of its bytes.
+    Fail(u64),
+    /// Like `Fail`, but a failed flush also forgets the data. The program can still
+    /// read it, but it never reaches the disk. Linux can do this. Names and sizes are
+    /// not forgotten, because file systems keep those in a log of their own.
+    Forget(u64),
+    /// Every step from this one on fails, as with a disk that breaks.
+    Broken(u64),
+}
+
+#[derive(Clone)]
+pub(crate) struct FakeDisk(Arc<Mutex<State>>);
+
+struct State {
+    /// The files as the program sees them.
+    names: BTreeMap<String, usize>,
+    /// The names that survive a power cut for certain.
+    saved_names: BTreeMap<String, usize>,
+    name_changes: Vec<NameChange>,
+    files: Vec<Contents>,
+    fault: Fault,
+    steps: u64,
+    flushes: u64,
+    power_off: bool,
+    random: Random,
+}
+
+#[derive(Clone, Default)]
+struct Contents {
+    now: Vec<u8>,
+    /// What survives a power cut for certain.
+    saved: Vec<u8>,
+    changes: Vec<Change>,
+}
+
+#[derive(Clone)]
+enum Change {
+    Write { position: usize, bytes: Vec<u8> },
+    Size(usize),
+}
+
+#[derive(Clone)]
+enum NameChange {
+    Add(String, usize),
+    Rename(String, String),
+}
+
+/// What a step should do.
+enum Step {
+    Work,
+    Fail,
+    /// Start the work, then lose power.
+    Interrupt,
+}
+
+impl FakeDisk {
+    pub fn new(seed: u64) -> Self {
+        Self::from_state(State {
+            names: BTreeMap::new(),
+            saved_names: BTreeMap::new(),
+            name_changes: Vec::new(),
+            files: Vec::new(),
+            fault: Fault::None,
+            steps: 0,
+            flushes: 0,
+            power_off: false,
+            random: Random(seed),
+        })
+    }
+
+    fn from_state(state: State) -> Self {
+        Self(Arc::new(Mutex::new(state)))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap()
+    }
+
+    /// Plans a fault. Steps are counted from here on.
+    pub fn plan(&self, fault: Fault) {
+        let mut state = self.state();
+        state.fault = fault;
+        state.steps = 0;
+    }
+
+    pub fn steps(&self) -> u64 {
+        self.state().steps
+    }
+
+    pub fn flushes(&self) -> u64 {
+        self.state().flushes
+    }
+
+    pub fn power_is_off(&self) -> bool {
+        self.state().power_off
+    }
+
+    /// The disk as another program would find it after this one was killed. The
+    /// operating system still has everything, but unflushed data is still at risk.
+    pub fn after_kill(&self) -> Self {
+        let state = self.state();
+        assert!(!state.power_off);
+        Self::from_state(State {
+            names: state.names.clone(),
+            saved_names: state.saved_names.clone(),
+            name_changes: state.name_changes.clone(),
+            files: state.files.clone(),
+            fault: Fault::None,
+            steps: 0,
+            flushes: 0,
+            power_off: false,
+            random: state.random.clone(),
+        })
+    }
+
+    /// The disk after a power cut. Another seed gives another possible outcome.
+    pub fn after_power_cut(&self, seed: u64) -> Self {
+        let state = self.state();
+        let mut random = Random(seed);
+
+        // Name changes reach the disk in order, but the last ones can be missing.
+        let mut names = state.saved_names.clone();
+        let kept = random.below(state.name_changes.len() + 1);
+        for change in &state.name_changes[..kept] {
+            change.apply(&mut names);
+        }
+
+        // Sometimes nearly everything made it to the disk, sometimes nearly nothing.
+        let percent = [0, 10, 50, 90, 100][random.below(5)];
+        let files: Vec<_> = state
+            .files
+            .iter()
+            .map(|file| {
+                let bytes = file.after_power_cut(percent, &mut random);
+                Contents {
+                    now: bytes.clone(),
+                    saved: bytes,
+                    changes: Vec::new(),
+                }
+            })
+            .collect();
+        Self::from_state(State {
+            saved_names: names.clone(),
+            names,
+            name_changes: Vec::new(),
+            files,
+            fault: Fault::None,
+            steps: 0,
+            flushes: 0,
+            power_off: false,
+            random,
+        })
+    }
+
+    /// What is in a file now.
+    pub fn read(&self, name: &str) -> Vec<u8> {
+        let state = self.state();
+        state.files[state.names[name]].now.clone()
+    }
+
+    /// Replaces the contents of a file, as if it had always been like this.
+    pub fn overwrite(&self, name: &str, bytes: &[u8]) {
+        let mut state = self.state();
+        let file = state.names[name];
+        state.files[file] = Contents {
+            now: bytes.to_vec(),
+            saved: bytes.to_vec(),
+            changes: Vec::new(),
+        };
+    }
+
+    pub fn delete(&self, name: &str) {
+        let mut state = self.state();
+        state.names.remove(name);
+        state.saved_names.remove(name);
+    }
+}
+
+impl State {
+    fn step(&mut self) -> Step {
+        if self.power_off {
+            return Step::Fail;
+        }
+        self.steps += 1;
+        match self.fault {
+            Fault::PowerCut(step) if step == self.steps => {
+                self.power_off = true;
+                Step::Interrupt
+            }
+            Fault::Fail(step) | Fault::Forget(step) if step == self.steps => Step::Fail,
+            Fault::Broken(step) if step <= self.steps => Step::Fail,
+            _ => Step::Work,
+        }
+    }
+
+    fn change_name(&mut self, change: NameChange) -> io::Result<()> {
+        let step = self.step();
+        if matches!(step, Step::Work | Step::Interrupt) {
+            change.apply(&mut self.names);
+            self.name_changes.push(change);
+        }
+        done(&step)
+    }
+}
+
+impl NameChange {
+    fn apply(&self, names: &mut BTreeMap<String, usize>) {
+        match self {
+            Self::Add(name, file) => {
+                names.insert(name.clone(), *file);
+            }
+            Self::Rename(from, to) => {
+                let file = names.remove(from).expect("renames follow what they rename");
+                names.insert(to.clone(), file);
+            }
+        }
+    }
+
+    fn folder(&self) -> &str {
+        let (Self::Add(name, _) | Self::Rename(_, name)) = self;
+        name.rsplit_once('/').map_or("", |(folder, _)| folder)
+    }
+}
+
+impl Contents {
+    fn apply(bytes: &mut Vec<u8>, change: &Change) {
+        match change {
+            Change::Write {
+                position,
+                bytes: new,
+            } => {
+                let end = position + new.len();
+                bytes.resize(bytes.len().max(end), 0);
+                bytes[*position..end].copy_from_slice(new);
+            }
+            Change::Size(size) => bytes.resize(*size, 0),
+        }
+    }
+
+    fn change(&mut self, change: Change) {
+        Self::apply(&mut self.now, &change);
+        self.changes.push(change);
+    }
+
+    fn after_power_cut(&self, percent: usize, random: &mut Random) -> Vec<u8> {
+        let mut bytes = self.saved.clone();
+        for change in &self.changes {
+            match change {
+                Change::Size(_) => {
+                    if random.chance(percent) {
+                        Self::apply(&mut bytes, change);
+                    }
+                }
+                Change::Write {
+                    position,
+                    bytes: new,
+                } => {
+                    let end = position + new.len();
+                    // The file can already be longer although the data is missing.
+                    if bytes.len() < end && random.chance(50) {
+                        let missing = end - bytes.len();
+                        let filler = match random.chance(50) {
+                            true => vec![0; missing],
+                            false => random.bytes(missing),
+                        };
+                        bytes.extend_from_slice(&filler);
+                    }
+                    let mut from = *position;
+                    while from < end {
+                        let to = end.min((from / SECTOR + 1) * SECTOR);
+                        if random.chance(percent) {
+                            let piece = Change::Write {
+                                position: from,
+                                bytes: new[from - position..to - position].to_vec(),
+                            };
+                            Self::apply(&mut bytes, &piece);
+                        }
+                        from = to;
+                    }
+                }
+            }
+        }
+        bytes
+    }
+}
+
+fn done(step: &Step) -> io::Result<()> {
+    match step {
+        Step::Work => Ok(()),
+        Step::Fail | Step::Interrupt => Err(io::Error::other("the test disk failed")),
+    }
+}
+
+impl Disk for FakeDisk {
+    // Folders do not need to exist here.
+    fn create_folder(&self, _: &str) -> io::Result<()> {
+        done(&self.state().step())
+    }
+
+    fn list(&self, folder: &str) -> io::Result<Vec<String>> {
+        let state = self.state();
+        Ok(state
+            .names
+            .keys()
+            .filter_map(|name| match folder {
+                "" => Some(name.as_str()),
+                _ => name.strip_prefix(folder)?.strip_prefix('/'),
+            })
+            .filter(|name| !name.contains('/'))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn DiskFile>> {
+        let mut state = self.state();
+        let file = state.files.len();
+        state.files.push(Contents::default());
+        state.change_name(NameChange::Add(name.to_owned(), file))?;
+        Ok(Box::new(FakeFile {
+            disk: self.clone(),
+            file,
+        }))
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn DiskFile>> {
+        let file = *self
+            .state()
+            .names
+            .get(name)
+            .ok_or(io::ErrorKind::NotFound)?;
+        Ok(Box::new(FakeFile {
+            disk: self.clone(),
+            file,
+        }))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.state()
+            .change_name(NameChange::Rename(from.to_owned(), to.to_owned()))
+    }
+
+    fn flush_names(&self, folder: &str) -> io::Result<()> {
+        let mut state = self.state();
+        let step = state.step();
+        if matches!(step, Step::Work) {
+            for change in std::mem::take(&mut state.name_changes) {
+                if change.folder() == folder {
+                    change.apply(&mut state.saved_names);
+                } else {
+                    state.name_changes.push(change);
+                }
+            }
+        }
+        done(&step)
+    }
+
+    fn lock(&self, _: &str) -> io::Result<Option<Lock>> {
+        Ok(Some(Box::new(())))
+    }
+}
+
+struct FakeFile {
+    disk: FakeDisk,
+    file: usize,
+}
+
+impl DiskFile for FakeFile {
+    fn read_at(&self, buffer: &mut [u8], position: u64) -> io::Result<usize> {
+        let state = self.disk.state();
+        let now = &state.files[self.file].now;
+        let position = usize::try_from(position).unwrap().min(now.len());
+        let count = buffer.len().min(now.len() - position);
+        buffer[..count].copy_from_slice(&now[position..position + count]);
+        Ok(count)
+    }
+
+    fn write_at(&self, bytes: &[u8], position: u64) -> io::Result<usize> {
+        let mut state = self.disk.state();
+        let step = state.step();
+        if state.power_off && matches!(step, Step::Fail) {
+            return Err(io::Error::other("the test disk has no power"));
+        }
+        let count = match step {
+            Step::Work | Step::Interrupt => bytes.len(),
+            // Everything can be written and still be reported as failed.
+            Step::Fail if state.random.chance(25) => bytes.len(),
+            Step::Fail => state.random.below(bytes.len() + 1),
+        };
+        if count > 0 {
+            state.files[self.file].change(Change::Write {
+                position: usize::try_from(position).unwrap(),
+                bytes: bytes[..count].to_vec(),
+            });
+        }
+        done(&step).map(|()| count)
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.disk.state().files[self.file].now.len() as u64)
+    }
+
+    fn set_size(&self, size: u64) -> io::Result<()> {
+        let mut state = self.disk.state();
+        let step = state.step();
+        if matches!(step, Step::Work | Step::Interrupt) {
+            let size = usize::try_from(size).unwrap();
+            state.files[self.file].change(Change::Size(size));
+        }
+        done(&step)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        let mut state = self.disk.state();
+        let step = state.step();
+        state.flushes += 1;
+        let forget = matches!((&step, state.fault), (Step::Fail, Fault::Forget(_)));
+        let file = &mut state.files[self.file];
+        if matches!(step, Step::Work) {
+            for change in std::mem::take(&mut file.changes) {
+                Contents::apply(&mut file.saved, &change);
+            }
+        } else if forget {
+            file.changes
+                .retain(|change| matches!(change, Change::Size(_)));
+        }
+        done(&step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_flushed_data_is_certain() {
+        let disk = FakeDisk::new(1);
+        let file = disk.create("a").unwrap();
+        disk.flush_names("").unwrap();
+        file.write_all_at(&[1; 2000], 0).unwrap();
+        file.flush().unwrap();
+        file.write_all_at(&[2; 2000], 2000).unwrap();
+        disk.create("b").unwrap();
+
+        let (mut lost, mut kept, mut torn, mut named) = (false, false, false, false);
+        for seed in 0..200 {
+            let after = disk.after_power_cut(seed);
+            let bytes = after.read("a");
+            assert_eq!(bytes[..2000], [1; 2000]);
+            let new = bytes[2000..].iter().filter(|&&byte| byte == 2).count();
+            lost |= bytes.len() == 2000;
+            kept |= new == 2000;
+            torn |= (500..1900).contains(&new);
+            named |= after.list("").unwrap().len() == 2;
+        }
+        assert!(lost && kept && torn && named);
+    }
+
+    #[test]
+    fn a_forgotten_flush_can_be_read_but_is_not_saved() {
+        let disk = FakeDisk::new(1);
+        let file = disk.create("a").unwrap();
+        disk.flush_names("").unwrap();
+        disk.plan(Fault::Forget(2));
+        file.write_all_at(&[1; 100], 0).unwrap();
+        assert!(file.flush().is_err());
+        file.flush().unwrap();
+        assert_eq!(disk.after_kill().read("a").len(), 100);
+        assert_eq!(disk.after_power_cut(5).read("a").len(), 0);
+    }
+
+    #[test]
+    fn nothing_works_after_a_power_cut() {
+        let disk = FakeDisk::new(1);
+        let file = disk.create("a").unwrap();
+        disk.plan(Fault::PowerCut(2));
+        file.write_all_at(&[1; 10], 0).unwrap();
+        assert!(file.flush().is_err());
+        assert!(disk.power_is_off());
+        assert!(file.write_all_at(&[1; 10], 10).is_err());
+        assert!(file.set_size(0).is_err());
+        assert!(disk.rename("a", "b").is_err());
+    }
+}

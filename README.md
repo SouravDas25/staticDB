@@ -1,8 +1,9 @@
 # StaticDB
-A small, file-based JSON store.
+A key-value store for any kind of data.
 
-**StaticDB is being rewritten in Rust.** The Rust version is only a skeleton so far
-and cannot store data yet. See the [design and plan](./docs/rust-engine-design.md).
+**StaticDB is being rewritten in Rust.** The first part of the engine works: it saves and
+reads data safely, but all of it has to fit in memory. There is no shell or server yet.
+See the [design and plan](./docs/rust-engine-design.md).
 
 - `crates/`: the new Rust workspace.
 - `legacy/`: the original C++ version, described below.

@@ -1,0 +1,490 @@
+//! Turns bytes on disk into types and back. The layouts are described under
+//! "File formats" in the design document.
+//!
+//! Nothing here touches a file, and nothing read from disk is trusted.
+
+use std::ops::Range;
+
+use crate::object::{Changes, CommitNo, DataType, Object};
+use crate::shard::ShardId;
+
+pub(crate) const MAX_KEY: usize = u16::MAX as usize;
+pub(crate) const MAX_LABEL: usize = u8::MAX as usize;
+/// The most that the changes of one commit can take.
+pub(crate) const MAX_CHANGES: usize = 64 << 20;
+/// The most that the entries of one group can take. One commit always fits.
+pub(crate) const MAX_ENTRIES: usize = MAX_CHANGES + ENTRY_HEAD;
+
+pub(crate) const HEADER: usize = 40;
+pub(crate) const GROUP_HEAD: usize = 24;
+pub(crate) const ENTRY_HEAD: usize = 24;
+pub(crate) const CHANGE_HEAD: usize = 8;
+pub(crate) const STORE_FILE: usize = HEADER + 36;
+
+const SIGNATURE: [u8; 8] = [0x89, b'S', b'D', b'B', 0x0D, 0x0A, 0x1A, 0x0A];
+const VERSION: u16 = 1;
+const ENTRY_CHANGES: u8 = 1;
+const PUT: u8 = 1;
+const DELETE: u8 = 2;
+
+/// What is wrong with the bytes.
+type Problem = &'static str;
+
+/// Random bytes in the header of a WAL file that start each of its groups. They
+/// keep data inside a value from being taken for a group.
+pub(crate) type Marker = [u8; 8];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    Wal = 1,
+    Store = 4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileHeader {
+    pub kind: FileKind,
+    pub file_no: u64,
+    pub marker: Marker,
+    pub store_no: u32,
+}
+
+impl FileHeader {
+    pub fn encode(&self) -> [u8; HEADER] {
+        let mut out = [0; HEADER];
+        out[0..8].copy_from_slice(&SIGNATURE);
+        out[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        out[10] = self.kind as u8;
+        // 11: reserved. 12 to 16: flags. Both are 0 for now.
+        out[16..24].copy_from_slice(&self.file_no.to_le_bytes());
+        out[24..32].copy_from_slice(&self.marker);
+        out[32..36].copy_from_slice(&self.store_no.to_le_bytes());
+        let checksum = crc32fast::hash(&out[..36]);
+        out[36..40].copy_from_slice(&checksum.to_le_bytes());
+        out
+    }
+
+    /// Reads a header and returns its marker. It has to be of this kind, and belong
+    /// to this file and store.
+    pub fn read(
+        bytes: &[u8],
+        kind: FileKind,
+        file_no: u64,
+        store_no: u32,
+    ) -> Result<Marker, Problem> {
+        let head = bytes.get(..HEADER).ok_or("the file is too short")?;
+        if head[..8] != SIGNATURE {
+            return Err("this is not a StaticDB file");
+        }
+        let marker = head[24..32].try_into().expect("8 bytes");
+        let expected = Self {
+            kind,
+            file_no,
+            marker,
+            store_no,
+        };
+        if head == expected.encode() {
+            return Ok(marker);
+        }
+        // Find out why, for a useful message.
+        let checksum = u32::from_le_bytes(head[36..40].try_into().expect("4 bytes"));
+        Err(if checksum != crc32fast::hash(&head[..36]) {
+            "the header's checksum is wrong"
+        } else if head[8..10] != VERSION.to_le_bytes() || head[11..16] != [0; 5] {
+            "the file was written by a newer version"
+        } else {
+            "the file belongs somewhere else"
+        })
+    }
+}
+
+/// The contents of the `STORE` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoreFile {
+    pub database_id: [u8; 16],
+    pub hash_secret: [u8; 16],
+}
+
+impl StoreFile {
+    pub fn encode(&self, store_no: u32) -> Vec<u8> {
+        let header = FileHeader {
+            kind: FileKind::Store,
+            file_no: 0,
+            marker: [0; 8],
+            store_no,
+        };
+        let mut out = header.encode().to_vec();
+        out.extend_from_slice(&self.database_id);
+        out.extend_from_slice(&self.hash_secret);
+        let checksum = crc32fast::hash(&out[HEADER..]);
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out
+    }
+
+    pub fn read(bytes: &[u8], store_no: u32) -> Result<Self, Problem> {
+        FileHeader::read(bytes, FileKind::Store, 0, store_no)?;
+        if bytes.len() != STORE_FILE {
+            return Err("the file has the wrong size");
+        }
+        let mut input = Input(&bytes[HEADER..]);
+        let store = Self {
+            database_id: input.array().ok_or("the file is too short")?,
+            hash_secret: input.array().ok_or("the file is too short")?,
+        };
+        if input.u32() != Some(crc32fast::hash(&bytes[HEADER..STORE_FILE - 4])) {
+            return Err("the checksum is wrong");
+        }
+        Ok(store)
+    }
+}
+
+/// Writes one group, with one entry for each commit, to the end of `out`.
+pub(crate) fn write_group<'a>(
+    out: &mut Vec<u8>,
+    marker: Marker,
+    group_no: u64,
+    commits: impl IntoIterator<Item = (ShardId, CommitNo, &'a Changes)>,
+) {
+    let start = out.len();
+    out.extend_from_slice(&marker);
+    out.extend_from_slice(&[0; 8]); // The checksum and length are filled in below.
+    out.extend_from_slice(&group_no.to_le_bytes());
+    for (shard, commit_no, changes) in commits {
+        out.extend_from_slice(&shard.0.to_le_bytes());
+        out.extend_from_slice(&commit_no.0.to_le_bytes());
+        out.extend_from_slice(&[ENTRY_CHANGES, 0, 0, 0]);
+        out.extend_from_slice(&length(changes.size()));
+        for (key, object) in changes.iter() {
+            write_change(out, key, object);
+        }
+    }
+    let entries = length(out.len() - start - GROUP_HEAD);
+    out[start + 12..start + 16].copy_from_slice(&entries);
+    let checksum = crc32fast::hash(&out[start + 12..]);
+    out[start + 8..start + 12].copy_from_slice(&checksum.to_le_bytes());
+}
+
+fn write_change(out: &mut Vec<u8>, key: &str, object: Option<&Object>) {
+    let (kind, label, value) = match object {
+        None => (DELETE, "", &[][..]),
+        Some(object) => {
+            let label = match &object.data_type {
+                DataType::Block => "",
+                label @ DataType::Label(_) => label.as_str(),
+            };
+            (PUT, label, &object.bytes[..])
+        }
+    };
+    out.push(kind);
+    out.push(u8::try_from(label.len()).expect("labels are checked when they are made"));
+    let key_length = u16::try_from(key.len()).expect("keys are checked by Changes");
+    out.extend_from_slice(&key_length.to_le_bytes());
+    out.extend_from_slice(&length(value.len()));
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(label.as_bytes());
+    out.extend_from_slice(value);
+}
+
+fn length(length: usize) -> [u8; 4] {
+    u32::try_from(length)
+        .expect("a group is at most 64 MiB")
+        .to_le_bytes()
+}
+
+/// A group whose checksum is right.
+#[derive(Debug)]
+pub(crate) struct Group<'a> {
+    pub number: u64,
+    pub entries: &'a [u8],
+}
+
+impl<'a> Group<'a> {
+    /// The group at the start of `bytes`, if it is complete and undamaged.
+    pub fn read(bytes: &'a [u8], marker: Marker) -> Option<Self> {
+        let mut input = Input(bytes);
+        if input.array() != Some(marker) {
+            return None;
+        }
+        let checksum = input.u32()?;
+        let checked = input.0;
+        let entries = input.u32()? as usize;
+        let number = input.u64()?;
+        if entries > MAX_ENTRIES {
+            return None;
+        }
+        let entries = input.take(entries)?;
+        let checked = &checked[..GROUP_HEAD - 12 + entries.len()];
+        (crc32fast::hash(checked) == checksum).then_some(Self { number, entries })
+    }
+
+    pub const fn size(&self) -> usize {
+        GROUP_HEAD + self.entries.len()
+    }
+
+    /// The commits in this group.
+    pub fn commits(&self) -> Result<Vec<Commit>, Problem> {
+        let mut input = Input(self.entries);
+        let mut commits = Vec::new();
+        while !input.0.is_empty() {
+            commits.push(read_entry(&mut input)?);
+        }
+        Ok(commits)
+    }
+}
+
+/// Where groups with a number above `group_no` start in `bytes`.
+pub(crate) fn find_later_group(
+    bytes: &[u8],
+    marker: Marker,
+    group_no: u64,
+) -> Option<Range<usize>> {
+    (0..bytes.len().saturating_sub(GROUP_HEAD - 1))
+        .filter(|&at| bytes[at..at + 8] == marker)
+        .find_map(|at| {
+            let group = Group::read(&bytes[at..], marker)?;
+            (group.number > group_no).then(|| at..at + group.size())
+        })
+}
+
+/// One commit, read back from the WAL.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Commit {
+    pub shard: ShardId,
+    pub number: CommitNo,
+    /// `None` deletes the key.
+    pub changes: Vec<(String, Option<Object>)>,
+}
+
+fn read_entry(input: &mut Input<'_>) -> Result<Commit, Problem> {
+    const SHORT: Problem = "a commit is cut off";
+    let shard = ShardId(input.u64().ok_or(SHORT)?);
+    let number = CommitNo(input.u64().ok_or(SHORT)?);
+    if input.array() != Some([ENTRY_CHANGES, 0, 0, 0]) {
+        return Err("a commit is of an unknown kind");
+    }
+    let size = input.u32().ok_or(SHORT)? as usize;
+    let mut input = Input(input.take(size).ok_or(SHORT)?);
+    let mut changes = Vec::new();
+    while !input.0.is_empty() {
+        changes.push(read_change(&mut input)?);
+    }
+    Ok(Commit {
+        shard,
+        number,
+        changes,
+    })
+}
+
+fn read_change(input: &mut Input<'_>) -> Result<(String, Option<Object>), Problem> {
+    const SHORT: Problem = "a change is cut off";
+    let [kind, label_length] = input.array().ok_or(SHORT)?;
+    let key_length = u16::from_le_bytes(input.array().ok_or(SHORT)?);
+    let value_length = input.u32().ok_or(SHORT)? as usize;
+    let key = input.take(key_length.into()).ok_or(SHORT)?;
+    let label = input.take(label_length.into()).ok_or(SHORT)?;
+    let value = input.take(value_length).ok_or(SHORT)?;
+
+    let key = str::from_utf8(key).map_err(|_| "a key is not UTF-8")?;
+    if key.is_empty() {
+        return Err("a key is empty");
+    }
+    let object = match kind {
+        PUT => {
+            let data_type = if label.is_empty() {
+                DataType::Block
+            } else {
+                str::from_utf8(label)
+                    .ok()
+                    .and_then(|label| DataType::label(label).ok())
+                    .ok_or("a data type is not printable ASCII")?
+            };
+            Some(Object {
+                data_type,
+                bytes: value.into(),
+            })
+        }
+        DELETE if label.is_empty() && value.is_empty() => None,
+        _ => return Err("a change is of an unknown kind"),
+    };
+    Ok((key.to_owned(), object))
+}
+
+/// Bytes that are read from the front.
+struct Input<'a>(&'a [u8]);
+
+impl<'a> Input<'a> {
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(count)?;
+        self.0 = rest;
+        Some(taken)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_le_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MARKER: Marker = *b"\xFFmarker!";
+
+    fn sample() -> Changes {
+        let mut changes = Changes::new();
+        changes.set("empty", *b"", DataType::Block).unwrap();
+        let png = DataType::label("image/png").unwrap();
+        changes.set("photo", *b"\x89PNG", png).unwrap();
+        changes.delete("schlüssel").unwrap();
+        changes
+    }
+
+    #[test]
+    fn the_layout_matches_the_design() {
+        let mut changes = Changes::new();
+        let text = DataType::label("text").unwrap();
+        changes.set("ab", *b"xyz", text).unwrap();
+        let mut out = Vec::new();
+        write_group(&mut out, MARKER, 7, [(ShardId(1), CommitNo(9), &changes)]);
+
+        assert_eq!(out.len(), 24 + 24 + 8 + 2 + 4 + 3);
+        assert_eq!(out[0..8], MARKER);
+        assert_eq!(out[8..12], crc32fast::hash(&out[12..]).to_le_bytes());
+        assert_eq!(out[12..16], 41_u32.to_le_bytes());
+        assert_eq!(out[16..24], 7_u64.to_le_bytes());
+        // The entry.
+        assert_eq!(out[24..32], 1_u64.to_le_bytes());
+        assert_eq!(out[32..40], 9_u64.to_le_bytes());
+        assert_eq!(out[40..44], [1, 0, 0, 0]);
+        assert_eq!(out[44..48], 17_u32.to_le_bytes());
+        // The change.
+        assert_eq!(out[48..56], [1, 4, 2, 0, 3, 0, 0, 0]);
+        assert_eq!(&out[56..], b"abtextxyz");
+    }
+
+    #[test]
+    fn groups_come_back_unchanged() {
+        let changes = sample();
+        let mut out = b"before".to_vec();
+        let commits = [
+            (ShardId(1), CommitNo(5), &changes),
+            (ShardId(1), CommitNo(6), &Changes::new()),
+        ];
+        write_group(&mut out, MARKER, 3, commits);
+        out.extend_from_slice(b"after");
+
+        let group = Group::read(&out[6..], MARKER).unwrap();
+        assert_eq!((group.number, group.size()), (3, out.len() - 11));
+        let read = group.commits().unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!((read[0].shard, read[0].number), (ShardId(1), CommitNo(5)));
+        let expected: Vec<_> = changes
+            .iter()
+            .map(|(key, object)| (key.to_owned(), object.cloned()))
+            .collect();
+        assert_eq!(read[0].changes, expected);
+        assert!(read[1].changes.is_empty());
+    }
+
+    #[test]
+    fn a_changed_or_cut_group_is_never_accepted() {
+        let changes = sample();
+        let mut out = Vec::new();
+        write_group(&mut out, MARKER, 1, [(ShardId(1), CommitNo(1), &changes)]);
+        for cut in 0..out.len() {
+            assert!(Group::read(&out[..cut], MARKER).is_none());
+        }
+        for bit in 0..out.len() * 8 {
+            let mut bad = out.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(Group::read(&bad, MARKER).is_none(), "bit {bit}");
+        }
+        assert!(Group::read(&out, *b"\xFFanother").is_none());
+    }
+
+    /// Bytes that pass the checksum can still be nonsense from another version. They
+    /// must give an error and never a panic.
+    #[test]
+    fn nonsense_inside_a_group_is_an_error() {
+        let changes = sample();
+        let mut out = Vec::new();
+        write_group(&mut out, MARKER, 1, [(ShardId(1), CommitNo(1), &changes)]);
+        let entries = &out[GROUP_HEAD..];
+        for cut in 1..entries.len() {
+            let entries = &entries[..cut];
+            assert!(Group { number: 1, entries }.commits().is_err(), "cut {cut}");
+        }
+        for at in 0..entries.len() {
+            for value in [0, 1, 2, 3, 0x7F, 0xFF] {
+                let mut bad = entries.to_vec();
+                bad[at] = value;
+                // Many of these are still well-formed. This only checks for panics.
+                let _ = Group {
+                    number: 1,
+                    entries: &bad,
+                }
+                .commits();
+            }
+        }
+    }
+
+    #[test]
+    fn later_groups_are_found_anywhere() {
+        let changes = sample();
+        let mut out = vec![0xFF; 100];
+        write_group(&mut out, MARKER, 4, [(ShardId(1), CommitNo(1), &changes)]);
+        let end = out.len();
+        out.extend_from_slice(&MARKER);
+        assert_eq!(find_later_group(&out, MARKER, 3), Some(100..end));
+        assert_eq!(find_later_group(&out, MARKER, 4), None);
+        assert_eq!(find_later_group(&out, *b"\xFFanother", 0), None);
+        assert_eq!(find_later_group(&MARKER, MARKER, 0), None);
+        assert_eq!(find_later_group(&[], MARKER, 0), None);
+    }
+
+    #[test]
+    fn headers_only_fit_their_own_file() {
+        let header = FileHeader {
+            kind: FileKind::Wal,
+            file_no: 12,
+            marker: MARKER,
+            store_no: 3,
+        };
+        let bytes = header.encode();
+        assert_eq!(FileHeader::read(&bytes, FileKind::Wal, 12, 3), Ok(MARKER));
+        assert!(FileHeader::read(&bytes, FileKind::Store, 12, 3).is_err());
+        assert!(FileHeader::read(&bytes, FileKind::Wal, 13, 3).is_err());
+        assert!(FileHeader::read(&bytes, FileKind::Wal, 12, 4).is_err());
+        assert!(FileHeader::read(&bytes[..39], FileKind::Wal, 12, 3).is_err());
+        for bit in 0..HEADER * 8 {
+            let mut bad = bytes;
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(FileHeader::read(&bad, FileKind::Wal, 12, 3).is_err());
+        }
+    }
+
+    #[test]
+    fn the_store_file_is_checked() {
+        let store = StoreFile {
+            database_id: [1; 16],
+            hash_secret: [2; 16],
+        };
+        let bytes = store.encode(1);
+        assert_eq!(StoreFile::read(&bytes, 1), Ok(store));
+        for bit in 0..bytes.len() * 8 {
+            let mut bad = bytes.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(StoreFile::read(&bad, 1).is_err());
+        }
+        for cut in 0..bytes.len() {
+            assert!(StoreFile::read(&bytes[..cut], 1).is_err());
+        }
+    }
+}
