@@ -451,6 +451,27 @@ fn a_wal_file_is_deleted_once_its_table_is_saved() {
     }
 }
 
+/// A cut-off commit at the end of a WAL file must not look like damage once the next
+/// file exists. That can happen if memory tables are now smaller than before.
+#[test]
+fn a_new_wal_file_can_follow_a_cut_off_commit() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, LARGE).unwrap();
+    store.commit(&[set("a", &[1; 7000])]).unwrap();
+    let expected = objects(&store);
+    store.commit(&[set("b", b"2")]).unwrap();
+    let bytes = disk.read(FIRST_WAL);
+    disk.overwrite(FIRST_WAL, &bytes[..bytes.len() - 1]);
+
+    let (mut store, recovery) = open(&disk, SMALL).unwrap();
+    assert!(recovery.ignored_bytes > 0);
+    assert_eq!(objects(&store), expected);
+    store.commit(&[set("c", b"3")]).unwrap();
+    assert_eq!(wal_files(&disk), ["000001.wal", "000002.wal"]);
+    let (again, _) = open(&disk, SMALL).unwrap();
+    assert_eq!(objects(&again), objects(&store));
+}
+
 #[test]
 fn unfinished_files_are_deleted() {
     let (disk, _) = two_wal_files();
@@ -705,11 +726,13 @@ fn readers_see_whole_commits() {
     let shared = Arc::clone(store.shared());
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _end = SetOnDrop(&done);
+        scope.spawn(|| save_tables_until(&done, &shared));
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
                     let mut reader = shared.reader().unwrap();
-                    let (mut checked, mut from_disk) = (0, 0);
+                    let mut checked = 0;
                     loop {
                         let (layers, limit) = shared.now();
                         let mut read = |key: &String| {
@@ -717,7 +740,6 @@ fn readers_see_whole_commits() {
                             let object = match shared.look(key, layers, limit) {
                                 Answer::Known(object) => object,
                                 Answer::OnDisk(search) => {
-                                    from_disk += 1;
                                     shared.search(&search, &mut reader).unwrap()
                                 }
                             };
@@ -727,27 +749,91 @@ fn readers_see_whole_commits() {
                         assert_eq!(u64::from(first) + 1, limit.0);
                         assert!(keys.iter().all(|key| read(key) == first));
                         checked += 1;
-                        if first == 40 {
-                            return (checked, from_disk);
+                        if done.load(Ordering::Relaxed) {
+                            return checked;
                         }
                     }
                 })
             })
             .collect();
-        scope.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
-                shared.save_full_table().unwrap();
-                std::thread::yield_now();
-            }
-        });
         for number in 1..=40 {
             commit_all(&mut store, number);
         }
-        for reader in readers {
-            assert!(reader.join().unwrap().0 > 0);
-        }
         done.store(true, Ordering::Relaxed);
+        for reader in readers {
+            assert!(reader.join().unwrap() > 5);
+        }
     });
     assert!(tables(&store) > 5);
     check_slots(&store);
+}
+
+/// Ends the other threads of a test, also when it fails.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn save_tables_until(done: &AtomicBool, shared: &Shared) {
+    while !done.load(Ordering::Relaxed) {
+        shared.save_full_table().unwrap();
+        std::thread::yield_now();
+    }
+}
+
+/// Every commit starts a new memory table, so the layers change all the time. The last
+/// visible commit always has to be in the layers that a read gets with it, and no newer
+/// one may be in their sorted tables. Commits that are just being saved must not vanish.
+#[test]
+fn layers_and_commits_always_fit_together() {
+    let disk = FakeDisk::new(1);
+    let settings = Settings {
+        memory_table: 1,
+        ..SMALL
+    };
+    let (mut store, _) = open(&disk, settings).unwrap();
+    let commit = |store: &mut Store, number: u64| {
+        let mut changes = set("last", &number.to_le_bytes());
+        let key = format!("commit{number}");
+        changes.set(&key, [], DataType::Block).unwrap();
+        store.commit(&[changes]).unwrap();
+    };
+    commit(&mut store, 1);
+    let shared = Arc::clone(store.shared());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _end = SetOnDrop(&done);
+        scope.spawn(|| save_tables_until(&done, &shared));
+        // Some check only one key, so that they get more snapshots.
+        for older in [0, 0, 0, 0, 3, 3] {
+            let (shared, done) = (&shared, &done);
+            scope.spawn(move || {
+                let mut reader = shared.reader().unwrap();
+                while !done.load(Ordering::Relaxed) {
+                    let (layers, limit) = shared.now();
+                    let mut read = |key: &str| {
+                        let object = match shared.look(key, Arc::clone(&layers), limit) {
+                            Answer::Known(object) => object,
+                            Answer::OnDisk(search) => shared.search(&search, &mut reader).unwrap(),
+                        };
+                        object.unwrap_or_else(|| panic!("{key} is missing")).bytes
+                    };
+                    assert_eq!(read("last")[..], limit.0.to_le_bytes());
+                    for number in limit.0.saturating_sub(older).max(1)..limit.0 {
+                        read(&format!("commit{number}"));
+                    }
+                }
+            });
+        }
+        for number in 2..=2000 {
+            while store.must_wait() {
+                std::thread::yield_now();
+            }
+            commit(&mut store, number);
+        }
+    });
+    assert!(tables(&store) > 1900);
 }
