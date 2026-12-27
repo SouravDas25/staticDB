@@ -160,12 +160,36 @@ tables.
 
 ### Which disk
 
-The partition key is hashed with the same SipHash as today. The first 12 bits of the hash are the
-partition, a number from 0 to 4,095. A table in memory says which disk has each partition. So finding
-the disk costs one hash and one lookup, and the table takes a few KB.
+This takes two steps, and each has a trait of its own, so that other strategies can be added:
 
-This is simpler than consistent hashing, and the store can move any partition off a disk that gets
-too full. The number of partitions can never change for an existing database.
+```rust
+/// Which partition a key is in. It has to give the same answer every time.
+trait Partitioner {
+    fn partition(&self, partition_key: &[u8]) -> Partition;
+}
+
+/// Which disk gets a partition. It is asked when partitions are given out or moved.
+trait Placement {
+    fn place(&self, partition: Partition, disks: &[DiskStatus]) -> DiskId;
+}
+```
+
+| Trait | First version | Possible later |
+|---|---|---|
+| `Partitioner` | Hash: the first 16 bits of SipHash with the database's secret | Ranges of keys |
+| `Placement` | By room: each disk gets as many partitions as fit its share of all limits | Round robin, rendezvous hashing |
+
+**The partition** is a number from 0 to 65,535. It has to be calculated the same way for ever, because
+otherwise a key could not be found again. The strategy is therefore chosen when the database is
+created, and its name is saved in the `STORE` file. The number of partitions can be raised later by
+splitting each one into equal parts.
+
+**The disk** of each partition is in a table in memory, which takes 128 KB. Reads and commits only look
+there and never ask the strategy. So this strategy can be changed at any time, and even one that does
+not give the same answer twice is safe, such as round robin. It could not be used for keys: nobody
+would know later where a key went.
+
+Finding the disk costs one hash and one lookup.
 
 Each disk writes down only which partitions it has. The store puts the table together when the
 database opens. Every partition has to be on exactly one disk.
@@ -189,7 +213,8 @@ From disk A to disk B, with one moment that decides:
 
 A read keeps the table that it started with, and A deletes nothing while a read still uses the old
 one. So a disk never has to answer that a key is somewhere else. A disk does not take a partition
-back before its old data is gone. Nothing moves while an SSD is missing.
+back before its old data is gone. Nothing moves while an SSD is missing. Small partitions move many at
+a time, in one step.
 
 ### Full and dead SSDs
 
@@ -235,9 +260,12 @@ and searched each time.
 
 ### What a disk saves
 
-Its files stay as they are: WAL, manifest, and `pages.dat` with its sorted tables and slots. Because the partition is the
-first part of the hash, and objects are sorted by hash, the data of each partition is already next to
-each other in every table. The store puts the three parts of an address into one key:
+Its files stay as they are: WAL, manifest, and `pages.dat` with its sorted tables and slots. Objects are
+sorted by partition and then by hash, so the data of each partition is next to each other in every
+table. The disk is told the partition with each request and does not know how it was chosen. Tables
+note where each partition starts, so its number is not repeated for every object.
+
+The store puts the three parts of an address into one key:
 
 | Field | Size |
 |---|---|
@@ -328,8 +356,6 @@ Queries come later. A query over a whole collection can then ask all SSDs at the
 
 ### Still open
 
-- **How many partitions?** With 10 TB of data, each of 4,096 has about 2.4 GB, and copying that takes
-  a few seconds. More partitions are smaller and move faster, but the table gets larger.
 - **How much memory for objects by default?** To be measured, together with how much faster it makes reads
   than the cache of the operating system alone.
 - **How long do writes wait during a move?** The simplest way is for the whole copy. If that is too
