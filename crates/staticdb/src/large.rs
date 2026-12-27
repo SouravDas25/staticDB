@@ -145,13 +145,19 @@ impl Uploading {
         missing.next_multiple_of(TAKEN_SLOTS)
     }
 
-    /// Writes the next bytes. Only the last ones may end in the middle of a block.
-    pub fn write(&mut self, pages: &Pages, file: &mut PageFile, bytes: &[u8]) -> io::Result<()> {
-        assert!(self.size.is_multiple_of(BLOCK_DATA as u64), "it has ended");
-        let missing = self.missing_slots(bytes.len());
+    /// Takes the slots that this many bytes more need.
+    pub fn reserve(&mut self, pages: &Pages, bytes: usize) -> io::Result<()> {
+        let missing = self.missing_slots(bytes);
         if missing > 0 {
             self.slots.extend(pages.take(missing)?);
         }
+        Ok(())
+    }
+
+    /// Writes the next bytes. Only the last ones may end in the middle of a block. The slots
+    /// for them have to be reserved.
+    pub fn write(&mut self, file: &mut PageFile, bytes: &[u8]) -> io::Result<()> {
+        assert!(self.size.is_multiple_of(BLOCK_DATA as u64), "it has ended");
         let mut blocks = Vec::with_capacity(bytes.len().div_ceil(BLOCK_DATA) * crate::pages::BLOCK);
         let mut number = self.blocks;
         for data in bytes.chunks(BLOCK_DATA) {

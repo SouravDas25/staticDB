@@ -49,6 +49,8 @@ pub(crate) struct Space {
     /// The sizes of all WAL files, and of the manifest.
     wal: AtomicU64,
     manifest: AtomicU64,
+    /// How many bytes someone was refused since the last time that free space was looked for.
+    wanted: AtomicU64,
 }
 
 impl Space {
@@ -60,6 +62,7 @@ impl Space {
             on_disk: AtomicU64::new(u64::MAX),
             wal: AtomicU64::new(0),
             manifest: AtomicU64::new(0),
+            wanted: AtomicU64::new(0),
         };
         space.set_limit(limit)?;
         Ok(space)
@@ -104,9 +107,37 @@ impl Space {
         self.reserve.logs + self.limit() / 1000
     }
 
-    /// The most that the page file may take.
-    pub fn most_pages(&self) -> u64 {
-        self.limit().saturating_sub(self.reserved_for_logs())
+    /// The most that the page file may take, if this much of it is in use now.
+    pub fn most_pages(&self, used: u64) -> u64 {
+        let most = self.limit().saturating_sub(self.reserved_for_logs());
+        // This happens only if the limit was lowered. Without some room, not even deletes
+        // could be saved.
+        if used > most.saturating_sub(self.reserve.merging / 4) {
+            return used + self.reserve.merging;
+        }
+        most
+    }
+
+    /// Notes that something of this size did not fit.
+    pub fn want(&self, bytes: u64) {
+        self.wanted.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    /// See [`Space::want`]. It is 0 if nothing was refused.
+    pub fn wanted(&self) -> u64 {
+        self.wanted.load(Ordering::Relaxed)
+    }
+
+    /// There is nothing left that could be freed for this. If something larger was refused
+    /// since, it stays.
+    pub fn give_up(&self, wanted: u64) {
+        let order = Ordering::Relaxed;
+        let _ = self.wanted.compare_exchange(wanted, 0, order, order);
+    }
+
+    /// Whether the store is full, or has too little room for what was refused last.
+    pub fn is_tight(&self, used: u64) -> bool {
+        self.free(used) < self.wanted().max(1)
     }
 
     /// From how many bytes on the store is full: 90% of the limit, or less if that would
@@ -150,11 +181,15 @@ mod tests {
         assert_eq!([fill(91), fill(200)], [Fill::Full; 2]);
         assert!((GIB - 100..=GIB).contains(&space.free(89 * GIB)));
         assert_eq!(space.free(91 * GIB), 0);
-        assert!(space.most_pages() > 99 * GIB && space.most_pages() < 100 * GIB);
+        let most = space.most_pages(90 * GIB);
+        assert!(most > 99 * GIB && most < 100 * GIB);
 
         space.set_limit(50 * GIB).unwrap();
         assert!(space.set_limit(4 * GIB - 1).is_err());
         assert_eq!(space.fill(46 * GIB), Fill::Full);
+        // Now more is in use than the limit allows. Merging can still go on.
+        assert_eq!(space.most_pages(90 * GIB), 91 * GIB);
+        assert!(space.most_pages(48 * GIB) < 50 * GIB);
     }
 
     #[test]
@@ -162,8 +197,21 @@ mod tests {
         let space = Space::new(4 * GIB, Reserve::NORMAL).unwrap();
         assert_eq!(space.fill(5 * GIB / 2), Fill::Full);
         assert_eq!(space.fill(2 * GIB), Fill::Normal);
-        let left = space.most_pages() - 5 * GIB / 2;
+        let left = space.most_pages(5 * GIB / 2) - 5 * GIB / 2;
         assert!((GIB - (10 << 20)..=GIB).contains(&left), "{left}");
+    }
+
+    #[test]
+    fn what_was_refused_is_remembered() {
+        let space = Space::new(100 * GIB, Reserve::NORMAL).unwrap();
+        assert!(!space.is_tight(89 * GIB));
+        space.want(2 * GIB);
+        space.want(GIB);
+        assert!(space.is_tight(89 * GIB) && !space.is_tight(87 * GIB));
+        space.give_up(GIB);
+        assert_eq!(space.wanted(), 2 * GIB);
+        space.give_up(2 * GIB);
+        assert!(!space.is_tight(89 * GIB) && space.is_tight(90 * GIB));
     }
 
     #[test]

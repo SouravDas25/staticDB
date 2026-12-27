@@ -11,9 +11,9 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
-    /// The key, data type or changes are not allowed.
+    /// Something that was given is not allowed, such as a key, data type, size or limit.
     Invalid(&'static str),
-    /// The key or commit is over its limit.
+    /// The key, value or commit is over its limit.
     TooLarge(&'static str),
     /// The stream that a value should come from could not be read. Nothing changed.
     Input(Arc<io::Error>),
@@ -37,7 +37,7 @@ pub enum Error {
         /// What is wrong.
         problem: &'static str,
     },
-    /// Opening or reading failed because of the operating system or the disk.
+    /// Opening, reading or compacting failed because of the operating system or the disk.
     Io(Arc<io::Error>),
 }
 

@@ -83,8 +83,9 @@ pub(crate) struct Pointer {
     pub size: u64,
 }
 
-/// A value that is on the disk already, but does not belong to a key yet. Made with
-/// [`Store::upload`](crate::Store::upload), and used with [`Changes::set_uploaded`].
+/// A value that was uploaded, but does not belong to a key yet. A large one is on the disk
+/// already. Made with [`Store::upload`](crate::Store::upload), and used with
+/// [`Changes::set_uploaded`].
 ///
 /// If it is dropped without being committed, its space is free again.
 #[derive(Debug)]

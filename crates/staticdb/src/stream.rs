@@ -46,8 +46,8 @@ pub(crate) fn no_answer(_: oneshot::error::RecvError) -> Error {
 /// It gives the value as it was when it was opened, even if it is replaced or deleted
 /// meanwhile. Until it is dropped, the value keeps its place on the disk.
 ///
-/// If the disk no longer has what was written to it, reading fails. Everything before that
-/// was right.
+/// Reading fails if the disk no longer has what was written to it, or if the store is closed
+/// meanwhile. Everything before that was right.
 #[derive(Debug)]
 pub struct ValueStream {
     data_type: DataType,

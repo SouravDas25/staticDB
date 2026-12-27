@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::disk::fake::{FakeDisk, Random};
 use crate::object::{DataType, Stored};
-use crate::pages::PAGES;
+use crate::pages::{PAGES, SLOT};
 use crate::shard::{HashedKey, KeyHash};
 use crate::table::{Entry, Heads};
 
@@ -80,14 +80,14 @@ impl Bench {
 
     fn pick(&self, everything: bool) -> Option<Step> {
         let goal = if everything {
-            Goal::Everything
+            Goal::Everything(CommitNo(self.last_commit))
         } else {
             Goal::Normal
         };
         pick(&self.tables, &self.limits, goal)
     }
 
-    fn run(&self, step: &Step) -> Result<Vec<Part>, Failure> {
+    fn run(&self, step: &Step) -> Result<Merged, Failure> {
         let mut files: Vec<_> = (0..self.threads)
             .map(|_| self.pages.open_file().unwrap())
             .collect();
@@ -307,42 +307,126 @@ fn a_key_group_can_be_larger_than_a_table() {
     }
 }
 
-#[test]
-fn a_damaged_table_is_left_alone() {
-    let mut random = Random(1);
-    let mut bench = Bench::new(SMALL);
-    let key = |number: usize| format!("{number}");
-    for table in 0..40 {
-        bench.add((0..20).map(|at| (key(table * 20 + at), Some(random.bytes(1000)))));
-        while bench.merge(false) {}
+impl Bench {
+    /// Flips a byte in the first block of this table.
+    fn damage(&self, part: &Part) {
+        let info = part.table.info(1, Bound::START);
+        let position = info.ranges[0].first as usize * SLOT;
+        let mut bytes = self.disk.read(PAGES);
+        bytes[position + 1000] ^= 1;
+        self.disk.overwrite(PAGES, &bytes);
     }
-    while bench.merge(true) {}
-    // The first block of a table in the middle.
-    let at = bench.tables.levels[0].len() / 2;
-    let damaged = bench.tables.levels[0][at].table.info(1, Bound::START);
-    let position = damaged.ranges[0].first as usize * 16 * 4096;
-    let mut bytes = bench.disk.read(PAGES);
-    bytes[position + 1000] ^= 1;
-    bench.disk.overwrite(PAGES, &bytes);
 
-    let mut failed = 0;
-    for table in 0..40 {
-        bench.add((0..20).map(|at| (key(table * 20 + at), Some(random.bytes(1000)))));
-        while let Some(step) = bench.pick(true) {
-            match bench.run(&step) {
-                Ok(finished) => step.apply(&mut bench.tables, finished),
-                Err(Failure::Read(Error::Damaged { .. })) => {
-                    failed += 1;
-                    assert_eq!(failed, 1, "it was tried again");
-                }
+    /// Merges until there is nothing left to do, and gives how often damage was found.
+    fn merge_around_damage(&mut self, everything: bool) -> usize {
+        let mut failed = 0;
+        while let Some(step) = self.pick(everything) {
+            match self.run(&step) {
+                Ok(merged) => step.apply(&mut self.tables, merged),
+                Err(Failure::Read(Error::Damaged { .. })) => failed += 1,
                 Err(error) => panic!("{error:?}"),
             }
         }
+        failed
     }
-    assert_eq!(failed, 1);
-    let is_damaged = |part: &Part| part.table.owner() == damaged.owner;
-    assert!(bench.tables.levels[0].iter().any(is_damaged));
-    // All of its keys were written again, so everything can be read.
+}
+
+/// Keys in a damaged table cannot be merged any more. All others can, wherever it is.
+#[test]
+fn merging_goes_on_around_a_damaged_table() {
+    let mut random = Random(1);
+    let key = |number: usize| format!("{number}");
+    for place in 0..4 {
+        let mut bench = Bench::new(SMALL);
+        for table in 0..40 {
+            bench.add((0..20).map(|at| (key(table * 20 + at), Some(random.bytes(1000)))));
+            while bench.merge(false) {}
+        }
+        while bench.merge(true) {}
+        let damaged = if place < 3 {
+            // The first, one in the middle, or the last table of the only level.
+            let level = &bench.tables.levels[0];
+            level[place * (level.len() - 1) / 2].clone()
+        } else {
+            // One that is not in a level yet.
+            bench.add((0..20).map(|number| (key(number), Some(random.bytes(1000)))));
+            bench.tables.new[0].clone()
+        };
+        bench.damage(&damaged);
+
+        let mut failed = 0;
+        let mut most_new = 0;
+        for round in 0..5 {
+            for table in 0..40 {
+                bench.add((0..20).map(|at| (key(table * 20 + at), Some(random.bytes(1000)))));
+                failed += bench.merge_around_damage(false);
+                most_new = most_new.max(bench.tables.new.len());
+            }
+            // Everything has a newer value by now, so all of it can be read.
+            bench.check_keys();
+            if round == 2 {
+                failed += bench.merge_around_damage(true);
+                bench.check_keys();
+            }
+        }
+        // It was tried once, and never again.
+        assert_eq!(failed, 1, "place {place}");
+        let owner = damaged.table.owner();
+        let mut parts = bench.tables.levels.iter().flatten();
+        assert!(parts.any(|part| part.table.owner() == owner));
+        assert!(most_new <= SMALL.new_tables, "place {place}: {most_new}");
+        // Old values are still removed, except next to the damage. A damaged new table has
+        // keys from everywhere, so what is older stays below it.
+        failed += bench.merge_around_damage(true);
+        assert_eq!(failed, 1);
+        let most = if place == 3 { 1700 } else { 1000 };
+        assert!(bench.objects() < most, "place {place}: {}", bench.objects());
+    }
+}
+
+/// Bringing everything down rewrites each deeper table about once, however many levels there
+/// are and however few keys come down.
+#[test]
+fn merging_everything_writes_little_more_than_the_store() {
+    let mut random = Random(1);
+    let limits = Limits {
+        new_tables: 3,
+        ratio: 4,
+        smallest_level: 30,
+        table: 10,
+        new_together: 60,
+        step: 40,
+    };
+    let mut bench = Bench::new(limits);
+    let mut next = 0;
+    for _ in 0..700 {
+        let changes: Vec<_> = (0..40)
+            .map(|_| {
+                next += 1;
+                (format!("{next}"), Some(random.bytes(500)))
+            })
+            .collect();
+        bench.add(changes);
+        while bench.merge(false) {}
+    }
+    assert!(bench.tables.levels.len() >= 4);
+    // One key in every tenth table or so.
+    for keys in [2000, 20] {
+        let size: u32 = (0..5).map(|level| bench.level_size(level)).sum();
+        bench.add((0..keys).map(|number| (format!("{}", number * 13), Some(vec![1; 500]))));
+        let mut written = 0;
+        while let Some(step) = bench.pick(true) {
+            let merged = bench.run(&step).unwrap();
+            let blocks = merged.finished.iter().map(|part| part.table.blocks());
+            written += blocks.sum::<u32>();
+            step.apply(&mut bench.tables, merged);
+        }
+        println!("{keys} keys: wrote {written} blocks, the store has {size}");
+        let most = if keys == 20 { size / 4 } else { size * 5 / 2 };
+        assert!(written <= most, "{keys} keys: {written} of {size}");
+        assert_eq!((bench.tables.levels.len(), bench.tables.new.len()), (1, 0));
+        assert_eq!(bench.objects(), bench.model.len());
+    }
     bench.check_keys();
 }
 
@@ -385,7 +469,7 @@ fn slices_cover_everything_once() {
             start: start.clone(),
             end: end.clone(),
         };
-        let slices = whole.split(count);
+        let slices = whole.split(count, None);
         assert_eq!(slices.len(), expected);
         assert_eq!(
             (&slices[0].start, &slices[expected - 1].end),

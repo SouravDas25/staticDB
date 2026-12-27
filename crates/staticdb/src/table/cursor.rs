@@ -34,8 +34,26 @@ impl Cursor {
         hasher: &KeyHasher,
         file: &mut PageFile,
     ) -> Result<Option<Self>, Error> {
-        let result = Self::try_open(table, start, hasher, file);
+        let result = Self::try_open(table, start, hasher, file, AHEAD);
         result.inspect_err(|error| table.mark_damaged(error))
+    }
+
+    /// The first key after `start`, without reading more than necessary.
+    pub fn first_key(
+        table: &Arc<Table>,
+        start: &Bound,
+        hasher: &KeyHasher,
+        file: &mut PageFile,
+    ) -> Result<Option<Bound>, Error> {
+        let cursor = Self::try_open(table, start, hasher, file, 1);
+        let cursor = cursor.inspect_err(|error| table.mark_damaged(error))?;
+        Ok(cursor.map(|cursor| {
+            let key = cursor.key();
+            Bound {
+                hash: key.hash,
+                key: Some(key.key.into()),
+            }
+        }))
     }
 
     fn try_open(
@@ -43,12 +61,13 @@ impl Cursor {
         start: &Bound,
         hasher: &KeyHasher,
         file: &mut PageFile,
+        ahead: u32,
     ) -> Result<Option<Self>, Error> {
         let head = table.head(file)?;
         let key = start.key.as_deref().unwrap_or_default();
         // If this is before all of them, the first object is the first one that counts.
         let block = head.index.find(start.hash, key).unwrap_or(0);
-        let mut objects = Objects::from_block(Arc::clone(table), head, file, block, AHEAD)?;
+        let mut objects = Objects::from_block(Arc::clone(table), head, file, block, ahead)?;
         let mut next = Self::read(&mut objects, hasher, file)?;
         while let Some(now) = &next {
             if start.is_before(now.hash, key_of(&objects, now)) {

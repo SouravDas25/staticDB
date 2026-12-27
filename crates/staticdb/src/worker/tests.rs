@@ -251,6 +251,25 @@ async fn many_tasks_share_a_store_with_many_tables() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// Nobody may wait forever for a background thread that is gone.
+#[test]
+fn a_panic_in_the_background_ends_waiting() {
+    let compactions = Compactions::default();
+    let end = EndCompactions(Arc::clone(&compactions));
+    let (reply, mut result) = oneshot::channel();
+    lock(&compactions).replies.push((CommitNo(1), reply));
+    let worker = Worker::start("test", move || {
+        let _ = &end;
+        panic!("this is part of the test");
+    });
+    let worker = worker.unwrap();
+    assert!(worker.signal.wait_until(|| false).is_err());
+    drop(worker);
+    assert!(lock(&compactions).ended);
+    let error = result.try_recv().unwrap_err();
+    assert_eq!(error, oneshot::error::TryRecvError::Closed);
+}
+
 /// A disk that is full or broken for a while must not lose anything or need a restart.
 #[tokio::test]
 async fn commits_work_again_after_the_disk_does() {

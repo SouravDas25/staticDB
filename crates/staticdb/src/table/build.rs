@@ -35,7 +35,10 @@ pub(crate) struct Builder<'a> {
     /// Its number.
     number: u32,
 
+    /// Objects save the distance from this commit.
     first_commit: CommitNo,
+    /// The lowest commit that was really added.
+    lowest_commit: CommitNo,
     objects: u32,
     deletes: u32,
     objects_size: u64,
@@ -54,13 +57,15 @@ pub(crate) struct Unflushed(Table);
 impl Unflushed {
     /// Makes sure that these tables stay on the disk, with one flush for all of them.
     pub fn flush(tables: Vec<Self>, pages: &Pages) -> Result<Vec<Table>, WriteError> {
-        pages.flush()?;
+        if !tables.is_empty() {
+            pages.flush()?;
+        }
         Ok(tables.into_iter().map(|Self(table)| table).collect())
     }
 }
 
 impl<'a> Builder<'a> {
-    /// `first_commit` is the lowest commit number that will be added.
+    /// No commit number that will be added is below `first_commit`.
     pub fn new(pages: &'a Pages, first_commit: CommitNo, has_filter: bool) -> Self {
         Self {
             pages,
@@ -72,6 +77,7 @@ impl<'a> Builder<'a> {
             block: Vec::with_capacity(BLOCK_DATA),
             number: 0,
             first_commit,
+            lowest_commit: CommitNo(u64::MAX),
             objects: 0,
             deletes: 0,
             objects_size: 0,
@@ -107,6 +113,7 @@ impl<'a> Builder<'a> {
         self.put(key.key.as_bytes())?;
         self.put(entry.bytes)?;
         self.last_hash = Some(key.hash);
+        self.lowest_commit = self.lowest_commit.min(commit_no);
         self.objects += 1;
         self.deletes += u32::from(entry.kind == Kind::Delete);
         if let Some(keys) = &mut self.keys {
@@ -209,6 +216,7 @@ impl<'a> Builder<'a> {
             blocks: self.number,
             objects: self.objects,
             deletes: self.deletes,
+            first_commit: self.lowest_commit,
             level: 0,
             start: Bound::START,
             ranges: Vec::new(),

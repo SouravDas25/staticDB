@@ -37,6 +37,8 @@ pub(crate) struct TableInfo {
     /// How many keys it has, deleted ones included.
     pub objects: u32,
     pub deletes: u32,
+    /// The lowest commit number in the table.
+    pub first_commit: CommitNo,
     /// 1 is the deepest level. 0 is for new tables, which are not in a level yet.
     pub level: u8,
     /// Everything in the table before this no longer counts.
@@ -192,7 +194,13 @@ impl Manifest {
             Error::Io(error) => SaveError::NotSaved(io::Error::new(error.kind(), error)),
             error => SaveError::NotSaved(io::Error::other(error)),
         };
-        let (_, contents) = read(&*self.disk, self.store_no).map_err(not_saved)?;
+        let (log, contents) = read(&*self.disk, self.store_no).map_err(not_saved)?;
+        // Damage to the last change looks like a crash. But this file was written completely,
+        // and a new one without that change would hide that something is missing.
+        if (log.next_group(), log.size()) != (self.log.next_group(), self.log.size()) {
+            let problem = "the last changes are damaged";
+            return Err(not_saved(Error::damaged(MANIFEST, log.size(), problem)));
+        }
         let contents = contents.encode();
         self.log = Log::create(&*self.disk, &id(self.store_no), 1, Some(&contents))
             .map_err(|error| self.log.not_replaced(error))?;
@@ -262,6 +270,7 @@ fn write_change(out: &mut Vec<u8>, change: &Change) {
             for number in [table.blocks, table.objects, table.deletes] {
                 out.extend_from_slice(&number.to_le_bytes());
             }
+            out.extend_from_slice(&table.first_commit.0.to_le_bytes());
             out.extend_from_slice(&[table.level, 0]);
             write_bound(out, &table.start);
             write_ranges(out, &table.ranges);
@@ -357,6 +366,7 @@ fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
     let blocks = input.u32().ok_or(SHORT)?;
     let objects = input.u32().ok_or(SHORT)?;
     let deletes = input.u32().ok_or(SHORT)?;
+    let first_commit = CommitNo(input.u64().ok_or(SHORT)?);
     let [level, reserved] = input.array().ok_or(SHORT)?;
     let start = read_bound(input)?;
     let ranges = input.ranges()?;
@@ -371,6 +381,7 @@ fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
         blocks,
         objects,
         deletes,
+        first_commit,
         level,
         start,
         ranges,
@@ -397,6 +408,7 @@ mod tests {
             blocks: slots * SLOT_BLOCKS - u32::try_from(random.below(16)).unwrap(),
             objects,
             deletes: objects / 3,
+            first_commit: CommitNo(random.next()),
             level: u8::try_from(random.below(3)).unwrap(),
             start: bound(random),
             ranges,
@@ -468,6 +480,7 @@ mod tests {
                 blocks: 40,
                 objects: 30,
                 deletes: 5,
+                first_commit: CommitNo(8),
                 level: 2,
                 start: Bound {
                     hash: KeyHash(6),
@@ -479,10 +492,11 @@ mod tests {
                 ],
             }),
         );
-        let mut expected = vec![1, 0, 0, 0, 51, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
+        let mut expected = vec![1, 0, 0, 0, 59, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
         for number in [40_u32, 30, 5] {
             expected.extend_from_slice(&number.to_le_bytes());
         }
+        expected.extend_from_slice(&8_u64.to_le_bytes());
         expected.extend_from_slice(b"\x02\0\x03\0\x06\0\0\0\0\0\0\0abc");
         for number in [3_u32, 2, 9, 1] {
             expected.extend_from_slice(&number.to_le_bytes());
@@ -591,13 +605,45 @@ mod tests {
         }
     }
 
+    /// The file is written again while its last change is damaged. The new one must not hide
+    /// that.
+    #[test]
+    fn writing_it_again_does_not_hide_damage() {
+        let disk = FakeDisk::new(1);
+        Manifest::create(&disk, 1).unwrap();
+        let mut random = Random(1);
+        let (mut manifest, mut contents) = open(&disk).unwrap();
+        let mut start = 0;
+        while manifest.log.size() < manifest.limit {
+            start = disk.read(MANIFEST).len();
+            let changes = random_changes(&contents, &mut random);
+            manifest.change(&changes).unwrap();
+            contents = after(&contents, &changes);
+        }
+        let good = disk.read(MANIFEST);
+        let changes = random_changes(&contents, &mut random);
+        for at in start..good.len() {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            disk.overwrite(MANIFEST, &bad);
+            let error = manifest.change(&changes).unwrap_err();
+            assert!(matches!(error, SaveError::NotSaved(_)), "{error:?}");
+            assert_eq!(disk.read(MANIFEST).len(), good.len());
+        }
+        disk.overwrite(MANIFEST, &good);
+        manifest.change(&changes).unwrap();
+        assert_eq!(open(&disk).unwrap().1, after(&contents, &changes));
+    }
+
     #[test]
     fn damage_is_noticed() {
         let disk = FakeDisk::new(1);
         assert!(matches!(open(&disk), Err(Error::Damaged { .. })));
         Manifest::create(&disk, 1).unwrap();
         let mut random = Random(5);
-        let (mut manifest, new) = open(&disk).unwrap();
+        // It is not written again here, so every change stays where it is.
+        let manifest = Manifest::open(Arc::new(disk.clone()), 1, 1 << 20);
+        let (mut manifest, new) = manifest.unwrap();
         let changes = random_changes(&new, &mut random);
         manifest.change(&changes).unwrap();
         let before = after(&new, &changes);

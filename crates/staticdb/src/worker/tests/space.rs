@@ -14,6 +14,12 @@ fn start_with_limit(disk: &FakeDisk, limit: u64) -> impl Future<Output = Result<
             merging: MERGING,
             smallest_limit: 5 << 20,
         },
+        merging: Limits {
+            // A slot has 16 blocks, so in smaller tables more of it would be empty.
+            table: 80,
+            step: 240,
+            ..SMALL.merging
+        },
         ..SMALL
     };
     let options = Options {
@@ -263,6 +269,51 @@ async fn a_disk_filled_by_others_loses_nothing() {
     }
     assert!(!store.status().is_stopped);
     store.close().await;
+}
+
+/// New commits must not keep `compact` from ending. What it promises is only about the
+/// commits before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn compacting_ends_while_commits_go_on() {
+    let disk = FakeDisk::new(1);
+    let store = Arc::new(start(&disk, SMALL).await.unwrap());
+    let key = |number: usize| format!("key{number}");
+    for number in 0..1500 {
+        store
+            .commit(set(&key(number), vec![1; 5000]))
+            .await
+            .unwrap();
+    }
+    for number in 0..1000 {
+        store.commit(delete(&key(number))).await.unwrap();
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (store, stop) = (Arc::clone(&store), Arc::clone(&stop));
+        async move {
+            let mut random = Random(1);
+            let mut count = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let number = 1000 + random.below(500);
+                store
+                    .commit(set(&key(number), vec![2; 5000]))
+                    .await
+                    .unwrap();
+                count += 1;
+            }
+            count
+        }
+    });
+    for _ in 0..3 {
+        let compact = tokio::time::timeout(Duration::from_secs(20), store.compact());
+        compact.await.expect("it ends").unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(writer.await.unwrap() > 10);
+    // The deletes were before it, so nothing is left of those keys.
+    store.compact().await.unwrap();
+    assert_eq!(store.shared.saved_objects(), 500);
+    Arc::into_inner(store).unwrap().close().await;
 }
 
 #[tokio::test]

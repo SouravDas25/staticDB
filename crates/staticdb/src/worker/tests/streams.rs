@@ -182,6 +182,9 @@ async fn too_large_values_are_refused() {
         assert!(matches!(error, Error::TooLarge(_)), "{error}");
     }
     assert!(store.upload(&bytes[1..], None).await.is_ok());
+    // The same if it does not come from a stream.
+    let error = store.commit(set("key", bytes)).await.unwrap_err();
+    assert!(matches!(error, Error::TooLarge(_)), "{error}");
     wait_for("free slots", || store.shared.unknown_slots() == 0).await;
     store.close().await;
 }
@@ -290,6 +293,27 @@ async fn cancelled_requests_leave_nothing_behind() {
     // Commits that were queued are still saved, so wait for them too.
     store.commit(set("last", vec![1])).await.unwrap();
     wait_for("free slots", || store.shared.unknown_slots() == 0).await;
+    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn a_stopped_store_takes_no_uploads() {
+    let disk = FakeDisk::new(1);
+    let store = start(&disk, SMALL).await.unwrap();
+    let bytes = Random(1).bytes(3 * PART);
+    put(&store, "key", &bytes).await;
+    let value = store.upload(&bytes[..], None).await.unwrap();
+    // The flush of the WAL fails.
+    disk.plan(Fault::Fail(2));
+    let error = store.commit(uploaded("key", value)).await.unwrap_err();
+    assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
+    disk.plan(Fault::None);
+    assert!(store.status().is_stopped);
+    let error = store.upload(&bytes[..], None).await.unwrap_err();
+    assert!(matches!(error, Error::Unavailable), "{error}");
+    let error = store.commit(set("other", bytes.clone())).await.unwrap_err();
+    assert!(matches!(error, Error::Unavailable), "{error}");
     assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
     store.close().await;
 }

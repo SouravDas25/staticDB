@@ -2,7 +2,7 @@
 //!
 //! Taking slots gives a [`Slots`] value that cannot be copied, so a slot never has two
 //! owners. Dropping it makes the slots free again. That changes only memory: which slots
-//! are in use on disk is recorded in the manifest.
+//! are in use on disk is recorded in the manifest and the WAL.
 
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -119,10 +119,17 @@ impl SlotMap {
         }
     }
 
+    /// How many slots there are, and how many of them are in use.
+    pub fn usage(&self) -> (u32, u32) {
+        let map = self.map();
+        (map.total, map.total - map.free)
+    }
+
     /// Removes the slots from this number on, if all of them are free.
     pub fn shrink(&self, total: u32) -> bool {
         let mut map = self.map();
-        if total >= map.total || map.find(total, true) < map.total {
+        // Once it is closed, the disk may say that a slot is in use although it is free here.
+        if map.is_closed || total >= map.total || map.find(total, true) < map.total {
             return false;
         }
         map.free -= map.total - total;
@@ -295,6 +302,18 @@ mod tests {
         assert!(map.take(1).is_none());
         map.grow(201);
         assert_eq!(map.take(1).unwrap().ranges(), [range(200, 1)]);
+    }
+
+    #[test]
+    fn a_closed_map_stays_as_it_is() {
+        let map = SlotMap::new(10);
+        let slots = map.take(3).unwrap();
+        map.close();
+        assert!(map.take(1).is_none());
+        // These were given back, but the disk may still say that they are in use.
+        drop(slots);
+        assert!(!map.shrink(5));
+        assert_eq!(map.usage(), (10, 0));
     }
 
     #[test]

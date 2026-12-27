@@ -149,6 +149,7 @@ fn scan(
 /// One step of merging. Gives `false` if there is nothing to do.
 fn merge(store: &Store, everything: bool) -> io::Result<bool> {
     let mut files = [store.shared().open_file().unwrap()];
+    let everything = everything.then(|| store.shared().last_commit());
     store.shared().merge_tables(&mut files, everything)
 }
 
@@ -1176,7 +1177,7 @@ fn save_tables_until(done: &AtomicBool, shared: &Shared) {
 fn merge_tables_until(done: &AtomicBool, shared: &Shared) {
     let mut files = [(); 3].map(|()| shared.open_file().unwrap());
     while !done.load(Ordering::Relaxed) {
-        if !shared.merge_tables(&mut files, false).unwrap() {
+        if !shared.merge_tables(&mut files, None).unwrap() {
             std::thread::yield_now();
         }
     }

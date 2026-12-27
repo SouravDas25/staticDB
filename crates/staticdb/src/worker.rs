@@ -85,10 +85,11 @@ pub struct Options {
     /// store writes. Without a limit, it is 80% of the disk. New values are refused some
     /// way before the limit is reached, usually at 90% of it.
     pub limit: Option<u64>,
-    /// The largest value that can be uploaded, 1 GiB by default.
+    /// The largest value that the store accepts, 1 GiB by default. Larger ones that are there
+    /// already can still be read.
     pub largest_value: u64,
-    /// How much memory all uploads and downloads of large values can take together, 256 MiB
-    /// by default. Each one takes half a MiB. If there is too little, new ones wait.
+    /// How much memory all uploads, and all downloads of large values, can take together,
+    /// 256 MiB by default. Each one takes half a MiB. If there is too little, new ones wait.
     pub stream_memory: usize,
 }
 
@@ -120,8 +121,8 @@ pub struct Status {
     pub large_values: usize,
     /// How many sorted tables wait to be merged. With more than 8, commits are slowed down.
     pub unmerged_tables: usize,
-    /// How many times commits were saved, and how long that took in total. Commits that wait
-    /// at the same time are saved together.
+    /// How many times the store has tried to save commits, and how long that took in total.
+    /// Commits that wait at the same time are saved together.
     pub saves: u64,
     /// See [`Status::saves`].
     pub save_time: Duration,
@@ -142,9 +143,13 @@ type Reply<T> = oneshot::Sender<Result<T, Error>>;
 enum Job {
     Commit(Changes, Reply<CommitNo>),
     Compact(Reply<()>),
-    /// The store is full, and the deletes in memory would make room.
+    /// Something was refused because there is too little room, so look for more.
+    MakeRoom,
+    /// Merging has found nothing more, but the deletes in memory would make room.
     SaveEarly,
 }
+
+const VALUE_TOO_LARGE: Error = Error::TooLarge("the value is too large");
 
 /// How much memory a stream takes: a part on each side.
 const STREAM_MEMORY: usize = 512 << 10;
@@ -155,8 +160,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Fails if the store is already open, if a file is damaged, or if the folder
-    /// cannot be used.
+    /// Fails if the store is already open, if a file is damaged, if the folder cannot be
+    /// used, or if 80% of the disk is less than 4 GiB.
     pub async fn open(folder: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with(folder, Options::default()).await
     }
@@ -264,6 +269,9 @@ impl Store {
     /// * [`Error::NotSaved`]: nothing changed, and it is safe to try again. To do so,
     ///   keep a clone of the changes.
     /// * [`Error::StoreFull`]: nothing changed. Deleting still works.
+    /// * [`Error::TooLarge`]: a value is over [`Options::largest_value`], or the places of all
+    ///   large values together do not fit in one commit.
+    /// * [`Error::Invalid`]: a value was uploaded to another store.
     /// * [`Error::ResultUnknown`]: opening the store again shows whether it was saved.
     /// * [`Error::Unavailable`]: nothing changed, and the store has to be opened again.
     pub async fn commit(&self, mut changes: Changes) -> Result<CommitNo, Error> {
@@ -273,7 +281,11 @@ impl Store {
         if !changes.uploaded().all(|value| self.shared.has(value)) {
             return Err(Error::Invalid("a value was uploaded to another store"));
         }
-        if changes.large(self.shared.most_small()).next().is_some() {
+        let large = changes.large(self.shared.most_small());
+        if let Some(largest) = large.map(|(_, value)| value.len() as u64).max() {
+            if largest > self.largest_value {
+                return Err(VALUE_TOO_LARGE);
+            }
             let written;
             let write = move |shared: &Shared, file: &mut PageFile| {
                 let written = shared.write_large(&changes, file)?;
@@ -300,6 +312,8 @@ impl Store {
     fn count_refused<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
         if matches!(result, Err(Error::StoreFull)) {
             self.counters.refused.fetch_add(1, Ordering::Relaxed);
+            // If the queue is full, other commits lead there too.
+            let _ = self.jobs.try_send(Job::MakeRoom);
         }
         result
     }
@@ -333,6 +347,7 @@ impl Store {
     /// * [`Error::TooLarge`]: it is over the limit for one value.
     /// * [`Error::StoreFull`]: there is no room for it.
     /// * [`Error::NotSaved`]: it could not be written. It is safe to try again.
+    /// * [`Error::Unavailable`]: the store has to be opened again.
     pub async fn upload(&self, input: impl AsyncRead, size: Option<u64>) -> Result<Upload, Error> {
         let result = self.try_upload(input, size).await;
         self.count_refused(result)
@@ -341,7 +356,7 @@ impl Store {
     async fn try_upload(&self, input: impl AsyncRead, size: Option<u64>) -> Result<Upload, Error> {
         const WRONG_SIZE: Error = Error::Invalid("the value does not have the size that was given");
         let check_size = |total: u64| match size {
-            _ if total > self.largest_value => Err(Error::TooLarge("the value is too large")),
+            _ if total > self.largest_value => Err(VALUE_TOO_LARGE),
             Some(size) if total > size => Err(WRONG_SIZE),
             _ => Ok(()),
         };
@@ -475,11 +490,13 @@ impl Store {
     /// Merges everything, so that replaced and deleted data takes no space any more. It
     /// goes on by itself all the time, so this is rarely needed.
     ///
-    /// It takes as long as writing the whole store again. Reads and commits still work.
+    /// It takes as long as writing everything again, except for large values, which free
+    /// their space at once anyway. Reads and commits still work.
     ///
     /// # Errors
     ///
-    /// Fails if something could not be read or written. Nothing is lost.
+    /// Fails if something could not be read or written. Nothing is lost. A table that is
+    /// damaged is left as it is, and that is not an error.
     pub async fn compact(&self) -> Result<(), Error> {
         let (reply, result) = oneshot::channel();
         self.jobs
@@ -596,7 +613,27 @@ struct Background {
     compactions: Compactions,
 }
 
-type Compactions = Arc<Mutex<Vec<Reply<()>>>>;
+type Compactions = Arc<Mutex<Waiting>>;
+
+#[derive(Default)]
+struct Waiting {
+    /// Each one waits until everything up to this commit is merged.
+    replies: Vec<(CommitNo, Reply<()>)>,
+    /// Nobody works on it any more.
+    ended: bool,
+}
+
+/// Lets nobody wait for a thread that is gone, even if it panicked.
+struct EndCompactions(Compactions);
+
+impl Drop for EndCompactions {
+    fn drop(&mut self) {
+        let mut waiting = lock(&self.0);
+        waiting.ended = true;
+        // Whoever waits for these gets an error.
+        waiting.replies.clear();
+    }
+}
 
 impl Background {
     fn start(shared: &Arc<Shared>, jobs: mpsc::WeakSender<Job>) -> io::Result<Self> {
@@ -614,9 +651,22 @@ impl Background {
     }
 }
 
-/// Only for work that started while they were waiting already.
-fn answer_all(compactions: &Compactions, result: &Result<(), Error>) {
-    for reply in std::mem::take(&mut *lock(compactions)) {
+/// The last commit that someone wants to be merged.
+fn wanted_commit(compactions: &Compactions) -> Option<CommitNo> {
+    lock(compactions)
+        .replies
+        .iter()
+        .map(|(commit, _)| *commit)
+        .max()
+}
+
+/// Answers everyone who waits for a commit up to this one.
+fn answer(compactions: &Compactions, last: CommitNo, result: &Result<(), Error>) {
+    let mut waiting = lock(compactions);
+    for (_, reply) in waiting
+        .replies
+        .extract_if(.., |(commit, _)| *commit <= last)
+    {
         // The caller may have stopped waiting.
         let _ = reply.send(result.clone());
     }
@@ -638,13 +688,14 @@ fn start_saver(
         merger.wake();
         Ok(true)
     };
+    let end = EndCompactions(Arc::clone(&compactions));
     Worker::start("staticdb-saver", move || {
-        let is_awaited = !lock(&compactions).is_empty();
+        let _ = &end;
+        // Those who come later have nothing to do with this attempt.
+        let wanted = wanted_commit(&compactions);
         let result = save();
-        if let Err(error) = &result
-            && is_awaited
-        {
-            answer_all(&compactions, &Err(Error::Io(Arc::clone(error))));
+        if let (Err(error), Some(last)) = (&result, wanted) {
+            answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
         }
         result
     })
@@ -659,35 +710,51 @@ fn start_merger(
     let (shared, compactions) = (Arc::clone(shared), Arc::clone(compactions));
     let files: io::Result<Vec<_>> = (0..MERGERS).map(|_| shared.open_file()).collect();
     let mut files = files?;
+    let mut has_turn = false;
+    let end = EndCompactions(Arc::clone(&compactions));
     Worker::start("staticdb-merger", move || {
-        let everything = !lock(&compactions).is_empty();
-        // If one is still being saved, this is called again after that. It has to be checked
-        // first, or the table could be saved right after there was nothing to merge.
-        let is_last = !shared.has_full_table();
-        let result = shared.merge_tables(&mut files, everything);
+        let _ = &end;
+        let refused = shared.space().wanted();
+        let wanted = wanted_commit(&compactions);
+        // It has to be checked first, or the last memory table could be saved right after
+        // there was nothing to merge.
+        let is_saved = wanted.is_none_or(|last| shared.is_saved(last));
+        // While someone waits for everything to be merged, every second step is for that. The
+        // others keep up with new commits.
+        has_turn = !has_turn;
+        let mut result = Ok(false);
+        if wanted.is_none() || !has_turn {
+            result = shared.merge_tables(&mut files, None);
+        }
+        let mut is_merged = false;
+        if wanted.is_some() && matches!(result, Ok(false)) {
+            result = shared.merge_tables(&mut files, wanted);
+            is_merged = matches!(result, Ok(false));
+            if is_merged && has_turn {
+                result = shared.merge_tables(&mut files, None);
+            }
+        }
         shared.shrink();
+
         if matches!(result, Ok(false))
             && shared.should_save_early()
             && let Some(jobs) = jobs.upgrade()
         {
             // Only the writer can start a new memory table. If its queue is full, it is busy,
-            // and refused commits lead here again.
+            // and commits that are refused lead here again.
             let _ = jobs.try_send(Job::SaveEarly);
+        } else if matches!(result, Ok(false)) && !shared.has_full_table() {
+            shared.space().give_up(refused);
         }
-        match result {
-            Ok(false) if everything && is_last => {
-                answer_all(&compactions, &Ok(()));
-                Ok(false)
-            }
-            Ok(did_something) => Ok(did_something),
-            Err(error) => {
-                let error = Arc::new(error);
-                if everything {
-                    answer_all(&compactions, &Err(Error::Io(Arc::clone(&error))));
-                }
-                Err(error)
+        let result = result.map_err(Arc::new);
+        if let Some(last) = wanted {
+            if is_merged && is_saved {
+                answer(&compactions, last, &Ok(()));
+            } else if let Err(error) = &result {
+                answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
             }
         }
+        result
     })
 }
 
@@ -741,6 +808,8 @@ impl Worker {
                 loop {
                     let result = work();
                     if matches!(result, Ok(false)) {
+                        // Somebody may wait for just that.
+                        signal.change(|_| {});
                         break;
                     }
                     let mut must_stop = result.is_err();
@@ -853,14 +922,11 @@ fn run(
                     size += ENTRY_HEAD + changes.size();
                     size <= MAX_ENTRIES
                 }
-                Job::Compact(_) | Job::SaveEarly => false,
+                Job::Compact(_) | Job::MakeRoom | Job::SaveEarly => false,
             }) {
                 if changes.needs_room() && store.shared().is_full() {
                     // The caller may have stopped waiting, here and below.
                     let _ = reply.send(Err(Error::StoreFull));
-                    // If looking for free space has failed before, it is tried again.
-                    saver.wake();
-                    merger.wake();
                     continue;
                 }
                 group.push(changes);
@@ -883,7 +949,12 @@ fn run(
                 Some(Job::Compact(reply)) => {
                     match make_room(store, saver).and_then(|()| store.save_early()) {
                         Ok(()) => {
-                            lock(&background.compactions).push(reply);
+                            let last = store.shared().last_commit();
+                            let mut waiting = lock(&background.compactions);
+                            if !waiting.ended {
+                                waiting.replies.push((last, reply));
+                            }
+                            drop(waiting);
                             saver.wake();
                             merger.wake();
                         }
@@ -892,6 +963,13 @@ fn run(
                         }
                     }
                 }
+                Some(Job::MakeRoom) => {
+                    save_early_if_worth(store, saver);
+                    // If looking for free space has failed before, it is tried again.
+                    merger.wake();
+                }
+                // This does not wake the merger, or both would keep waking each other if
+                // saving fails.
                 Some(Job::SaveEarly) => save_early_if_worth(store, saver),
             }
         }

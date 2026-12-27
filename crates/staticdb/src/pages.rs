@@ -24,7 +24,7 @@ const MOST_GROWTH: u32 = 1 << 14;
 /// The most that is read at once.
 const PIECE_BLOCKS: u32 = 4 * SLOT_BLOCKS;
 
-/// The number of a sorted table. It is random, so none is ever used twice.
+/// The number of a sorted table or a large value. None is ever used twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OwnerId(pub u64);
 
@@ -119,9 +119,9 @@ impl Pages {
 
     /// How many bytes the file has, and how many of them are in slots that are in use.
     pub fn sizes(&self) -> (u64, u64) {
-        let (total, free) = (self.slots.total(), self.slots.free());
+        let (total, used) = self.slots.usage();
         let bytes = |slots: u32| u64::from(slots) * SLOT as u64;
-        (bytes(total), bytes(total.saturating_sub(free)))
+        (bytes(total), bytes(used))
     }
 
     /// Takes free slots, and makes the file longer if there are too few.
@@ -134,6 +134,10 @@ impl Pages {
                 return Err(io::Error::other("an earlier flush failed"));
             }
             let file = self.file();
+            // Another thread may have made it longer in the meantime.
+            if let Some(slots) = self.slots.take(count) {
+                return Ok(slots);
+            }
             let total = self.slots.total();
             // It doubles at first, so that small stores stay small.
             let growth = total.clamp(self.growth, MOST_GROWTH).max(count);

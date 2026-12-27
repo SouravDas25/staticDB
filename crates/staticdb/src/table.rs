@@ -56,6 +56,8 @@ pub(crate) struct Table {
     /// How many keys it has, deleted ones included.
     objects: u32,
     deletes: u32,
+    /// The lowest commit number in the table.
+    first_commit: CommitNo,
     slots: Slots,
     /// Kept in memory while there is room for it.
     head: RwLock<Option<Arc<Head>>>,
@@ -140,6 +142,7 @@ impl Table {
             blocks: info.blocks,
             objects: info.objects,
             deletes: info.deletes,
+            first_commit: info.first_commit,
             slots,
             head: RwLock::new(None),
             last_used: AtomicU64::new(0),
@@ -154,6 +157,7 @@ impl Table {
             blocks: self.blocks,
             objects: self.objects,
             deletes: self.deletes,
+            first_commit: self.first_commit,
             level,
             start,
             ranges: self.slots.ranges().to_vec(),
@@ -182,8 +186,8 @@ impl Table {
     }
 
     /// The lowest commit number in the table.
-    pub fn first_commit(self: &Arc<Self>, file: &mut PageFile) -> Result<CommitNo, Error> {
-        Ok(self.head(file)?.first_commit)
+    pub const fn first_commit(&self) -> CommitNo {
+        self.first_commit
     }
 
     /// About how many blocks there are between these places.

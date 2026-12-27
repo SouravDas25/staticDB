@@ -94,6 +94,9 @@ pub(crate) struct Shared {
     large: RwLock<LargeValues>,
     most_small: usize,
     space: Space,
+    /// Held while an upload checks for room and takes it. Otherwise several could take the
+    /// same room, and there would be too little left for merging.
+    admission: Mutex<()>,
     /// Held while a memory table is saved, so that the manifest is free until the end of it.
     /// It has the last commit that is in sorted tables.
     saving: Mutex<CommitNo>,
@@ -286,10 +289,16 @@ impl Shared {
         self.space.fill(self.used()) == Fill::Full
     }
 
+    /// Whether free space is needed soon: the store is full, or an upload was refused.
+    fn is_tight(&self) -> bool {
+        self.space.is_tight(self.used())
+    }
+
     /// Changes the size limit.
     pub fn set_limit(&self, limit: u64) -> Result<(), Error> {
         self.space.set_limit(limit)?;
-        self.pages.set_limit(self.space.most_pages());
+        let most = self.space.most_pages(self.pages.sizes().1);
+        self.pages.set_limit(most);
         Ok(())
     }
 
@@ -325,7 +334,11 @@ impl Shared {
 
     /// Starts to write a large value. If its size is known, all of its space is taken now.
     pub fn start_upload(&self, size: Option<u64>) -> Result<Uploading, Error> {
+        if self.is_stopped() {
+            return Err(Error::Unavailable);
+        }
         self.check_disk();
+        let _one_at_a_time = lock(&self.admission);
         self.check_room(Uploading::first_size(size))?;
         Uploading::start(&self.pages, size).map_err(Self::not_uploaded)
     }
@@ -339,15 +352,20 @@ impl Shared {
     ) -> Result<(), Error> {
         let missing = upload.missing_slots(bytes.len());
         if missing > 0 {
+            let _one_at_a_time = lock(&self.admission);
             self.check_room(u64::from(missing) * SLOT as u64)?;
+            let result = upload.reserve(&self.pages, bytes.len());
+            result.map_err(Self::not_uploaded)?;
         }
-        let result = upload.write(&self.pages, file, bytes);
-        result.map_err(Self::not_uploaded)
+        upload.write(file, bytes).map_err(Self::not_uploaded)
     }
 
     fn check_room(&self, bytes: u64) -> Result<(), Error> {
         match self.space.free(self.used()) {
-            free if free < bytes => Err(Error::StoreFull),
+            free if free < bytes => {
+                self.space.want(bytes);
+                Err(Error::StoreFull)
+            }
             _ => Ok(()),
         }
     }
@@ -382,6 +400,9 @@ impl Shared {
 
     /// Makes sure that everything written to the page file so far stays there.
     pub fn flush(&self) -> Result<Flushed, Error> {
+        if self.is_stopped() {
+            return Err(Error::Unavailable);
+        }
         let result = Flushed::new(&self.pages);
         result.map_err(|error| Error::NotSaved(Arc::new(self.write_failed(error))))
     }
@@ -415,6 +436,13 @@ impl Shared {
         let count = |value: &Arc<Large>| crate::slots::count_slots(value.ranges()).unwrap();
         let values = values.iter().map(count);
         slots.total() - slots.free() - 1 - tables.sum::<u32>() - values.sum::<u32>()
+    }
+
+    /// Whether all commits up to this one are in sorted tables, if their memory table was
+    /// started before.
+    pub fn is_saved(&self, commit: CommitNo) -> bool {
+        let full = self.now().0.full.first().cloned();
+        full.is_none_or(|full| full.last_commit > commit)
     }
 
     /// Whether a full memory table waits for [`Shared::save_full_table`].
@@ -531,16 +559,16 @@ impl Shared {
     /// Does the next step of merging sorted tables, and gives `false` if there is nothing
     /// to do. If it fails, everything can still be read, and nothing is lost.
     ///
-    /// With `everything`, it goes on until no old data takes up space any more. It uses up
-    /// to one thread for each open file.
-    pub fn merge_tables(&self, files: &mut [PageFile], everything: bool) -> io::Result<bool> {
+    /// With `everything`, it only does what is needed so that no old data from commits up to
+    /// this one takes up space any more. It uses up to one thread for each open file.
+    pub fn merge_tables(
+        &self,
+        files: &mut [PageFile],
+        everything: Option<CommitNo>,
+    ) -> io::Result<bool> {
         let _one_at_a_time = lock(&self.merging);
         let layers = self.now().0;
-        let goal = if everything {
-            Goal::Everything
-        } else {
-            self.goal()
-        };
+        let goal = everything.map_or_else(|| self.goal(), Goal::Everything);
         let Some(step) = compaction::pick(&layers.tables, &self.limits, goal) else {
             return Ok(false);
         };
@@ -552,8 +580,8 @@ impl Shared {
             self.limits.table,
             &self.closing,
         );
-        let finished = match result {
-            Ok(finished) => finished,
+        let merged = match result {
+            Ok(merged) => merged,
             // The damaged table is left alone from now on. Others may still be merged.
             Err(Failure::Read(Error::Damaged { .. })) => return Ok(true),
             Err(Failure::Read(Error::Io(error))) => {
@@ -563,8 +591,8 @@ impl Shared {
             Err(Failure::Write(error)) => return Err(self.write_failed(error)),
             Err(Failure::Interrupted) => return Err(io::ErrorKind::Interrupted.into()),
         };
-        self.record(&step.changes(&finished), |layers| {
-            step.apply(&mut layers.tables, finished);
+        self.record(&step.changes(&merged), |layers| {
+            step.apply(&mut layers.tables, merged);
         })?;
         self.check_disk();
         Ok(true)
@@ -572,7 +600,7 @@ impl Shared {
 
     /// A full store has to find free space sooner.
     fn goal(&self) -> Goal {
-        if self.is_full() {
+        if self.is_tight() {
             Goal::FreeSpace
         } else {
             Goal::Normal
@@ -583,7 +611,7 @@ impl Shared {
     /// [`Store::save_early`].
     pub fn should_save_early(&self) -> bool {
         let layers = self.now().0;
-        self.is_full()
+        self.is_tight()
             && layers.full.is_empty()
             && compaction::is_worth_saving(&layers.tables, layers.memory.deletes())
     }
@@ -751,6 +779,7 @@ impl Store {
             large: RwLock::new(values),
             most_small: settings.most_small,
             space,
+            admission: Mutex::default(),
             saving: Mutex::new(contents.last_commit),
             merging: Mutex::default(),
             limits: settings.merging,
@@ -782,7 +811,12 @@ impl Store {
     }
 
     fn memory_is_full(&self) -> bool {
-        self.memory.memory() >= self.memory_limit
+        // The WAL is usually smaller, but the slots of large values are listed only there.
+        let size = self
+            .memory
+            .memory()
+            .max(usize::try_from(self.wal.size()).unwrap_or(0));
+        size >= self.memory_limit && !self.memory.is_empty()
     }
 
     /// Saves these commits together and gives the number of the first one. The others
