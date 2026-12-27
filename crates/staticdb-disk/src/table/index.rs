@@ -140,7 +140,7 @@ mod tests {
     fn it_finds_the_right_block() {
         let key = |number: usize| match number % 4 {
             0 => odd_key(number),
-            _ => format!("{number:02}").into(),
+            _ => Key::from(format!("{number:02}").as_bytes()),
         };
         for seed in 0..2000 {
             let mut random = Random(seed);
@@ -156,7 +156,7 @@ mod tests {
             objects.dedup();
             let (mut index, mut starts) = (Index::default(), Vec::new());
             let mut block = 0;
-            let mut before: Option<&(KeyHash, Vec<u8>)> = None;
+            let mut before: Option<&(KeyHash, Key)> = None;
             let gaps = random.chance(50);
             for object in &objects {
                 let is_first = starts.last().is_none_or(|&(_, last)| last != block);

@@ -19,7 +19,7 @@ use crate::table::{Builder, Entry, UnflushedTable};
 use crate::wal;
 use staticdb_files::Disk;
 use staticdb_joint::{Joint, JointHead, JointNo};
-use staticdb_types::{CommitNo, DataType, Error, HashRange, KeyHash, MAX_KEY, Object, Ranges};
+use staticdb_types::{CommitNo, DataType, Error, HashRange, Key, KeyHash, MAX_KEY, Object, Ranges};
 
 use crate::entries::write_commits;
 use crate::table::TableInfo;
@@ -28,7 +28,7 @@ use crate::wal::Recovery;
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::slots_in_use;
 use staticdb_files::{GROUP_HEAD, HEADER, Place, Room, Writing, write_group};
-use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, odd_key};
+use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, joined, odd_key};
 
 const FIRST_WAL: &str = "wal/000001.wal";
 /// Everything stays in one memory table.
@@ -90,13 +90,13 @@ fn set(key: impl AsRef<[u8]>, value: &[u8]) -> Changes {
 }
 
 /// All keys that [`random_changes`] uses. Some are in groups, and some are not text.
-fn random_key(number: usize) -> Vec<u8> {
+fn random_key(number: usize) -> Key {
     match number {
-        0..8 => format!("{{group{}}}key{}", number / 4, number % 4).into(),
+        0..8 => Key::from(format!("{{group{}}}key{}", number / 4, number % 4).as_bytes()),
         // Two of them are the start of the other two.
-        8..12 => [ODD_GROUP, &odd_key([0, 1, 6, 7][number - 8])].concat(),
+        8..12 => joined(&[ODD_GROUP, &odd_key([0, 1, 6, 7][number - 8])]),
         12..20 => odd_key(number - 12),
-        _ => format!("key{number}").into(),
+        _ => Key::from(format!("key{number}").as_bytes()),
     }
 }
 
@@ -135,7 +135,7 @@ fn after(objects: &Objects, group: &[Changes]) -> Objects {
     let mut objects = objects.clone();
     for (key, change) in group.iter().flat_map(Changes::iter) {
         match change {
-            KeyChange::Set(object) => objects.insert(key.to_owned(), object.clone()),
+            KeyChange::Set(object) => objects.insert(Key::from(key), object.clone()),
             KeyChange::Delete => objects.remove(key),
             KeyChange::SetLarge(..) => panic!("it is only used before the commit"),
         };
@@ -152,7 +152,7 @@ fn check_reads(store: &Store, expected: &Objects) {
         b"\0\xFF",
         b"\xFF\xFF",
     ];
-    let missing = missing.map(<[u8]>::to_vec);
+    let missing = missing.map(Key::from);
     check_keys(
         store,
         (0..RANDOM_KEYS).map(random_key).chain(missing),
@@ -160,7 +160,7 @@ fn check_reads(store: &Store, expected: &Objects) {
     );
 }
 
-fn check_keys(store: &Store, keys: impl IntoIterator<Item = Vec<u8>>, expected: &Objects) {
+fn check_keys(store: &Store, keys: impl IntoIterator<Item = Key>, expected: &Objects) {
     let shared = store.shared();
     let mut file = shared.open_file().unwrap();
     for key in keys {
@@ -1229,12 +1229,12 @@ fn any_bytes_can_be_a_key() {
     let mut random = Random(1);
     let check = |store: &Store, expected: &Objects| {
         assert!(objects(store) == *expected);
-        let missing = keys.iter().map(|key| [key, &b"?"[..]].concat());
+        let missing = keys.iter().map(|key| joined(&[key, b"?"]));
         check_keys(store, keys.iter().cloned().chain(missing), expected);
         check_slots(store);
     };
     let mut expected = Objects::new();
-    let mut set_all = |store: &mut Store, keys: &[Vec<u8>], expected: &mut Objects| {
+    let mut set_all = |store: &mut Store, keys: &[Key], expected: &mut Objects| {
         let mut changes = Changes::new();
         for key in keys {
             let is_large = random.chance(10) || key.len() == MAX_KEY;
@@ -1446,8 +1446,8 @@ fn faults_while_a_range_goes_away_and_comes_back() {
             outcomes[3 + usize::from(is_given)] += 1;
             if is_given {
                 // Old values do not come back together with the range.
-                let keys = (0..).map(|number| format!("new{number}").into_bytes());
-                let is_inside = |key: &Vec<u8>| HALF.contains(store.shared().hasher.hash(key));
+                let keys = (0..).map(|number| Key::from(format!("new{number}").as_bytes()));
+                let is_inside = |key: &Key| HALF.contains(store.shared().hasher.hash(key));
                 let object = Object {
                     data_type: DataType::Block,
                     bytes: b"1"[..].into(),
@@ -1620,7 +1620,7 @@ fn ranges_move_while_tables_are_saved_and_merged() {
     let shared = Arc::clone(store.shared());
     let keys: Vec<_> = (0..40).map(odd_key).collect();
     let values = |range: HashRange, number: u32| -> Objects {
-        let inside = |key: &&Vec<u8>| range.contains(shared.hasher.hash(key));
+        let inside = |key: &&Key| range.contains(shared.hasher.hash(key));
         let object = Object {
             data_type: DataType::Block,
             bytes: number.to_le_bytes()[..].into(),

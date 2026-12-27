@@ -14,7 +14,7 @@ use crate::space::Reserve;
 use crate::stored::Stored;
 use staticdb_files::testing::SLOT;
 use staticdb_files::{Disk, PageFile, Place};
-use staticdb_types::{CommitNo, Error, HashRange, Object};
+use staticdb_types::{CommitNo, Error, HashRange, Key, Object};
 
 use crate::table::Cursor;
 use crate::wal::Recovery;
@@ -50,7 +50,7 @@ pub const SMALL: Settings = Settings {
     },
 };
 
-pub type Objects = BTreeMap<Vec<u8>, Object>;
+pub type Objects = BTreeMap<Key, Object>;
 
 pub fn waiting(changes: Changes, ticket: Ticket) -> Waiting {
     Waiting {
@@ -116,7 +116,7 @@ pub fn objects(store: &Store) -> Objects {
     let layers = shared.now().0;
     let mut file = shared.open_file().unwrap();
     let mut newest = BTreeMap::new();
-    let mut add = |key: Vec<u8>, commit_no: CommitNo, stored: Option<Stored>| {
+    let mut add = |key: Key, commit_no: CommitNo, stored: Option<Stored>| {
         if !layers.territory.own.contains(shared.hasher.hash(&key)) {
             return;
         }
@@ -148,7 +148,7 @@ pub fn objects(store: &Store) -> Objects {
     let full = layers.full.iter().map(|full| &full.recent);
     for recent in full.chain([&layers.recent]) {
         let result: Result<(), ()> = recent.memory.each_newest(|key, commit_no, stored| {
-            add(key.to_owned(), commit_no, stored.cloned());
+            add(Key::from(key), commit_no, stored.cloned());
             Ok(())
         });
         result.unwrap();
@@ -198,12 +198,12 @@ pub fn scan(
     shared: &Shared,
     part: &Part,
     file: &mut PageFile,
-) -> Vec<(Vec<u8>, CommitNo, Option<Stored>)> {
+) -> Vec<(Key, CommitNo, Option<Stored>)> {
     let mut all = Vec::new();
     let mut cursor = Cursor::open(&part.table, &part.start, &shared.hasher, file).unwrap();
     while let Some(now) = &mut cursor {
         all.push((
-            now.key().key.to_owned(),
+            Key::from(now.key().key),
             now.commit_no(),
             now.entry().stored(),
         ));

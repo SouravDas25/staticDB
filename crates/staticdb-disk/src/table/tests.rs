@@ -7,13 +7,13 @@ use crate::manifest::{Change, Manifest};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::{self, SLOT, slots_for, slots_in_use};
 use staticdb_files::{Disk, PAGES, Pages, SaveError, WriteError};
-use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, odd_key};
-use staticdb_types::{KeyHash, KeyHasher, Ranges};
+use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, joined, odd_key};
+use staticdb_types::{Key, KeyHash, KeyHasher, Ranges};
 
 const FIRST: CommitNo = CommitNo(1000);
 const NO_LIMIT: usize = usize::MAX;
 
-type Objects = BTreeMap<(KeyHash, Vec<u8>), Found>;
+type Objects = BTreeMap<(KeyHash, Key), Found>;
 /// Gives a random key length and value length.
 type Sizes = fn(&mut Random) -> (usize, usize);
 
@@ -57,7 +57,7 @@ fn build_with(
 }
 
 /// Everything in a table from a place on, in order.
-fn scan(table: &Arc<Table>, start: &Bound, file: &mut PageFile) -> Vec<(Vec<u8>, Found)> {
+fn scan(table: &Arc<Table>, start: &Bound, file: &mut PageFile) -> Vec<(Key, Found)> {
     let hasher = hasher();
     let mut all = Vec::new();
     let mut cursor = Cursor::open(table, start, &hasher, file).unwrap();
@@ -66,7 +66,7 @@ fn scan(table: &Arc<Table>, start: &Bound, file: &mut PageFile) -> Vec<(Vec<u8>,
         let commit_no = now.commit_no();
         let key = now.key();
         assert_eq!(key.whole, hasher.with_hashes(key.key).whole);
-        all.push((key.key.to_owned(), Found { commit_no, stored }));
+        all.push((Key::from(key.key), Found { commit_no, stored }));
         if !now.advance(&hasher, file).unwrap() {
             cursor = None;
         }
@@ -83,10 +83,10 @@ fn random_objects(random: &mut Random, count: usize, sizes: Sizes) -> Objects {
         let (text, odd) = (number.to_string().into_bytes(), odd_key(number));
         let key = match random.below(5) {
             // Two large groups, in which all keys have the same hash.
-            0 => [&b"{group}"[..], &text, &b"k".repeat(key)].concat(),
-            1 => [ODD_GROUP, &odd, &b"\xFE".repeat(key)].concat(),
-            2 => [&odd[..], &b"\xFE".repeat(key)].concat(),
-            _ => [&text[..], &b"k".repeat(key)].concat(),
+            0 => joined(&[b"{group}", &text, &b"k".repeat(key)]),
+            1 => joined(&[ODD_GROUP, &odd, &b"\xFE".repeat(key)]),
+            2 => joined(&[&odd, &b"\xFE".repeat(key)]),
+            _ => joined(&[&text, &b"k".repeat(key)]),
         };
         let data_type = DataType::label(labels[random.below(4)]).unwrap();
         let stored = match random.below(20) {
@@ -120,7 +120,7 @@ fn check_lookups(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
         let found = table.get(&hasher.with_hashes(key), &heads, &mut file);
         assert_eq!(found.unwrap().as_ref(), Some(expected));
         // Keys that are not there, close to one that is.
-        for missing in [[key, &b"x"[..]].concat(), [b"{group}", &key[..]].concat()] {
+        for missing in [joined(&[key, b"x"]), joined(&[b"{group}", key])] {
             if !objects.contains_key(&(hasher.hash(&missing), missing.clone())) {
                 let key = hasher.with_hashes(&missing);
                 assert_eq!(table.get(&key, &heads, &mut file).unwrap(), None);
@@ -140,11 +140,8 @@ fn check_scans(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
     let places = objects.keys().step_by(objects.len().div_ceil(9));
     let mut starts = vec![Bound::START];
     for (hash, key) in places {
-        for key in [None, Some(key.clone()), Some([key, &b"\0"[..]].concat())] {
-            starts.push(Bound {
-                hash: *hash,
-                key: key.map(Into::into),
-            });
+        for key in [None, Some(key.clone()), Some(joined(&[key, b"\0"]))] {
+            starts.push(Bound { hash: *hash, key });
         }
     }
     starts.push(Bound {
@@ -229,7 +226,7 @@ fn small_objects_take_little_space() {
     let bytes: Arc<[u8]> = [7; 100].into();
     let mut objects = Objects::new();
     for number in 0..100_000_u64 {
-        let key = format!("key{number:017}").into_bytes();
+        let key = Key::from(format!("key{number:017}").as_bytes());
         let data_type = DataType::label("application/json").unwrap();
         let stored = Some(Stored::Small(Object {
             data_type,

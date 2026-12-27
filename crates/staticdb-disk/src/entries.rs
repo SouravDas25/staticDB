@@ -403,7 +403,11 @@ mod tests {
         let commit = commits_in(&Group::read(&out, MARKER).unwrap()).remove(0);
         assert_eq!(commit.changes.len(), keys.len());
         for ((key, stored, place), expected) in commit.changes.into_iter().zip(&keys) {
-            let change = changes.iter().find(|(key, _)| key == expected).unwrap().1;
+            let change = changes
+                .iter()
+                .find(|(key, _)| **key == **expected)
+                .unwrap()
+                .1;
             assert!(*key == **expected && place.is_none());
             assert_eq!(stored, change.stored());
         }

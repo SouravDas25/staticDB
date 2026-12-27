@@ -57,7 +57,7 @@ async fn data_is_still_there_after_opening_again() {
 async fn any_bytes_can_be_a_key() {
     let folder = folder("bytes");
     let every_byte: Vec<u8> = (0..=255).collect();
-    let mut keys: Vec<Vec<u8>> = every_byte.iter().map(|&byte| vec![byte]).collect();
+    let mut keys: Vec<_> = every_byte.iter().map(|&byte| vec![byte]).collect();
     keys.extend([every_byte, vec![0; 65_535], vec![0xFF; 65_535]]);
     // These are in one group, and each is the start of the next one.
     keys.extend((0..100).map(|zeros| [&b"{\xFF\0}"[..], &vec![0; zeros]].concat()));

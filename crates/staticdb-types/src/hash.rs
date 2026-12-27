@@ -187,7 +187,7 @@ mod tests {
         for key in keys.chain([None]) {
             let bound = Bound {
                 hash: KeyHash(u64::MAX - 5),
-                key: key.map(Into::into),
+                key,
             };
             let mut out = Vec::new();
             write_bound(&mut out, &bound);

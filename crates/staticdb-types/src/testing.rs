@@ -1,6 +1,6 @@
 //! For the tests of all crates.
 
-use crate::object::MAX_KEY;
+use crate::object::{Key, MAX_KEY};
 
 /// Repeatable random numbers (`SplitMix64`), so that a failed test can be run again.
 #[derive(Debug, Clone)]
@@ -30,16 +30,21 @@ impl Random {
     }
 }
 
+/// A key that is made of these parts.
+pub fn joined(parts: &[&[u8]]) -> Key {
+    Key::from(&parts.concat()[..])
+}
+
 /// A key for each number, all of them different. They only have bytes that are easy to get
 /// wrong. Most are not text, many are the start of another one, and some have a group in braces.
-pub fn odd_key(mut number: usize) -> Vec<u8> {
+pub fn odd_key(mut number: usize) -> Key {
     const BYTES: [u8; 6] = [0x00, 0xFF, b'{', b'}', 0xC3, b'a'];
     let mut key = Vec::new();
     loop {
         key.push(BYTES[number % BYTES.len()]);
         match (number / BYTES.len()).checked_sub(1) {
             Some(rest) => number = rest,
-            None => return key,
+            None => return Key::from(&key[..]),
         }
     }
 }
@@ -49,17 +54,16 @@ pub const ODD_GROUP: &[u8] = b"{\xFE\0}";
 
 /// Every kind of key: each byte alone, all of them together, the longest ones, one that is the
 /// start of another, and a large group. They are in order.
-pub fn all_kinds_of_keys() -> Vec<Vec<u8>> {
+pub fn all_kinds_of_keys() -> Vec<Key> {
     let every_byte: Vec<u8> = (0..=u8::MAX).collect();
-    let mut keys: Vec<_> = every_byte.iter().map(|&byte| vec![byte]).collect();
+    let mut keys: Vec<_> = every_byte.iter().map(|&byte| Key::from([byte])).collect();
     keys.extend((0..300).map(odd_key));
-    keys.extend((0..300).map(|number| [ODD_GROUP, &odd_key(number)].concat()));
+    keys.extend((0..300).map(|number| joined(&[ODD_GROUP, &odd_key(number)])));
     for byte in [0x00, 0xFF] {
-        keys.extend([MAX_KEY - 1, MAX_KEY].map(|length| vec![byte; length]));
+        keys.extend([MAX_KEY - 1, MAX_KEY].map(|length| Key::from(&vec![byte; length][..])));
     }
-    let mut longest = [ODD_GROUP, &every_byte.repeat(MAX_KEY / 256)].concat();
-    longest.truncate(MAX_KEY);
-    keys.extend([every_byte, longest]);
+    let longest = [ODD_GROUP, &every_byte.repeat(MAX_KEY / 256 + 1)].concat();
+    keys.extend([&every_byte[..], &longest[..MAX_KEY]].map(Key::from));
     keys.sort();
     keys.dedup();
     keys

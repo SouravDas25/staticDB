@@ -6,7 +6,10 @@ use std::sync::Arc;
 use crate::error::Error;
 
 /// A key that belongs to whoever has it. Everybody else uses `&[u8]`.
-pub type Key = Box<[u8]>;
+///
+/// Only this line says what it is made of. It is always made from a slice, so it takes no more
+/// memory than its length says.
+pub type Key = Vec<u8>;
 
 /// The longest key, in bytes.
 pub const MAX_KEY: usize = u16::MAX as usize;

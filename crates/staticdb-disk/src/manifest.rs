@@ -417,7 +417,7 @@ mod tests {
         let key = random.chance(30).then(|| odd_key(random.below(500)));
         Bound {
             hash: KeyHash(random.next()),
-            key: key.map(Into::into),
+            key,
         }
     }
 

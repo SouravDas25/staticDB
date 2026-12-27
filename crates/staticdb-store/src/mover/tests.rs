@@ -8,8 +8,8 @@ use crate::database::Database;
 use crate::database::tests::{key_in, new_disks, open, set, value};
 use crate::options::Options;
 use staticdb_files::fake::FakeDisk;
-use staticdb_types::DataType;
-use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
+use staticdb_types::testing::{ODD_GROUP, Random, joined, odd_key};
+use staticdb_types::{DataType, Key};
 
 fn range(first: u64, last: u64) -> HashRange {
     HashRange {
@@ -167,14 +167,14 @@ fn value_of(number: u64, round: u64) -> Vec<u8> {
     value
 }
 
-fn key(number: u64) -> Vec<u8> {
+fn key(number: u64) -> Key {
     let odd = odd_key(number as usize);
     match number % 10 {
         // Two large groups that have to stay together.
-        0 => format!("{{group}}{number}").into(),
-        1 => [ODD_GROUP, &odd].concat(),
+        0 => joined(&[b"{group}", number.to_string().as_bytes()]),
+        1 => joined(&[ODD_GROUP, &odd]),
         2 | 3 => odd,
-        _ => format!("key{number}").into(),
+        _ => Key::from(format!("key{number}").as_bytes()),
     }
 }
 
@@ -402,7 +402,7 @@ async fn a_scan_finds_the_same_as_readers() {
                 if found.len() == most {
                     return Ok(ControlFlow::Break(()));
                 }
-                found.push((key.key.to_owned(), entry.bytes.to_vec()));
+                found.push((Key::from(key.key), entry.bytes.to_vec()));
                 Ok(ControlFlow::Continue(()))
             });
             let count = expected.len().min(most);

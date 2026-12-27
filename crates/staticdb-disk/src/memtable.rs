@@ -9,8 +9,9 @@ use staticdb_types::{CommitNo, HashRange, Key, KeyHash};
 
 /// How many changes are added before readers get a turn.
 const TURN: usize = 256;
-/// About how much memory a change takes on top of its key, value and data type.
-const CHANGE_MEMORY: usize = 150;
+/// About how much memory a change takes on top of its key, value and data type. A third of the
+/// tree is empty, and each of its blocks of memory takes a few more bytes than it holds.
+const CHANGE_MEMORY: usize = (size_of::<Place>() + size_of::<Option<Stored>>()) * 3 / 2 + 40;
 
 /// Where a change is sorted: by hash, then key, then newest first.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -191,7 +192,7 @@ mod tests {
 
         let mut found = Vec::new();
         let result: Result<(), ()> = table.each_newest(|key, commit_no, object| {
-            found.push((key.to_owned(), commit_no.0, object.cloned()));
+            found.push((Key::from(key), commit_no.0, object.cloned()));
             Ok(())
         });
         assert_eq!(result, Ok(()));
@@ -203,7 +204,7 @@ mod tests {
         ];
         assert_eq!(
             found,
-            expected.map(|(key, no, object)| (key.to_owned(), no, object))
+            expected.map(|(key, no, object)| (Key::from(key), no, object))
         );
         assert_eq!(table.each_newest(|_, _, _| Err(1)), Err(1));
     }
@@ -241,7 +242,7 @@ mod tests {
         }
         let mut sorted = Vec::with_capacity(keys.len());
         let result: Result<(), ()> = table.each_newest(|key, _, _| {
-            sorted.push(key.to_owned());
+            sorted.push(Key::from(key));
             Ok(())
         });
         assert_eq!((result, sorted), (Ok(()), keys));

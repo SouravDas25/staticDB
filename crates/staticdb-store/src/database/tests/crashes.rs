@@ -18,18 +18,18 @@ use staticdb_disk::testing::{
 use staticdb_disk::{OpenStore, Ticket, Transfer};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_joint::{JointHead, JointNo, Reply, Then, Wake};
-use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
-use staticdb_types::{DataType, HashRange, KeyHash};
+use staticdb_types::testing::{ODD_GROUP, Random, joined, odd_key};
+use staticdb_types::{DataType, HashRange, Key, KeyHash};
 
 /// How many keys the commits share.
 const KEYS: usize = 60;
 
 /// Some of them are not text, and some of those are in one group.
-fn key(number: usize) -> Vec<u8> {
+fn key(number: usize) -> Key {
     match number {
-        0..40 => format!("key{number}").into(),
+        0..40 => Key::from(format!("key{number}").as_bytes()),
         40..50 => odd_key(number - 40),
-        _ => [ODD_GROUP, &odd_key(number - 50)].concat(),
+        _ => joined(&[ODD_GROUP, &odd_key(number - 50)]),
     }
 }
 
@@ -414,7 +414,7 @@ impl Stores {
         let wrong: Vec<_> = keys
             .filter(|key| found.get(*key) != self.objects.get(*key))
             .collect();
-        let name = |key: &&Vec<u8>| key.escape_ascii().to_string();
+        let name = |key: &&Key| key.escape_ascii().to_string();
         let missing = wrong.iter().filter(|key| !found.contains_key(**key));
         let missing: Vec<_> = missing.map(name).collect();
         let wrong: Vec<_> = wrong.iter().map(name).collect();
@@ -457,7 +457,7 @@ impl Stores {
             let certain: Vec<_> = certain.collect();
             assert!(certain.iter().all(|other| *other == certain[0]));
             in_doubt += usize::from(certain.len() < there.len());
-            let keys = commit.changes.iter().map(|(key, _)| key.to_owned());
+            let keys = commit.changes.iter().map(|(key, _)| Key::from(key));
             match certain.first() {
                 None => unsure.extend(keys),
                 Some(true) => {
@@ -522,7 +522,7 @@ fn apply(objects: &mut Objects, changes: &Changes) {
     for (key, change) in changes.iter() {
         match change {
             Change::Set(object) => {
-                objects.insert(key.to_owned(), object.clone());
+                objects.insert(Key::from(key), object.clone());
             }
             Change::Delete => {
                 objects.remove(key);

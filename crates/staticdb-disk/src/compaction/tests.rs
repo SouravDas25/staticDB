@@ -8,8 +8,8 @@ use crate::table::{Entry, Heads};
 use staticdb_files::fake::FakeDisk;
 use staticdb_files::testing::{self, SLOT, slots_for};
 use staticdb_files::{OwnerId, PAGES};
-use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
-use staticdb_types::{DataType, HashRange, HashedKey, KeyHash};
+use staticdb_types::testing::{ODD_GROUP, Random, joined, odd_key};
+use staticdb_types::{DataType, HashRange, HashedKey, Key, KeyHash};
 
 const SMALL: Limits = Limits {
     new_tables: 3,
@@ -22,7 +22,7 @@ const SMALL: Limits = Limits {
 
 /// The newest change to a key: the commit, and the value unless it was deleted.
 type Newest = (CommitNo, Option<Vec<u8>>);
-type Model = BTreeMap<Vec<u8>, Newest>;
+type Model = BTreeMap<Key, Newest>;
 
 /// Tables without a store around them.
 struct Bench {
@@ -61,7 +61,7 @@ impl Bench {
     }
 
     /// Adds a new table with these changes.
-    fn add(&mut self, changes: impl IntoIterator<Item = (impl Into<Vec<u8>>, Option<Vec<u8>>)>) {
+    fn add(&mut self, changes: impl IntoIterator<Item = (impl AsRef<[u8]>, Option<Vec<u8>>)>) {
         self.add_while_giving(changes, None);
     }
 
@@ -69,7 +69,7 @@ impl Bench {
     /// number. Changes to keys that the store does not have are left out.
     fn add_while_giving(
         &mut self,
-        changes: impl IntoIterator<Item = (impl Into<Vec<u8>>, Option<Vec<u8>>)>,
+        changes: impl IntoIterator<Item = (impl AsRef<[u8]>, Option<Vec<u8>>)>,
         giving: Option<(usize, HashRange)>,
     ) {
         let clean = CommitNo(self.last_commit);
@@ -80,7 +80,7 @@ impl Bench {
             {
                 self.give(range);
             }
-            let key = key.into();
+            let key = Key::from(key.as_ref());
             let hash = self.hasher.hash(&key);
             if !self.territory.own.contains(hash) {
                 continue;
@@ -95,7 +95,7 @@ impl Bench {
 
     fn add_table(
         &mut self,
-        sorted: BTreeMap<(KeyHash, Vec<u8>), Newest>,
+        sorted: BTreeMap<(KeyHash, Key), Newest>,
         first: CommitNo,
         clean: CommitNo,
     ) {
@@ -135,7 +135,7 @@ impl Bench {
     }
 
     /// Takes a range from another store, with these values.
-    fn take(&mut self, range: HashRange, values: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) {
+    fn take(&mut self, range: HashRange, values: impl IntoIterator<Item = (Key, Vec<u8>)>) {
         self.last_commit += 1;
         let commit = CommitNo(self.last_commit);
         self.territory.take(range).unwrap();
@@ -342,15 +342,15 @@ fn bytes_of(stored: Stored) -> Vec<u8> {
     }
 }
 
-fn random_changes(random: &mut Random, keys: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+fn random_changes(random: &mut Random, keys: usize) -> Vec<(Key, Option<Vec<u8>>)> {
     let count = 1 + random.below(60);
     let mut change = || {
         let number = random.below(keys);
         let key = match number % 6 {
-            0 => format!("{{group}}{number}").into(),
-            1 => [ODD_GROUP, &odd_key(number)].concat(),
+            0 => joined(&[b"{group}", number.to_string().as_bytes()]),
+            1 => joined(&[ODD_GROUP, &odd_key(number)]),
             2 | 3 => odd_key(number),
-            _ => number.to_string().into(),
+            _ => Key::from(number.to_string().as_bytes()),
         };
         let size = random.below(1500);
         (key, (!random.chance(25)).then(|| random.bytes(size)))
@@ -471,8 +471,8 @@ fn deletes_free_space_by_themselves() {
 /// A large key group is split between tables, although all of its keys have the same hash.
 #[test]
 fn a_key_group_can_be_larger_than_a_table() {
-    let text = |number: usize| format!("{{group}}{number}").into_bytes();
-    let odd = |number: usize| [ODD_GROUP, &odd_key(number)].concat();
+    let text = |number: usize| joined(&[b"{group}", number.to_string().as_bytes()]);
+    let odd = |number: usize| joined(&[ODD_GROUP, &odd_key(number)]);
     for key in [text, odd] {
         let mut random = Random(1);
         let mut bench = Bench::new(SMALL);
