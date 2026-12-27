@@ -445,15 +445,21 @@ Files get a new format version, and older stores cannot be opened.
 
 ### Order of work
 
-1. The crates get their new names and borders. Nothing else changes in this step.
-2. Collections and addresses of three parts, and deleting a collection.
-3. The table of partitions instead of ranges, and one partition key for each commit. A commit can then
-   also check versions.
-4. Moving partitions, and then joint commits are removed.
-5. The crash tests for all of it, with a crash at every step of a move.
-6. The memory of a disk as one map with a size limit, instead of only the newest objects.
-7. The pool of buffers.
-8. Structs.
+1. The crates get their new names, and `staticdb` is split into the API and the store. Files only move.
+2. Collections and addresses of three parts. Keys become bytes instead of text. Files get the new format
+   version here.
+3. The table of partitions instead of ranges, and one partition key for each commit. A partition is a
+   range of hashes, so the mover of today can go on moving whole partitions until step 4.
+4. The new way of moving partitions, together with its crash tests: a crash and a failed flush at every
+   step of a move. Then joint commits, `Give`, `Take` and ranges of any size are removed.
+5. Checking versions. It needs step 4, because only the new way of moving keeps the versions of objects.
+6. Deleting a collection. It uses the cleaning up of old data that step 4 makes new.
+7. The border of Pages, and the crate for the map of free slots.
+8. The memory of a disk as a cache with a size limit, instead of only the newest objects.
+9. The pool of buffers.
+10. Structs.
+
+Each step ends with all tests passing.
 
 Queries come later. A query over a whole collection can then ask all SSDs at the same time.
 
@@ -461,9 +467,6 @@ Queries come later. A query over a whole collection can then ask all SSDs at the
 
 A review on 2026-12-27 left these to be decided:
 
-- **The order of work.** Checking versions, deleting a collection and the border of Pages are planned too
-  early. They build on moving and cleaning up, which steps 3 and 4 make new. The old way of moving gives
-  objects new commit numbers, so a check of versions could pass wrongly there.
 - **Very large partition keys.** Moving 50 GB of small objects stops their writes for about a minute, and
   their index takes about 1 GB, because it has a whole key for each block. `DiskStatus` has to say how
   large each partition is.
