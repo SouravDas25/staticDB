@@ -136,13 +136,12 @@ outside. Only what moves a partition is added to this, see below.
 
 | Part | What it is |
 |---|---|
-| Memory | One map from key to object, for all collections. It serves the reads, see [Memory](#memory) |
+| Memory | The cache: one map from key to object, for all collections. It serves the reads, see [Memory](#memory) |
 | Log | Adds to the end of a file. The WAL and the manifest use it. Each save is there completely or not at all |
 | Pages | `pages.dat`, the real store of all objects |
 
-Only Pages handles `pages.dat`. It takes a stream of any size and gives back
-a place, reads any part of what is at a place, and frees a place. Slots and blocks are known only
-there. The rest of the disk packs small objects into tables, and saves the places in the manifest
+Only Pages handles `pages.dat`. It takes a stream of any size and gives back a place, reads any part
+of what is at a place, and frees a place. Slots and blocks are known only there. The rest of the disk packs small objects into tables, and saves the places in the manifest
 without looking into them. The disk does not keep a list of every object, because that would take
 about 24 bytes of memory for each, or 24 GB for a billion. The index of a table says which 4 KiB to
 read instead.
@@ -190,7 +189,7 @@ back before its old data is gone. Nothing moves while an SSD is missing.
 
 ### Memory
 
-Memory is a cache, and the SSD is the real store. **A read never gives anything that is not safely on
+Memory is the cache, and there is no second one next to it. The SSD is the only real store. **A read never gives anything that is not safely on
 the SSD yet.** A save therefore has a fixed order:
 
 1. The commit is written to the WAL and flushed. If that fails, nobody ever sees it.
@@ -205,14 +204,14 @@ objects in it:
 | Objects | How long they stay |
 |---|---|
 | Not in `pages.dat` yet, deletes included | They have to stay, because otherwise only the WAL would have them. Once they take 128 MiB, they are written. If the next 128 MiB are full before that is done, commits wait |
-| In `pages.dat` already | They can go at any time. The ones used least recently go first, once the cache has reached its limit |
+| In `pages.dat` already | They can go at any time. The ones used least recently go first, once memory has reached its limit |
 
 - A read looks in memory first. If the key is not there, it reads the object from `pages.dat` and puts
   it in memory, unless a commit has changed that key meanwhile.
 - After the background thread has written an object, it stays in memory as one that can go.
 - Values over 256 KiB are not kept in memory, only where they are. They are streamed from the SSD.
 - When a partition is given away, its objects are dropped from memory too.
-- The limit is a setting for each disk. With 0, there is no cache and only the first kind is kept.
+- The limit is a setting for each disk. With 0, only the first kind is kept.
 
 Only the first kind exists today. Everything else comes from the SSD, or from the cache of the
 operating system. That one saves reading from the SSD, but the block still has to be fetched, checked
@@ -220,7 +219,7 @@ and searched each time.
 
 ### What a disk saves
 
-Its files stay as they are: WAL, memory table, sorted tables and slots. Because the partition is the
+Its files stay as they are: WAL, manifest, and `pages.dat` with its sorted tables and slots. Because the partition is the
 first part of the hash, and objects are sorted by hash, the data of each partition is already next to
 each other in every table. The store puts the three parts of an address into one key:
 
@@ -232,9 +231,9 @@ each other in every table. The store puts the three parts of an address into one
 | Key, if there is a partition key | |
 
 For the disk, that is just bytes. It only knows that the first field is hashed, and sorts by that
-hash. Because the hash can be calculated again, it is not saved. Collections have numbers so that their names are not repeated in every key. The list of
-collections is in the `STORE` file of every SSD, next to the list of SSDs, and the highest version of
-it wins in the same way.
+hash. Because the hash can be calculated again, it is not saved. Collections have numbers so that
+their names are not repeated in every key. The list of collections is in the `STORE` file of every
+SSD, next to the list of SSDs, and the highest version of it wins in the same way.
 
 ### Structs instead of data types
 
