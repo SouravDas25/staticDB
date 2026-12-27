@@ -241,6 +241,34 @@ hash. Because the hash can be calculated again, it is not saved. Collections hav
 their names are not repeated in every key. The list of collections is in the `STORE` file of every
 SSD, next to the list of SSDs, and the highest version of it wins in the same way.
 
+### Buffers for streams
+
+Each stream has two buffers, as today: one is filled while the other one is written, then they swap.
+The buffers come from one pool for the whole database:
+
+```rust
+let pair = pool.take_pair().await;   // waits if all buffers are in use
+// ... fill, write, swap ...
+drop(pair);                          // back into the pool, for the next stream
+```
+
+- **The pool is the limit.** However many streams there are, they never use more memory than the pool
+  may have. The next ones wait until a stream has ended.
+- **Both buffers are taken at once.** If each stream took one and then waited for its second, all of
+  them could wait for each other for ever.
+- **Buffers are made when they are first needed,** with their full capacity, and then used again. No
+  buffer grows while it is filled.
+- **Settings:** how much memory the pool may have, 256 MiB by default, and how large a buffer is, about
+  256 KiB by default. A buffer always holds whole blocks.
+- **Checksums** need one more buffer while a piece is written. Each disk thread keeps one of its own,
+  instead of making a new one for each piece.
+- **A flush every 64 MiB** during an upload, so that the operating system never holds much that is not
+  on the SSD yet.
+- **Slow senders** keep their buffers as long as they are connected. The HTTP server has to end streams
+  that stand still, or a few hundred of them could make all others wait.
+
+Everywhere in the code, a `Vec` is made with its capacity if the size is known or can be estimated.
+
 ### Structs instead of data types
 
 This is only how it looks from outside, so it comes after the rest. A program saves a struct and gets
@@ -283,7 +311,8 @@ Files get a new format version, and older stores cannot be opened.
 4. Moving partitions, and then joint commits are removed.
 5. The crash tests for all of it, with a crash at every step of a move.
 6. The memory of a disk as one map with a size limit, instead of only the newest objects.
-7. Structs.
+7. The pool of buffers.
+8. Structs.
 
 Queries come later. A query over a whole collection can then ask all SSDs at the same time.
 
