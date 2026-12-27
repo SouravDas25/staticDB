@@ -1,7 +1,9 @@
 //! Recent changes in memory, sorted the way they will be sorted on disk.
 
+use std::borrow::Borrow;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use crate::stored::Stored;
@@ -19,6 +21,53 @@ struct Place {
     hash: KeyHash,
     key: Key,
     commit_no: Reverse<CommitNo>,
+}
+
+/// The same with a key that belongs to somebody else. Looking for one does not copy the key.
+type Target<'a> = (KeyHash, &'a [u8], Reverse<CommitNo>);
+
+/// Whatever says where a change is sorted. A map can only look for something that its own keys can
+/// be borrowed as.
+trait Sorted {
+    fn target(&self) -> Target<'_>;
+}
+
+impl Sorted for Place {
+    fn target(&self) -> Target<'_> {
+        (self.hash, &self.key, self.commit_no)
+    }
+}
+
+impl Sorted for Target<'_> {
+    fn target(&self) -> Target<'_> {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn Sorted + 'a> for Place {
+    fn borrow(&self) -> &(dyn Sorted + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn Sorted + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.target() == other.target()
+    }
+}
+
+impl Eq for dyn Sorted + '_ {}
+
+impl PartialOrd for dyn Sorted + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn Sorted + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.target().cmp(&other.target())
+    }
 }
 
 /// The newest change to each key, with the number of its commit. `None` means that the key
@@ -56,13 +105,7 @@ impl Memtable {
         while changes.peek().is_some() {
             let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
             for (hash, key, stored) in changes.by_ref().take(TURN) {
-                let size = match &stored {
-                    None => 0,
-                    Some(Stored::Small(object)) => {
-                        object.bytes.len() + object.data_type.as_str().len()
-                    }
-                    Some(Stored::Large(pointer)) => pointer.data_type.as_str().len(),
-                };
+                let size = stored.as_ref().map_or(0, Stored::memory);
                 table.memory += CHANGE_MEMORY + key.len() + size;
                 table.deletes += usize::from(stored.is_none());
                 let place = Place {
@@ -78,13 +121,13 @@ impl Memtable {
     /// The newest change to this key that is not newer than `limit`. It is `None` if
     /// there is none, and `Some(None)` if the key was deleted.
     pub fn get(&self, hash: KeyHash, key: &[u8], limit: CommitNo) -> Option<Option<Stored>> {
-        let from = Place {
-            hash,
-            key: key.into(),
-            commit_no: Reverse(limit),
-        };
+        let from: Target<'_> = (hash, key, Reverse(limit));
+        let from: &dyn Sorted = &from;
         let table = self.read();
-        let (place, stored) = table.changes.range(from..).next()?;
+        let mut changes = table
+            .changes
+            .range::<dyn Sorted, _>((Bound::Included(from), Bound::Unbounded));
+        let (place, stored) = changes.next()?;
         (place.hash == hash && *place.key == *key).then(|| stored.clone())
     }
 

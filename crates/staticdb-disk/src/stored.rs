@@ -14,6 +14,17 @@ pub enum Stored {
     Large(Pointer),
 }
 
+impl Stored {
+    /// About how much memory the value and the name of its data type take. Others can use the same
+    /// memory, because cloning does not copy them.
+    pub fn memory(&self) -> usize {
+        match self {
+            Self::Small(object) => object.bytes.len() + object.data_type.as_str().len(),
+            Self::Large(pointer) => pointer.data_type.as_str().len(),
+        }
+    }
+}
+
 /// Says which large value belongs to a key. Where it is on the disk is known elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pointer {
