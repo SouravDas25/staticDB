@@ -85,7 +85,8 @@ the same data on one machine
 
 ## Planned: collections and partition keys
 
-Decided on 2026-12-27, not built yet. The goal is the simplest logic that is still safe, with little
+Decided on 2026-12-27. The lowest layer is built, the rest is not, see
+[Order of work](#order-of-work). The goal is the simplest logic that is still safe, with little
 CPU and memory. Where this section says something else than the ones below it, this one is the plan
 and the others describe the code as it is now.
 
@@ -141,11 +142,33 @@ outside. Only what moves a partition is added to this, see below.
 | Log | Adds to the end of a file. The WAL and the manifest use it. Each save is there completely or not at all |
 | Pages | `pages.dat`, the real store of all objects |
 
-Only Pages handles `pages.dat`. It takes a stream of any size and gives back a place, reads any part
-of what is at a place, and frees a place. Slots and blocks are known only there. The rest of the disk
-packs small objects into tables, and saves the places in the manifest without looking into them. The disk does not keep a list of every object, because that would take
-about 24 bytes of memory for each, or 24 GB for a billion. The index of a table says which 4 KiB to
-read instead.
+**Pages** is built. Only it handles `pages.dat`. It takes any number of bytes and gives back a place,
+reads any part of what is at a place, and frees a place. Slots and blocks are known only there:
+
+```rust
+let mut writing = pages.start();
+pages.reserve(&mut writing, Room::AtLeast(size_now))?;   // or Room::For(size), if it is known
+file.write(&mut writing, &part)?;                          // again and again, while it arrives
+let written = writing.finish();
+let place = written.after(&pages.flush()?);                // one flush can be for many places
+
+file.read_into(&place, from, count, &mut bytes)?;          // any part of it
+place.info();                                              // what the manifest saves
+let place = pages.claim(&info);                            // found again after opening
+drop(place);                                               // its room is free again
+```
+
+- **A place exists only after a flush.** `finish` gives something that nothing can refer to yet, and
+  only the proof of a flush turns it into a `Place`. The compiler makes sure of that.
+- **Nobody can write past the room they have,** or into a place that is finished.
+- **Each thread has a `PageFile` of its own,** with the only buffer that reading and writing takes.
+- **Data is checked in pieces of 4,080 bytes.** This number is the only thing about blocks that can be
+  seen from outside, because a table is faster if its own parts end where a piece ends.
+
+The rest of the disk packs small objects into tables, and saves the places in the manifest without
+looking into them. The disk does not keep a list of every object, because that would take about 24
+bytes of memory for each, or 24 GB for a billion. The index of a table says which 4 KiB to read
+instead.
 
 | Crate | What is in it |
 |---|---|
@@ -153,10 +176,10 @@ read instead.
 | `staticdb-store` | Finds the disk for each key, and moves data |
 | `staticdb-disk` | Everything on one SSD |
 | `staticdb-files` | Log and Pages. The disk uses it, and the store for its few files, such as `STORE` |
-| `staticdb-bitmap` | The map of free slots, now in `slots.rs`. Finds, marks and frees numbers, and knows nothing about files. Only Pages uses it |
+| `staticdb-bitmap` | The map of free slots. Finds, takes and frees numbers, and knows nothing about files. Only Pages uses it |
 | `staticdb-types` | Keys, objects and errors |
 
-All but `staticdb-bitmap` exist. `staticdb-joint` goes away with joint commits.
+All of them exist. `staticdb-joint` goes away with joint commits.
 
 The WAL and the manifest stay modules of the disk. Only the disk uses them, and they describe its own
 tables.
@@ -440,28 +463,42 @@ away. Photos and other files get collections of plain bytes, which are streamed 
 
 - Joint commits, with `Ticket` and the crate `staticdb-joint`.
 - Shards as ranges of any size, `Give` and `Take`, and the answer that a key is elsewhere.
-- Slots and blocks outside the part that handles `pages.dat`.
 - Key groups with `{braces}`. The partition key does the same in the open.
 - Data types, once structs are there.
 
-Files get a new format version, and older stores cannot be opened.
+Each step that changes the files gives them a new format version, and older stores cannot be opened.
 
 ### Order of work
 
+From the bottom up. Nothing is built on a layer before that layer is complete and tested on its own.
+
+**The lowest layer**
+
 1. **Done.** The crates have their new names, and `staticdb` is split into the API and the store. Files
    only moved.
-2. Collections and addresses of three parts. Keys become bytes instead of text. Files get the new format
-   version here.
-3. The table of partitions instead of ranges, and one partition key for each commit. A partition is a
-   range of hashes, so the mover of today can go on moving whole partitions until step 4.
-4. The new way of moving partitions, together with its crash tests: a crash and a failed flush at every
-   step of a move. Then joint commits, `Give`, `Take` and ranges of any size are removed.
-5. Checking versions. It needs step 4, because only the new way of moving keeps the versions of objects.
-6. Deleting a collection. It uses the cleaning up of old data that step 4 makes new.
-7. The border of Pages, and the crate for the map of free slots.
-8. The memory of a disk as a cache with a size limit, instead of only the newest objects.
-9. The pool of buffers.
-10. Structs.
+2. **Done.** The map of free slots has a crate of its own, Pages gives out places, and the log has
+   crash tests of its own. Files have format version 3.
+
+**The disk.** The store goes on using it as today, so what only the old store needs stays until step 9.
+
+3. Keys become bytes instead of text.
+4. The memory as a cache with a size limit, instead of only the newest objects.
+5. The pool of buffers.
+6. Checking versions. The store can offer it only after step 9, because only the new way of moving keeps
+   the versions of objects.
+7. What a disk has to do when a partition moves: copy it out and in, give it away, own it and drop it.
+   With crash tests: a crash and a failed flush at every step. Dropping old data is made new here, and
+   can also ask for each key whether it is still needed.
+
+**The store and the API**
+
+8. Collections and addresses of three parts, the table of partitions instead of ranges, and one partition
+   key for each commit. A partition is a range of hashes, so the mover of today can go on moving whole
+   partitions until step 9.
+9. The new way of moving, with the calls from step 7. Then joint commits, `Give`, `Take` and ranges of any
+   size are removed.
+10. Deleting a collection.
+11. Structs.
 
 Each step ends with all tests passing.
 
@@ -684,8 +721,10 @@ waste nearly all of the space.
 
 **Choosing slots.** Free slots always come first:
 
-1. The first run of free slots that is long enough for all of the data.
-2. If there is none, the first free slots, wherever they are.
+1. The first run of free slots that is long enough for all of the data. The search ends after 1,000
+   runs, or more for very large values. In 4 TiB of scattered slots it would otherwise take up to
+   0.2 seconds, and everybody else would wait.
+2. If none was found, the first free slots, wherever they are.
 3. Only when there are too few free slots does the file grow. It starts with 64 MiB, then
    doubles, and from 1 GiB on it grows by 1 GiB at a time. It stops where the limit leaves just
    enough room for the WAL and manifest.
@@ -713,8 +752,10 @@ that adds the new tables.
 **After a failed flush,** nobody knows which slots the disk says are in use. The store then gives
 out no more slots until it is opened again.
 
-**Tracking.** One bit per slot is enough, about 4 MB of memory for a 2 TB SSD. The manifest and
-the WAL together say which slots are used, so the map is rebuilt on opening. Large values are
+**Tracking.** One bit per slot is enough, about 4 MB of memory for a 2 TB SSD. 64 of them are looked
+at together, so full regions are skipped quickly: finding the last free slots of 4 TiB takes 0.2
+milliseconds. The manifest and the WAL together say which slots are used, so the map is rebuilt on
+opening. Large values are
 counted only after the WAL was read, because a commit there may have freed the slots of a value
 that the manifest still lists. If two owners claim one slot, or a slot is outside the file, the
 store is damaged and does not open.
@@ -753,8 +794,8 @@ enum Data {
     Large(OwnerId),     // larger
 }
 
-struct Large { owner: OwnerId, size: u64, ranges: Vec<SlotRange> }
-struct SlotRange { first: u32, count: u32 }
+struct Place { owner: OwnerId, size: u64, slots: Vec<Run> }
+struct Run { first: u32, count: u32 }
 ```
 
 For example, a 10 MiB video needs 161 slots:
@@ -938,7 +979,7 @@ Every file except `LOCK` starts with these 40 bytes:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Signature: `89 53 44 42 0D 0A 1A 0A` |
-| 8 | 2 | Format version, `2`. Stores from before step 6 have `1` and cannot be opened |
+| 8 | 2 | Format version, `3`. Stores with an older one cannot be opened |
 | 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
@@ -1139,19 +1180,22 @@ change, so for example a finished compaction happens entirely or not at all. Its
 
 | Kind | The rest |
 |---|---|
-| `1` Table added | Owner number (8), number of blocks (4), of keys (4) and of deletes among them (4), lowest commit number (8), cleaned commit number (8), level (1), reserved (1), start, slot ranges in order: first slot (4) and count (4) |
+| `1` Table added | Number of keys (4) and of deletes among them (4), lowest commit number (8), cleaned commit number (8), level (1), reserved (1), start, place |
 | `2` Table removed | Owner number (8) |
 | `3` WAL start | Number of the first WAL file that is still needed (8), number of its first group (8) |
 | `4` Saved | Last commit number in sorted tables (8) |
 | `5` Table start | Owner number (8), start |
-| `6` Large value | Long hash of the key (16), its hash (8), owner number (8), size (8), slot ranges as for a table |
+| `6` Large value | Long hash of the key (16), its hash (8), place |
 | `7` No large value | Long hash of the key (16) |
 | `8` Ranges | Number of own ranges (4), first and last hash of each (8 each). Then for each range that was given away: first and last hash (8 each) and the commit number of that (8) |
 | `9` Opening | Number of the opening (8), the oldest one that can still have commits in doubt (8) |
 | `10` Settled | A joint number (16). There is one for each opening |
 | `11` Given up | A joint number (16) |
 
-A start says from which place in the sort order on a table counts: the length of a key (2), a hash
+A place is an owner number (8), a size in bytes (8), and its slots in order: first slot (4) and count
+(4), for each row of slots next to each other. In the WAL, a large value is saved in the same way.
+
+A start says from which point in the sort order on a table counts: the length of a key (2), a hash
 (8) and the key. Without a key, it is before all keys with that hash. In a level, a table ends where
 the next one starts, so a key is only needed where a large key group is split between two tables.
 
@@ -1387,7 +1431,8 @@ A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
 | Crate | Contents | Knows nothing about | Added in |
 |---|---|---|---|
 | `staticdb-types` | Keys and their hashes, key ranges, objects, errors | Files | Step 6 |
-| `staticdb-files` | Everything that touches files: the disk, the page file with its slots, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
+| `staticdb-bitmap` | Which numbers are free, for the slots of the page file | Everything else | Step 6 |
+| `staticdb-files` | Everything that touches files: the disk, the page file with its places, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
 | `staticdb-joint` | Decides whether a commit over several stores counts, while running and after a crash | Files and stores | Step 6 |
 | `staticdb-disk` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores | Step 6 |
 | `staticdb-store` | The whole database: which store gets what, and moving data | What is inside a store | Step 6 |
@@ -1397,9 +1442,11 @@ A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
 | `staticdb-python` | Python package, using PyO3 | | Step 10 |
 
 ```
-staticdb ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-types
-                   │                  └─────────► staticdb-joint ──────────┘
+staticdb ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-bitmap
+                   │                  └─────────► staticdb-joint
                    └── opens the disks and settles joint commits itself
+
+All but staticdb-bitmap also use staticdb-types.
 ```
 
 Rules for the borders between the crates:
@@ -1408,7 +1455,8 @@ Rules for the borders between the crates:
   makes sure of that. Inside a crate, modules do not use each other in circles either.
 - **Each file format stays inside the crate that writes the file.** `staticdb-disk` has the WAL, the
   manifest and the sorted tables. `staticdb-store` has the `STORE` file. `staticdb-files` only knows
-  headers, groups and blocks.
+  headers, groups and places. Only it knows slots and blocks, and `staticdb-bitmap` below it knows
+  nothing but numbers.
 - **Data is shared as the types of `staticdb-types`,** or as handles that say nothing about what is
   behind them, such as `Upload`, `Ticket` and `Transfer`.
 - **Programs only use `staticdb`.** It passes on what they need from the others. Those can change at
@@ -1443,15 +1491,17 @@ Roughly from the top layer down:
 | | `levels` | Which sorted tables there are, and which of them can hold a key |
 | | `memtable` | Recent changes in memory |
 | | `table` | Builds and reads sorted tables. Keeps their indexes and filters in memory |
-| | `large` | Large values in slots of their own, and which key has which |
+| | `large` | Which key has which large value |
 | | `space` | How much space a store may take, and when it is full |
-| | `manifest` | Which tables, ranges and slots are in use |
+| | `manifest` | Which tables, ranges and places are in use |
 | | `wal`, `entries` | Writes and replays the WAL, and what its entries look like |
 | | `changes`, `handover` | The changes of a commit, and what it says when a range moves |
 | `staticdb-joint` | | Decides about joint commits |
 | `staticdb-files` | `log`, `groups` | A file of groups with one flush each, used for the WAL and the manifest |
-| | `pages`, `slots` | Reads and writes checked blocks in `pages.dat`, and which slots are free |
+| | `pages` | Places in `pages.dat`: takes their room, writes and reads them in checked blocks |
+| | `slots` | Who has which slots, so that none has two owners |
 | | `disk` | The only module that touches files. Tests swap in a fake one |
+| `staticdb-bitmap` | | The map of free slots |
 | `staticdb-types` | `hash`, `ranges` | Key hash, key groups and hash ranges |
 | | `object`, `error`, `bytes` | Objects and data types, all errors, and reading numbers from files |
 
@@ -1638,7 +1688,7 @@ two steps, but they are the hardest.
    memory, each store stays under its size limit, and a full one can be emptied and used again.
    Tested on Windows only.
 6. **Shards and several SSDs.** The code is done: commits over several SSDs are all or nothing, and
-   data moves between them. The library is split into five crates. Tested on Windows only, and with
+   data moves between them. The library is split into several crates. Tested on Windows only, and with
    only one real SSD. Before step 7, it is made simpler with
    [collections and partition keys](#planned-collections-and-partition-keys). It counts as done once
    that is built and tested.
@@ -1683,6 +1733,20 @@ the disk that the folder is on.
   rules above and never lose an earlier commit.
 - **Random operations.** Run thousands of random operations, with reopens, against both
   the database and a plain in-memory map. They must always agree.
+
+**Lowest layer**
+
+These need nothing above them:
+
+- **Map of free slots.** Every way in which ten numbers can be in use, and long random use, against a
+  simple list.
+- **Places.** Cut the power and fail at every step. What was flushed is always there, and anything else
+  is either right or noticed. Many threads, random use with restarts, and every wrong or damaged block.
+- **Log.** Cut the power, and fail in every way in which a disk can, at every step. What was confirmed is
+  there, what was not is never half there, and what was found once stays. Damage at each byte.
+- **Real disk.** The same steps on a real disk and on the one for tests have to give the same.
+- **Deliberate breaks.** Twelve safety rules were broken, one at a time. The tests noticed eleven. The
+  twelfth turned out to be a line that did nothing, and is gone.
 
 **Slots**
 

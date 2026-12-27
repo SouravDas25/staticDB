@@ -11,16 +11,15 @@ use super::layers::{Doubt, Extra, FullTable, Layers, Listed, Move, Recent};
 use super::shared::{Shared, lock};
 use crate::entries::{Commit, Entry};
 use crate::handover::HandoverInfo;
-use crate::large::{Large, LargeInfo, LargeValues};
+use crate::large::LargeValues;
 use crate::levels::{Part, Tables};
 use crate::manifest::{Change, MANIFEST, Manifest};
 use crate::memtable::Memtable;
 use crate::space::Space;
-use crate::stored::Stored;
 use crate::table::{Heads, Table, TableInfo};
 use crate::wal;
 use crate::wal::{Recovery, Replay, Wal, WalStart};
-use staticdb_files::{Disk, Lock, Pages, SlotRange, delete_unfinished};
+use staticdb_files::{Disk, Lock, Pages, Place, PlaceInfo, delete_unfinished};
 use staticdb_joint::{JointHead, JointNo, Notes, Outcome, Settled, Standing};
 use staticdb_types::{CommitNo, Error, KeyHash, KeyHasher, KeyId, Ranges, Territory};
 
@@ -62,7 +61,7 @@ struct State {
     file_no: u64,
     recent: Building,
     full: Vec<(Building, FullTable)>,
-    large: HashMap<KeyId, (KeyHash, LargeInfo)>,
+    large: HashMap<KeyId, (KeyHash, PlaceInfo)>,
     territory: Territory,
     notes: Notes,
     /// What comes after the first joint commit that is not settled.
@@ -81,7 +80,7 @@ enum Held {
 struct Building {
     memory: Memtable,
     extra: Extra,
-    /// Tables that came from other stores. It is not known yet whether their slots are free.
+    /// Tables that came from other stores. It is not known yet whether their places are free.
     taken: Vec<(TableInfo, CommitNo)>,
 }
 
@@ -202,15 +201,11 @@ impl Opening {
         self.state.go_on(Some(outcomes)).map_err(damaged)?;
         let state = self.state;
 
-        // Only now is it known which ones are still in use. The slots of the others may
+        // Only now is it known which ones are still in use. The room of the others may
         // have been given to somebody else already.
         let mut values = LargeValues::default();
         for (key, (hash, info)) in state.large {
-            let slots = self.pages.slots().claim(&info.ranges).ok_or_else(|| {
-                let problem = "a large value has slots that are not free or do not exist";
-                Error::damaged(MANIFEST, 0, problem)
-            })?;
-            values.set(key, hash, Some(Arc::new(Large::new(&info, slots))));
+            values.set(key, hash, Some(Arc::new(claim(&self.pages, &info)?)));
         }
         let mut tables = self.tables;
         let mut build = |building: Building| -> Result<Arc<Recent>, Error> {
@@ -305,11 +300,14 @@ fn last_settled(store: &Store) -> JointNo {
 }
 
 fn claim_table(pages: &Pages, info: &TableInfo) -> Result<Table, Error> {
-    let slots = pages.slots().claim(&info.ranges).ok_or_else(|| {
-        let problem = "a table has slots that are not free or do not exist";
+    Ok(Table::new(info, claim(pages, &info.place)?))
+}
+
+fn claim(pages: &Pages, place: &PlaceInfo) -> Result<Place, Error> {
+    pages.claim(place).ok_or_else(|| {
+        let problem = "a place is listed that is not free or does not exist";
         Error::damaged(MANIFEST, 0, problem)
-    })?;
-    Ok(Table::new(info, slots))
+    })
 }
 
 impl Store {
@@ -415,9 +413,9 @@ impl State {
     fn apply(&mut self, commit: Commit) -> Result<(), &'static str> {
         self.last_commit = commit.number;
         let mut changes = Vec::with_capacity(commit.changes.len());
-        for (key, stored, ranges) in commit.changes {
+        for (key, stored, place) in commit.changes {
             let hash = self.hasher.hash(&key);
-            let info = large_info(stored.as_ref(), ranges)?.map(|info| (hash, info));
+            let info = place.map(|place| (hash, place));
             if info.is_some() || !self.large.is_empty() || !self.doubt.is_empty() {
                 let id = self.hasher.id(&key);
                 self.set_large(id, info);
@@ -457,7 +455,7 @@ impl State {
         Ok(())
     }
 
-    fn set_large(&mut self, id: KeyId, info: Option<(KeyHash, LargeInfo)>) {
+    fn set_large(&mut self, id: KeyId, info: Option<(KeyHash, PlaceInfo)>) {
         let before = match info.clone() {
             Some(info) => self.large.insert(id, info),
             None => self.large.remove(&id),
@@ -473,7 +471,7 @@ impl State {
         for (key, ..) in &commit.changes {
             let id = self.hasher.id(key);
             self.doubt.keys.insert(id);
-            // If it counts, the old value was replaced, and something else can have its slots.
+            // If it counts, the old value was replaced, and something else can have its place.
             // Nobody can read it now anyway, and the store writes nothing until this is clear.
             self.large.remove(&id);
         }
@@ -485,15 +483,5 @@ impl State {
             self.territory.own.remove(range);
             self.large.retain(|_, (hash, _)| !range.contains(*hash));
         }
-    }
-}
-
-fn large_info(
-    stored: Option<&Stored>,
-    ranges: Vec<SlotRange>,
-) -> Result<Option<LargeInfo>, &'static str> {
-    match stored {
-        Some(Stored::Large(new)) => LargeInfo::new(new.owner, new.size, ranges).map(Some),
-        _ => Ok(None),
     }
 }

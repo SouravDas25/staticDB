@@ -7,7 +7,9 @@ use std::io;
 use std::sync::Arc;
 
 use crate::disk::{Disk, DiskFile, WriteError, create_complete, random};
-use crate::groups::{FileHeader, FileKind, Group, HEADER, Marker, find_later_group, write_group};
+use crate::groups::{
+    FileHeader, FileKind, GROUP_HEAD, Group, HEADER, Marker, find_later_group, write_group,
+};
 use staticdb_types::{Error, Problem};
 
 /// How much memory to keep for writing the next group.
@@ -61,7 +63,9 @@ impl Log {
             marker,
             store_no: id.store_no,
         };
-        let mut contents = header.encode().to_vec();
+        let group = entries.map_or(0, |entries| GROUP_HEAD + entries.len());
+        let mut contents = Vec::with_capacity(HEADER + group);
+        contents.extend_from_slice(&header.encode());
         if let Some(entries) = entries {
             write_group(&mut contents, marker, first_group, |out| {
                 out.extend_from_slice(entries);
@@ -216,3 +220,6 @@ impl From<SaveError> for Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

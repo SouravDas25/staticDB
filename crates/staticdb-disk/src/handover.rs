@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::large::{Large, LargeInfo, read_large, write_large};
+use crate::large::{read_large, write_large};
 use crate::table::{Table, TableInfo, read_table, write_table};
+use staticdb_files::{Place, PlaceInfo};
 use staticdb_types::{Bound, HashRange, Input, KeyHash, KeyId, Problem, read_range, write_range};
 
 const SHORT: Problem = "a handover is cut off";
@@ -20,7 +21,7 @@ pub struct Taken {
     pub range: HashRange,
     /// The objects in the range, unless there are none.
     pub table: Option<Arc<Table>>,
-    pub large: Vec<(KeyId, KeyHash, Arc<Large>)>,
+    pub large: Vec<(KeyId, KeyHash, Arc<Place>)>,
 }
 
 /// The same, read back from the WAL.
@@ -30,7 +31,7 @@ pub enum HandoverInfo {
     Take {
         range: HashRange,
         table: Option<TableInfo>,
-        large: Vec<(KeyId, KeyHash, LargeInfo)>,
+        large: Vec<(KeyId, KeyHash, PlaceInfo)>,
     },
 }
 
@@ -112,7 +113,7 @@ fn with_length(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
     write(out);
-    let length = u32::try_from(out.len() - start - 4).expect("the list of slots is short");
+    let length = u32::try_from(out.len() - start - 4).expect("a place is described in few bytes");
     out[start..start + 4].copy_from_slice(&length.to_le_bytes());
 }
 

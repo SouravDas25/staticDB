@@ -178,6 +178,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "staticdb-bitmap"
+version = "0.1.0"
+dependencies = [
+ "staticdb-types",
+]
+
+[[package]]
 name = "staticdb-cli"
 version = "0.1.0"
 dependencies = [
@@ -202,6 +209,7 @@ dependencies = [
  "crc32fast",
  "fs4",
  "getrandom",
+ "staticdb-bitmap",
  "staticdb-types",
 ]
 

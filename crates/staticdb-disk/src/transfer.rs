@@ -11,16 +11,15 @@ use std::sync::Arc;
 
 use crate::changes::Changes;
 use crate::handover::{Handover, Taken};
-use crate::large::{Large, UnflushedValue};
 use crate::store::Shared;
 use crate::stored::{Pointer, Stored};
 use crate::table::Entry;
 use crate::worker::Store;
-use staticdb_files::{OwnerId, PageFile};
+use staticdb_files::{OwnerId, PageFile, Place, Unflushed};
 use staticdb_types::{Error, HashRange, KeyHash, KeyId};
 
 /// Copies of large values that are on the new disk already.
-type Copies = HashMap<(KeyId, OwnerId), (UnflushedValue, OwnerId)>;
+type Copies = HashMap<(KeyId, OwnerId), (Unflushed, OwnerId)>;
 
 /// Moves one range of keys from one store to another.
 pub struct Transfer {
@@ -88,13 +87,14 @@ impl Transfer {
         Ok((range, small_bytes + large_bytes))
     }
 
-    fn copy_large(&mut self, value: &Large) -> Result<(UnflushedValue, OwnerId), Error> {
+    fn copy_large(&mut self, value: &Place) -> Result<(Unflushed, OwnerId), Error> {
         let mut writing = self.new.start_upload(Some(value.size()))?;
         let mut part = Vec::new();
         let mut done = 0;
         while done < value.size() {
             part.clear();
-            value.read(&mut self.old_file, done, self.most_small, &mut part)?;
+            self.old_file
+                .read_into(value, done, self.most_small, &mut part)?;
             self.new
                 .write_upload(&mut writing, &mut self.new_file, &part)?;
             done += part.len() as u64;
@@ -158,7 +158,7 @@ impl Transfer {
         // One flush for everything.
         let flushed = new.flush()?;
         let large = large.into_iter();
-        let large = large.map(|(id, hash, value)| (id, hash, value.after(&flushed)));
+        let large = large.map(|(id, hash, value)| (id, hash, Arc::new(value.after(&flushed))));
         Ok(Taken {
             range,
             table: table.map(|table| Arc::new(table.after(&flushed))),

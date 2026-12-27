@@ -2,14 +2,11 @@
 //! tests failed once.
 
 use super::*;
-use staticdb_files::SLOT;
+use staticdb_files::testing::{SLOT, SLOT_DATA};
 
 /// Kept free for the WAL and the manifest, and for merging.
 const LOGS: u64 = 700 << 10;
 const MERGING: u64 = 3 << 20;
-/// All of the space in one slot.
-const SLOT_DATA: u64 = 16 * 4080;
-
 const WITH_RESERVE: Settings = Settings {
     reserve: Reserve {
         logs: LOGS,
@@ -93,14 +90,17 @@ fn the_file_stays_as_long_after_a_failed_commit() {
         panic!("this disk has the whole commit");
     };
     let mut found = Vec::new();
-    value.read(&mut file, 0, usize::MAX, &mut found).unwrap();
+    file.read_into(&value, 0, usize::MAX, &mut found).unwrap();
     assert!(found == bytes);
 }
 
 /// The same for the manifest and the tables of a merge. One step after the other fails.
 #[test]
 fn the_file_stays_as_long_after_a_failed_merge() {
-    let settings = Settings { growth: 1, ..SMALL };
+    let settings = Settings {
+        growth: SLOT,
+        ..SMALL
+    };
     let start = FakeDisk::new(1);
     let (mut store, _) = open(&start, settings);
     let mut changes = Changes::new();
@@ -204,7 +204,7 @@ async fn a_refused_upload_makes_a_full_store_look_for_space() {
 async fn a_refused_upload_finds_space_in_a_nearly_full_store() {
     let disk = FakeDisk::new(1);
     let store = with_replaced_data(&disk).await;
-    leave_free(&store, 3 * SLOT as u64 / 2);
+    leave_free(&store, 3 * SLOT / 2);
     assert_eq!(store.status().fill, Fill::Warning);
     let bytes = vec![3; 120_000];
     assert!(works_soon(async || store.upload(&bytes[..], Some(120_000)).await).await);
@@ -261,7 +261,7 @@ async fn deleting_works_after_the_limit_was_lowered() {
     store.compact().await.unwrap();
     // One large value takes all slots that are left.
     let used = store.status().used - store.shared.space().logs();
-    let free = (disk.read("pages.dat").len() as u64 - used) / SLOT as u64;
+    let free = (disk.read("pages.dat").len() as u64 - used) / SLOT;
     let large = vec![2; usize::try_from(free * SLOT_DATA).unwrap()];
     let value = store
         .upload(&large[..], Some(free * SLOT_DATA))
@@ -373,7 +373,7 @@ async fn deleting_works_with_a_limit_just_above_what_is_used() {
     store.compact().await.unwrap();
     // One large value takes all slots that are left.
     let used = || store.status().used - store.shared.space().logs();
-    let free = (disk.read("pages.dat").len() as u64 - used()) / SLOT as u64;
+    let free = (disk.read("pages.dat").len() as u64 - used()) / SLOT;
     let bytes = vec![2; usize::try_from(free).unwrap() * 16 * 4080];
     store.commit(set("large", bytes)).await.unwrap();
 

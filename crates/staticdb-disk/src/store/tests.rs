@@ -13,10 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::changes::{Change as KeyChange, Changes};
 use crate::compaction::Limits;
 use crate::handover::{Handover, Taken};
-use crate::large::{Large, Uploading};
 use crate::manifest::MANIFEST;
 use crate::stored::Stored;
-use crate::table::{Builder, Entry, Unflushed};
+use crate::table::{Builder, Entry, UnflushedTable};
 use crate::wal;
 use staticdb_files::Disk;
 use staticdb_joint::{Joint, JointHead, JointNo};
@@ -26,7 +25,8 @@ use crate::entries::write_commits;
 use crate::table::TableInfo;
 use crate::wal::Recovery;
 use staticdb_files::fake::{FakeDisk, Fault};
-use staticdb_files::{GROUP_HEAD, HEADER, write_group};
+use staticdb_files::testing::slots_in_use;
+use staticdb_files::{GROUP_HEAD, HEADER, Place, Room, Writing, write_group};
 use staticdb_types::testing::Random;
 
 const FIRST_WAL: &str = "wal/000001.wal";
@@ -190,8 +190,8 @@ fn live(seed: u64) -> [u64; 8] {
                 check_slots(&store);
                 let mut file = store.shared().open_file().unwrap();
                 // Uploads that never end, and readers of values that are replaced meanwhile.
-                let mut uploads: Vec<Uploading> = Vec::new();
-                let mut reading: Vec<(Arc<Large>, Vec<u8>)> = Vec::new();
+                let mut uploads: Vec<Writing> = Vec::new();
+                let mut reading: Vec<(Arc<Place>, Vec<u8>)> = Vec::new();
                 for _ in 0..random.below(20) {
                     if random.chance(15) {
                         let size = random.chance(50).then(|| 1 + random.below(200_000) as u64);
@@ -256,7 +256,8 @@ fn live(seed: u64) -> [u64; 8] {
                     check_reads(&store, &now);
                     if store.shared().is_stopped() {
                         // Nobody knows which slots the disk says are in use.
-                        assert!(store.shared().pages.take(1).is_err());
+                        let pages = &store.shared().pages;
+                        assert!(pages.reserve(&mut pages.start(), Room::For(1)).is_err());
                     }
                 }
             }
@@ -695,7 +696,7 @@ fn space_is_used_again() {
         merge_all(&store, false);
         if round % 1000 == 999 {
             assert_eq!(objects(&store), expected);
-            total.push(store.shared().pages.slots().total());
+            total.push(store.shared().pages.sizes().0);
             // Also after opening it again.
             disk = disk.after_power_cut(round);
             store = open(&disk, SMALL).unwrap().0;
@@ -717,8 +718,7 @@ fn space_is_used_again() {
     assert_eq!((layers.tables.count(), layers.full.len()), (1, 0));
     assert_eq!(objects(&store).len(), 1);
     drop(layers);
-    let slots = store.shared().pages.slots();
-    assert_eq!(slots.total() - slots.free(), 2);
+    assert_eq!(slots_in_use(&store.shared().pages), 1);
 }
 
 /// A disk with enough tables for a merge that takes several steps.
@@ -1171,7 +1171,7 @@ fn take(store: &mut Store, range: HashRange, objects: &Objects) -> Result<(), Er
         for (key, stored) in sorted.values() {
             builder.add(key, commit, Entry::new(Some(stored), &mut place))?;
         }
-        Unflushed::flush(vec![builder.finish()?], &shared.pages).map_err(io::Error::from)
+        UnflushedTable::flush(vec![builder.finish()?], &shared.pages).map_err(io::Error::from)
     };
     let table = write().map_err(|error| Error::NotSaved(Arc::new(error)))?;
     let taken = Taken {

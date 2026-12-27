@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use super::*;
 use crate::manifest::{Change, Manifest};
 use staticdb_files::fake::{FakeDisk, Fault};
-use staticdb_files::{BLOCK, Disk, Pages, SaveError, WriteError};
+use staticdb_files::testing::{self, SLOT, slots_for, slots_in_use};
+use staticdb_files::{Disk, PAGES, Pages, SaveError, WriteError};
 use staticdb_types::testing::Random;
 use staticdb_types::{KeyHash, KeyHasher, Ranges};
 
@@ -22,12 +23,12 @@ fn hasher() -> KeyHasher {
 
 fn new_pages(disk: &FakeDisk) -> Pages {
     Pages::create(disk, 1).unwrap();
-    Pages::open(Arc::new(disk.clone()), 1, 16).unwrap()
+    Pages::open(Arc::new(disk.clone()), 1, 16 * SLOT).unwrap()
 }
 
 /// The page file for reading.
 fn disk_file(disk: &FakeDisk) -> PageFile {
-    let pages = Pages::open(Arc::new(disk.clone()), 1, 16).unwrap();
+    let pages = Pages::open(Arc::new(disk.clone()), 1, 16 * SLOT).unwrap();
     pages.open_file().unwrap()
 }
 
@@ -51,7 +52,7 @@ fn build_with(
         builder.finish()
     };
     let table = write().map_err(WriteError::Write)?;
-    let mut tables = Unflushed::flush(vec![table], pages)?;
+    let mut tables = UnflushedTable::flush(vec![table], pages)?;
     Ok(Arc::new(tables.remove(0)))
 }
 
@@ -183,18 +184,14 @@ fn every_object_is_found() {
         let table = build(&pages, &objects).unwrap();
         check(&disk, &table, &objects);
         // It has exactly the slots that it needs.
-        assert_eq!(table.slots.count(), table.blocks.div_ceil(16));
-        assert_eq!(
-            pages.slots().total() - pages.slots().free(),
-            1 + table.slots.count()
-        );
+        assert_eq!(slots_in_use(&pages), slots_for(table.place.size()));
 
         // The same after opening it again.
         let info = table.info(0, Bound::START);
         drop(table);
-        assert_eq!(pages.slots().total() - pages.slots().free(), 1);
-        let slots = pages.slots().claim(&info.ranges).unwrap();
-        let table = Arc::new(Table::new(&info, slots));
+        assert_eq!(slots_in_use(&pages), 0);
+        let place = pages.claim(&info.place).unwrap();
+        let table = Arc::new(Table::new(&info, place));
         check(&disk, &table, &objects);
     }
 }
@@ -218,7 +215,7 @@ fn small_objects_take_little_space() {
     let disk = FakeDisk::new(1);
     let pages = new_pages(&disk);
     let table = build(&pages, &objects).unwrap();
-    let bytes = f64::from(table.blocks) * BLOCK as f64 / 100_000.0;
+    let bytes = f64::from(table.blocks()) * testing::BLOCK as f64 / 100_000.0;
     assert!((120.0..129.0).contains(&bytes), "{bytes} bytes per object");
 
     let heads = Heads::new(NO_LIMIT);
@@ -241,11 +238,11 @@ fn every_damaged_block_is_noticed() {
     let table = build(&pages, &objects).unwrap();
     let good = disk.read(PAGES);
     let hasher = hasher();
-    for block in 0..table.blocks {
-        let position = usize::try_from(staticdb_files::position(table.slots.ranges(), block));
+    for block in 0..table.blocks() {
+        let position = usize::try_from(testing::position(&table.place, start_of(block)));
         let position = position.unwrap();
         let mut bad = good.clone();
-        bad[position + random.below(BLOCK)] ^= 1 << random.below(8);
+        bad[position + random.below(testing::BLOCK)] ^= 1 << random.below(8);
         disk.overwrite(PAGES, &bad);
         let heads = Heads::new(NO_LIMIT);
         let mut file = disk_file(&disk);
@@ -283,17 +280,17 @@ fn nonsense_never_panics() {
     let good = disk.read(PAGES);
     let mut errors = 0;
     for _ in 0..3000 {
-        let block = u32::try_from(random.below(table.blocks as usize)).unwrap();
-        let position = usize::try_from(staticdb_files::position(table.slots.ranges(), block));
+        let block = u32::try_from(random.below(table.blocks() as usize)).unwrap();
+        let position = usize::try_from(testing::position(&table.place, start_of(block)));
         let position = position.unwrap();
-        let mut data = good[position + 16..position + BLOCK].to_vec();
+        let good = &good[position..position + testing::BLOCK];
+        let mut data = testing::data_of(good).to_vec();
         for _ in 0..=random.below(3) {
             let near_start = random.chance(50);
             let at = random.below(if near_start { 40 } else { data.len() });
             data[at] = [0, 1, 0x7F, 0x80, 0xFF][random.below(5)];
         }
-        let mut bad = Vec::new();
-        staticdb_files::write_block(&mut bad, table.owner, block, &data);
+        let bad = testing::forged_block(&table.place, start_of(block), &data);
         let raw_file = disk.open(PAGES).unwrap();
         raw_file.write_all_at(&bad, position as u64).unwrap();
 
@@ -304,9 +301,7 @@ fn nonsense_never_panics() {
             let found = table.get(&hasher.with_hashes(key), &heads, &mut file);
             errors += usize::from(found.is_err());
         }
-        raw_file
-            .write_all_at(&good[position..position + BLOCK], position as u64)
-            .unwrap();
+        raw_file.write_all_at(good, position as u64).unwrap();
     }
     assert!(errors > 1000, "{errors}");
     check(&disk, &table, &objects);
@@ -339,7 +334,7 @@ fn a_failed_table_gives_its_slots_back() {
                 continue;
             }
         }
-        assert_eq!(pages.slots().total() - pages.slots().free(), 1);
+        assert_eq!(slots_in_use(&pages), 0);
         let table = build(&pages, &objects).unwrap();
         check(&disk, &table, &objects);
     }
@@ -439,7 +434,7 @@ fn slots_are_used_again_and_never_twice() {
 
 /// Gives how many tables were added and removed, how often that failed, how many crashes
 /// there were, and the largest number of slots in the file.
-fn use_slots(seed: u64) -> [usize; 5] {
+fn use_slots(seed: u64) -> [u64; 5] {
     let (mut added, mut removed, mut failed, mut crashes) = (0, 0, 0, 0);
     let mut largest = 0;
     let mut random = Random(seed);
@@ -455,18 +450,18 @@ fn use_slots(seed: u64) -> [usize; 5] {
         // The store does this first too. A killed program may not have got to it.
         disk.flush_names("").unwrap();
         let (mut manifest, contents_now) = Manifest::open(Arc::new(disk.clone()), 1, 500).unwrap();
-        let pages = Pages::open(Arc::new(disk.clone()), 1, 4).unwrap();
+        let pages = Pages::open(Arc::new(disk.clone()), 1, 4 * SLOT).unwrap();
         let mut tables = Vec::new();
         for info in &contents_now.tables {
-            let slots = pages.slots().claim(&info.ranges).unwrap();
-            tables.push(Arc::new(Table::new(info, slots)));
+            let place = pages.claim(&info.place).unwrap();
+            tables.push(Arc::new(Table::new(info, place)));
         }
         let owners = |tables: &[Arc<Table>]| -> Vec<_> {
-            tables.iter().map(|table| table.owner.0).collect()
+            tables.iter().map(|table| table.owner().0).collect()
         };
         assert!(possible.contains(&owners(&tables)));
         for table in &tables {
-            check_lookups(&disk, table, &contents[&table.owner.0]);
+            check_lookups(&disk, table, &contents[&table.owner().0]);
         }
 
         // Removed tables that someone is still reading.
@@ -488,7 +483,7 @@ fn use_slots(seed: u64) -> [usize; 5] {
                 });
                 match build(&pages, &objects) {
                     Ok(table) => {
-                        contents.insert(table.owner.0, objects);
+                        contents.insert(table.owner().0, objects);
                         changes.push(Change::AddTable(table.info(0, Bound::START)));
                         next.push(table);
                     }
@@ -501,16 +496,16 @@ fn use_slots(seed: u64) -> [usize; 5] {
             }
             if !tables.is_empty() && random.chance(60) {
                 let old = next.remove(random.below(tables.len()));
-                changes.push(Change::RemoveTable(old.owner));
+                changes.push(Change::RemoveTable(old.owner()));
             }
             let adds = matches!(changes.first(), Some(Change::AddTable(_)));
             match manifest.change(&changes) {
                 Ok(()) => {
                     possible = vec![owners(&next)];
                     let old = std::mem::replace(&mut tables, next);
-                    added += usize::from(adds);
+                    added += u64::from(adds);
                     for old in old {
-                        if !owners(&tables).contains(&old.owner.0) {
+                        if !owners(&tables).contains(&old.owner().0) {
                             removed += 1;
                             if random.chance(50) {
                                 reading.push(old);
@@ -530,12 +525,15 @@ fn use_slots(seed: u64) -> [usize; 5] {
             if !reading.is_empty() && random.chance(40) {
                 // Whatever was written since, it is still the same.
                 let table = reading.swap_remove(random.below(reading.len()));
-                check_lookups(&disk, &table, &contents[&table.owner.0]);
+                check_lookups(&disk, &table, &contents[&table.owner().0]);
             }
-            let used: u32 = tables.iter().chain(&reading).map(|t| t.slots.count()).sum();
-            let slots = pages.slots();
-            assert_eq!(slots.total() - slots.free(), 1 + used, "seed {seed}");
-            largest = largest.max(slots.total());
+            let sizes = tables
+                .iter()
+                .chain(&reading)
+                .map(|table| table.place.size());
+            let used: u64 = sizes.map(slots_for).sum();
+            assert_eq!(slots_in_use(&pages), used, "seed {seed}");
+            largest = largest.max(pages.sizes().0 / SLOT);
         }
         crashes += 1;
         disk = if disk.power_is_off() || random.chance(50) {
@@ -544,5 +542,5 @@ fn use_slots(seed: u64) -> [usize; 5] {
             disk.after_kill()
         };
     }
-    [added, removed, failed, crashes, largest as usize]
+    [added, removed, failed, crashes, largest]
 }

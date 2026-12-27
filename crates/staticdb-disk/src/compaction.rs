@@ -22,8 +22,8 @@ use std::thread::{self, ScopedJoinHandle};
 
 use crate::levels::{Part, Tables, with_ends};
 use crate::manifest::Change;
-use crate::table::{Builder, Cursor, Kind, Unflushed};
-use staticdb_files::{PageFile, Pages, SLOT_BLOCKS, WriteError};
+use crate::table::{BLOCK, Builder, Cursor, Kind, UnflushedTable};
+use staticdb_files::{PageFile, Pages, WriteError, room_for};
 use staticdb_types::{Bound, CommitNo, Error, KeyHash, KeyHasher, Ranges, Territory};
 
 /// When and how much to merge. All sizes are in blocks.
@@ -55,11 +55,12 @@ impl Limits {
 }
 
 impl Limits {
-    /// About the most slots that one step takes before it gives others back.
-    pub const fn most_room(&self) -> u32 {
+    /// About the most bytes of the page file that one step takes before it gives others back.
+    pub const fn most_room(&self) -> u64 {
         let blocks = self.new_together + self.step;
-        // The last slot of each table is only partly used.
-        (blocks + self.table).div_ceil(SLOT_BLOCKS) + blocks / self.table
+        let data = (blocks + self.table) as u64 * BLOCK as u64;
+        // The end of each table takes more room than it needs.
+        room_for(data) + (blocks / self.table) as u64 * room_for(1)
     }
 }
 
@@ -557,7 +558,7 @@ impl Step {
         }
 
         let (starts, tables): (Vec<_>, Vec<_>) = finished.into_iter().unzip();
-        let tables = Unflushed::flush(tables, pages).map_err(Failure::Write)?;
+        let tables = UnflushedTable::flush(tables, pages).map_err(Failure::Write)?;
         let parts = starts.into_iter().zip(tables).map(|(start, table)| Part {
             table: Arc::new(table),
             start,
@@ -751,7 +752,7 @@ impl Step {
     }
 }
 
-type Finished = Vec<(Bound, Unflushed)>;
+type Finished = Vec<(Bound, UnflushedTable)>;
 
 /// Merges each slice on a thread of its own, and gives all new tables in order.
 fn on_threads(

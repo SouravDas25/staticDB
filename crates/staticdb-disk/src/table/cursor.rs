@@ -3,14 +3,14 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use super::{Entry, ObjectHead, Objects, PIECE, Table};
+use super::{Entry, OBJECTS, ObjectHead, Objects, Table};
 use staticdb_files::PageFile;
 use staticdb_types::{Bound, CommitNo, Error, HashedKey, KeyHash, KeyHasher};
 
 /// How many blocks are read at once: 256 KiB.
 const AHEAD: u32 = 64;
 /// How many bytes that were used already are kept until they are dropped.
-const KEPT: usize = AHEAD as usize * PIECE;
+const KEPT: usize = AHEAD as usize * OBJECTS;
 
 /// A place in a table. It always stands on an object, whose key and value are in memory.
 pub struct Cursor {
@@ -83,13 +83,13 @@ impl Cursor {
         hasher: &KeyHasher,
         file: &mut PageFile,
     ) -> Result<Option<Now>, Error> {
-        let used = objects.at.min(objects.bytes.len()) / PIECE;
-        if used * PIECE >= KEPT {
-            objects.bytes.drain(..used * PIECE);
-            objects.at -= used * PIECE;
+        let used = objects.at.min(objects.bytes.len()) / OBJECTS;
+        if used * OBJECTS >= KEPT {
+            objects.bytes.drain(..used * OBJECTS);
+            objects.at -= used * OBJECTS;
             objects.first_block += u32::try_from(used).expect("tables have fewer blocks");
         }
-        let position = u64::from(objects.first_block) * PIECE as u64 + objects.at as u64;
+        let position = u64::from(objects.first_block) * OBJECTS as u64 + objects.at as u64;
         if position == objects.head.objects_size {
             return Ok(None);
         }

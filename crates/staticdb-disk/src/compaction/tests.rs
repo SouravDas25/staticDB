@@ -6,7 +6,8 @@ use super::*;
 use crate::stored::Stored;
 use crate::table::{Entry, Heads};
 use staticdb_files::fake::FakeDisk;
-use staticdb_files::{OwnerId, PAGES, SLOT};
+use staticdb_files::testing::{self, SLOT, slots_for};
+use staticdb_files::{OwnerId, PAGES};
 use staticdb_types::testing::Random;
 use staticdb_types::{DataType, HashRange, HashedKey, KeyHash};
 
@@ -45,7 +46,7 @@ impl Bench {
         let disk = FakeDisk::new(1);
         Pages::create(&disk, 1).unwrap();
         Self {
-            pages: Pages::open(Arc::new(disk.clone()), 1, 16).unwrap(),
+            pages: Pages::open(Arc::new(disk.clone()), 1, 16 * SLOT).unwrap(),
             disk,
             hasher: KeyHasher::new([3; 16]),
             limits,
@@ -111,7 +112,7 @@ impl Bench {
             builder.add(&key, *commit_no, entry).unwrap();
         }
         let table = vec![builder.finish().unwrap()];
-        let table = Unflushed::flush(table, &self.pages).unwrap().remove(0);
+        let table = UnflushedTable::flush(table, &self.pages).unwrap().remove(0);
         self.tables.new.push(Part {
             table: Arc::new(table),
             start: Bound::START,
@@ -312,13 +313,12 @@ impl Bench {
 
     /// Every slot that is in use belongs to a table.
     fn check_slots(&self) {
-        let slots = self.parts().map(|(part, _)| part.table.blocks());
-        let slots = slots.map(|blocks| blocks.div_ceil(16));
-        assert_eq!(self.slots_in_use(), slots.sum::<u32>());
+        let slots = self.parts().map(|(part, _)| part.table.place().size());
+        assert_eq!(self.slots_in_use(), slots.map(slots_for).sum::<u64>());
     }
 
-    fn slots_in_use(&self) -> u32 {
-        self.pages.slots().total() - self.pages.slots().free() - 1
+    fn slots_in_use(&self) -> u64 {
+        testing::slots_in_use(&self.pages)
     }
 
     /// How many objects are in all tables together, older versions and deletes included.
@@ -490,8 +490,7 @@ fn a_key_group_can_be_larger_than_a_table() {
 impl Bench {
     /// Flips a byte in the first block of this table.
     fn damage(&self, part: &Part) {
-        let info = part.table.info(1, Bound::START);
-        let position = info.ranges[0].first as usize * SLOT;
+        let position = usize::try_from(testing::position(part.table.place(), 0)).unwrap();
         let mut bytes = self.disk.read(PAGES);
         bytes[position + 1000] ^= 1;
         self.disk.overwrite(PAGES, &bytes);

@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use crate::changes::Changes;
 use crate::compaction::Limits;
-use crate::large::Large;
 use crate::levels::Part;
 use crate::space::Reserve;
 use crate::stored::Stored;
-use staticdb_files::{Disk, PageFile};
+use staticdb_files::testing::SLOT;
+use staticdb_files::{Disk, PageFile, Place};
 use staticdb_types::{CommitNo, Error, HashRange, Object};
 
 use crate::table::Cursor;
@@ -32,7 +32,7 @@ pub const STORE: &str = "STORE";
 pub const SMALL: Settings = Settings {
     memory_table: 6000,
     heads: 1500,
-    growth: 4,
+    growth: 4 * SLOT,
     manifest: 300,
     merging: Limits {
         new_tables: 3,
@@ -187,9 +187,9 @@ pub fn read(value: Value, file: &mut PageFile) -> Object {
     }
 }
 
-pub fn read_large(large: &Large, file: &mut PageFile) -> Vec<u8> {
+pub fn read_large(large: &Place, file: &mut PageFile) -> Vec<u8> {
     let mut bytes = Vec::new();
-    large.read(file, 0, usize::MAX, &mut bytes).unwrap();
+    file.read_into(large, 0, usize::MAX, &mut bytes).unwrap();
     bytes
 }
 

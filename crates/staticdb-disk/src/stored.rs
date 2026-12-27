@@ -1,11 +1,11 @@
 //! What a store keeps for a key.
 
-use staticdb_files::{BLOCK_DATA, OwnerId};
+use staticdb_files::{OwnerId, PIECE};
 use staticdb_types::{DataType, Object};
 
 /// Values up to this size are saved in sorted tables, next to their key. It is also how
-/// much of a large value is read or written at once: 64 blocks, or nearly 256 KiB.
-pub const MOST_SMALL: usize = 64 * BLOCK_DATA;
+/// much of a large value is read or written at once: 64 pieces, or nearly 256 KiB.
+pub const MOST_SMALL: usize = 64 * PIECE;
 
 /// What is saved for a key.
 #[derive(Debug, Clone, PartialEq, Eq)]

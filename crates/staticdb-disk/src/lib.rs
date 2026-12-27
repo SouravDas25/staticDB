@@ -39,7 +39,7 @@ mod wal;
 mod worker;
 
 pub use changes::{Changes, Upload};
-pub use queue::Place;
+pub use queue::QueuePlace;
 pub use space::Fill;
 pub use store::{Found, Opening, Settings, Store as OpenStore, Ticket, create};
 pub use stream::{STREAM_MEMORY, ValueStream};
