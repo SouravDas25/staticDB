@@ -258,6 +258,30 @@ Only the first kind exists today. Everything else comes from the SSD, or from th
 operating system. That one saves reading from the SSD, but the block still has to be fetched, checked
 and searched each time.
 
+### Two saves at the same time
+
+If two programs read an object, change it and save it, the second save would replace the first one
+without anyone noticing. So a save can say which version of the object it is based on:
+
+```rust
+let (order, version) = orders.get_with_version("user1", "order-17").await?;
+// ... change the order ...
+orders.replace(&order, version).await?;   // error `Changed` if somebody saved it since
+```
+
+- After `Changed`, the program reads the object again, makes its change again, and saves it again.
+- **The version is the number of the commit** that saved the object last. Tables have it for every
+  object already, so this takes no more room.
+- The same check can ask that an object does not exist yet. A deleted object counts as one that does
+  not exist.
+- A commit can check several objects of its partition key. If one check fails, nothing is saved.
+- The disk checks right before it writes the commit to the WAL, in the order of the commits. A commit
+  also sees the ones that are flushed together with it. If one of those fails, so does this one.
+- When a partition moves, its objects keep their versions, and the new disk goes on with higher commit
+  numbers than both disks had. So the same key never gets the same version twice.
+- A plain `put` checks nothing. It is for programs that do not read the object first.
+- Over HTTP, this is what `ETag` and `If-Match` are for.
+
 ### What a disk saves
 
 Its files stay as they are: WAL, manifest, and `pages.dat` with its sorted tables and slots. Objects are
@@ -345,7 +369,8 @@ Files get a new format version, and older stores cannot be opened.
 
 1. The crates get their new names and borders. Nothing else changes in this step.
 2. Collections and addresses of three parts.
-3. The table of partitions instead of ranges, and one partition key for each commit.
+3. The table of partitions instead of ranges, and one partition key for each commit. A commit can then
+   also check versions.
 4. Moving partitions, and then joint commits are removed.
 5. The crash tests for all of it, with a crash at every step of a move.
 6. The memory of a disk as one map with a size limit, instead of only the newest objects.
