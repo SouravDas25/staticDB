@@ -1,24 +1,19 @@
 //! The entries of the WAL: commits, and notes about joint commits. The layouts are described
 //! under "File formats" in the design document.
 
-use crate::changes::{Change, Changes};
+use crate::changes::{Change, Changes, MAX_CHANGES};
 use crate::handover::{Handover, HandoverInfo};
 use crate::stored::{Pointer, Stored};
 use staticdb_disk::{Group, OwnerId, SlotRange, read_ranges, write_ranges};
 use staticdb_joint::{JointHead, Settled, read_joint_no, write_joint_no};
 use staticdb_types::{CommitNo, DataType, Input, Object, Problem};
 
-/// The most that the changes of one commit can take.
-pub const MAX_CHANGES: usize = 64 << 20;
 /// The most that the entries of one group can take. One commit always fits.
 pub const MAX_ENTRIES: usize = MAX_CHANGES + MOST_ENTRY_HEAD;
 
 const ENTRY_HEAD: usize = 16;
 /// What a part of a joint commit over 1000 stores takes on top of its changes.
 pub const MOST_ENTRY_HEAD: usize = ENTRY_HEAD + 20 + 4 * 1000;
-pub const CHANGE_HEAD: usize = 8;
-/// The owner number and size of a large value, in front of its slot ranges.
-pub const POINTER_HEAD: usize = 16;
 
 const COMMIT: u8 = 1;
 const JOINT_PART: u8 = 2;

@@ -148,7 +148,7 @@ take a range again before that, so old values can never come back. A damaged tab
 unless it is completely outside. The ranges that it can have data from then stay on the list.
 
 **When data moves.** The fill level of a store is the space it uses, as a share of its limit. If the
-levels of two SSDs are more than 10 points apart, data moves from the fuller to the emptier one until
+levels of two SSDs are more than 5 points apart, data moves from the fuller to the emptier one until
 they are about equal. Every part of the hash range counts as if it had some data already, together
 10% of all limits, so a new SSD gets its share of the keys even while there is little data. A store
 never gets so much that it would reach its warning level. In between, the mover rests as long as it

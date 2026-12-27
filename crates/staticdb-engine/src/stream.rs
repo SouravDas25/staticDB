@@ -44,7 +44,7 @@ pub fn no_answer(_: oneshot::error::RecvError) -> Error {
 }
 
 /// A value that is read bit by bit. Made with
-/// [`Database::get_stream`](crate::Database::get_stream).
+/// `Database::get_stream`.
 ///
 /// It gives the value as it was when it was opened, even if it is replaced or deleted
 /// meanwhile. Until it is dropped, the value keeps its place on the disk.

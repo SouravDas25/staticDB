@@ -10,16 +10,15 @@ use std::io;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
+use crate::options::Options;
+use crate::problems::{VALUE_TOO_LARGE, no_answer, wrong};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
-use crate::database::Options;
 use crate::members::{self, StoreFile};
 use crate::opening::Opened;
 use staticdb_engine::{Changes, Place, STREAM_MEMORY, Store, Ticket};
 use staticdb_joint::{JointHead, JointNo, Reply, Then};
 use staticdb_types::{Error, HashRange, KeyHash, KeyHasher, Territory, check_key};
-
-pub(crate) const VALUE_TOO_LARGE: Error = Error::TooLarge("the value is too large");
 
 /// What everybody shares who works for the database.
 pub(crate) struct Router {
@@ -122,34 +121,6 @@ impl Map {
         self.ranges
             .retain(|_, store| last.replace(*store) != Some(*store));
         self.version += 1;
-    }
-}
-
-pub(crate) fn wrong(problem: &'static str) -> Error {
-    Error::damaged("MANIFEST", 0, problem)
-}
-
-/// The error if a thread was gone before it gave an answer. What it should have saved may be
-/// there or not.
-pub(crate) fn no_answer() -> Error {
-    Error::ResultUnknown(Arc::new(io::Error::other(
-        "a thread of the database stopped",
-    )))
-}
-
-/// Says in which folder or store something was damaged.
-pub(crate) fn name(error: Error, place: &str) -> Error {
-    match error {
-        Error::Damaged {
-            file,
-            position,
-            problem,
-        } => Error::Damaged {
-            file: format!("{place}/{file}"),
-            position,
-            problem,
-        },
-        error => error,
     }
 }
 
@@ -468,10 +439,6 @@ enum Started {
     Closed(Vec<Part>),
     /// The map has changed since the commit was split.
     Moved(Vec<Part>),
-}
-
-pub(crate) fn in_store(error: Error, store_no: u32) -> Error {
-    name(error, &format!("store {store_no}"))
 }
 
 #[cfg(test)]

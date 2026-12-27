@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::{Doubt, Extra, FullTable, Layers, Listed, Move, Recent, Settings, Shared, Store, lock};
+use super::Settings;
+use super::commits::Store;
+use super::layers::{Doubt, Extra, FullTable, Layers, Listed, Move, Recent};
+use super::shared::{Shared, lock};
 use crate::entries::{Commit, Entry};
 use crate::handover::HandoverInfo;
 use crate::large::{Large, LargeInfo, LargeValues};

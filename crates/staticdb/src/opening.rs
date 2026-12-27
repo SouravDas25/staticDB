@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::members::{self, Member, Place, StoreFile};
-use crate::router::{in_store, name, wrong};
+use crate::problems::{in_store, name, wrong};
 use staticdb_disk::Disk;
 use staticdb_engine::{OpenStore, Opening, Recovery, Settings};
 use staticdb_joint::{Lost, settle};

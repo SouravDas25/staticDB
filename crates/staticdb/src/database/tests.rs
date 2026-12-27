@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::opening::OpenDisk;
+use crate::options::Pace;
 use staticdb_disk::Disk;
 use staticdb_disk::fake::{FakeDisk, Fault};
 use staticdb_engine::testing::{NO_LIMIT, SMALL};

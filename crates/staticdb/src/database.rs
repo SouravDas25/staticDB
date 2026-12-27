@@ -6,16 +6,18 @@
 pub(crate) mod tests;
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 
+use crate::options::{Folder, Options, Settings};
+use crate::problems::{VALUE_TOO_LARGE, in_store, no_answer};
 use tokio::io::AsyncRead;
 use tokio::sync::oneshot;
 
-use crate::mover::{Mover, Pace};
+use crate::mover::Mover;
 use crate::opening::{Source, open_stores};
-use crate::router::{Router, VALUE_TOO_LARGE, in_store, no_answer};
+use crate::router::Router;
 use staticdb_disk::RealDisk;
 use staticdb_engine::{Changes, Found, Recovery, Status, Upload, ValueStream};
 use staticdb_types::{Error, Object};
@@ -45,75 +47,6 @@ pub struct Database {
     /// It uses the router, so it has to stop first.
     mover: Option<Mover>,
     router: Arc<Router>,
-}
-
-/// A folder for a part of the database. Several of them are only useful on different SSDs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Folder {
-    /// Where it is. It is made if it does not exist.
-    pub path: PathBuf,
-    /// How many bytes the store in it may take, at least 4 GiB. It covers everything that the
-    /// store writes. Without a limit, it is 80% of the disk. New values are refused some
-    /// way before the limit is reached, usually at 90% of it.
-    pub limit: Option<u64>,
-}
-
-impl Folder {
-    /// A folder that may take 80% of its disk.
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            limit: None,
-        }
-    }
-
-    /// A folder that may take this many bytes.
-    pub fn with_limit(path: impl Into<PathBuf>, limit: u64) -> Self {
-        Self {
-            path: path.into(),
-            limit: Some(limit),
-        }
-    }
-}
-
-/// How a database is opened.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct Options {
-    /// The largest value that is accepted, 1 GiB by default. Larger ones that are there
-    /// already can still be read.
-    pub largest_value: u64,
-    /// How much memory all uploads, and all downloads of large values, can take together,
-    /// 256 MiB by default. Each one takes half a MiB. If there is too little, new ones wait.
-    pub stream_memory: usize,
-    /// Open the database although some of its folders are missing. Everything that only they
-    /// could tell gives [`Error::Unavailable`].
-    pub without_missing: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            largest_value: 1 << 30,
-            stream_memory: 256 << 20,
-            without_missing: false,
-        }
-    }
-}
-
-/// What tests make small.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Settings {
-    pub engine: staticdb_engine::Settings,
-    pub moving: Pace,
-}
-
-impl Settings {
-    pub const NORMAL: Self = Self {
-        engine: staticdb_engine::Settings::NORMAL,
-        moving: Pace::NORMAL,
-    };
 }
 
 impl Database {

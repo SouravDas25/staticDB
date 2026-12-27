@@ -16,9 +16,12 @@ mod database;
 mod members;
 mod mover;
 mod opening;
+mod options;
+mod problems;
 mod router;
 
-pub use database::{Database, Folder, Options};
+pub use database::Database;
+pub use options::{Folder, Options};
 pub use staticdb_engine::{Changes, Fill, Recovery, Status, Upload, ValueStream};
 pub use staticdb_types::{DataType, Error, Label, Object};
 

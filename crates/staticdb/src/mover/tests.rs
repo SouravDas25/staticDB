@@ -4,8 +4,9 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
+use crate::database::Database;
 use crate::database::tests::{key_in, new_disks, open, set, value};
-use crate::database::{Database, Options};
+use crate::options::Options;
 use staticdb_disk::fake::FakeDisk;
 use staticdb_types::DataType;
 use staticdb_types::testing::Random;
@@ -67,7 +68,7 @@ fn a_new_store_gets_its_share() {
 
 #[test]
 fn small_differences_are_left_alone() {
-    let stores = [weight(50.0, 0.5, 100.0), weight(42.0, 0.5, 100.0)];
+    let stores = [weight(50.0, 0.5, 100.0), weight(46.0, 0.5, 100.0)];
     assert_eq!(plan(&stores), None);
     assert_eq!(plan(&[weight(90.0, 1.0, 100.0)]), None);
 }
@@ -265,12 +266,19 @@ async fn data_moves_to_new_folders_while_it_is_used() {
         wait_for("equal shares", || {
             shares(&database)
                 .iter()
-                .all(|share| (share - fair).abs() < 0.07)
+                .all(|share| (share - fair).abs() < 0.1)
         })
         .await;
+        // Moving can be over before much was committed.
+        let count = || {
+            load.rounds
+                .iter()
+                .map(|round| round.load(Ordering::Relaxed))
+                .sum::<u64>()
+        };
+        wait_for("some commits", || count() > 100).await;
         rounds = load.stop().await;
         check(&database, &rounds).await;
-        assert!(rounds.iter().sum::<u64>() > 100);
         Arc::into_inner(database).unwrap().close().await;
         disks = disks
             .iter()

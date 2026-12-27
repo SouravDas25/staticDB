@@ -13,37 +13,19 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::options::Pace;
+use crate::problems::no_answer;
 use tokio::sync::oneshot;
 
-use crate::router::{Router, no_answer};
+use crate::router::Router;
 use staticdb_engine::{Changes, Status, Store, Transfer};
 use staticdb_types::{Error, HashRange, KeyHash, Ranges, Territory};
-
-/// Sizes that tests make small.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Pace {
-    /// About how many bytes one step moves, without large values. Meanwhile, commits to these
-    /// keys wait.
-    pub step: u64,
-    /// One step takes no more large values once it has this many bytes of them.
-    pub large_step: u64,
-    /// How often the mover looks whether something has to move.
-    pub check: Duration,
-}
-
-impl Pace {
-    pub const NORMAL: Self = Self {
-        step: 64 << 20,
-        large_step: 1 << 30,
-        check: Duration::from_secs(5),
-    };
-}
 
 /// All hashes together count as if they had this share of all limits as data already. So a new
 /// SSD gets its share of the keys even while there is little data.
 const ASSUMED: f64 = 0.1;
 /// Data moves once the fill levels of two stores are this far apart.
-const APART: f64 = 0.1;
+const APART: f64 = 0.05;
 /// No store gets so much that it would be fuller than this.
 const MOST: f64 = 0.75;
 /// With this many tables that are not merged, a store gets nothing more for now.

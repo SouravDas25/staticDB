@@ -1,17 +1,32 @@
 //! Crash, damage and random tests. They all run on the test disk, on one thread, and
 //! print a seed or step that repeats a failure exactly.
 
-use std::collections::BTreeMap;
-
+use super::commits::*;
+use super::shared::*;
 use super::testing::*;
 use super::*;
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::changes::{Change as KeyChange, Changes};
+use crate::compaction::Limits;
+use crate::handover::{Handover, Taken};
+use crate::large::{Large, Uploading};
+use crate::manifest::MANIFEST;
+use crate::stored::Stored;
+use crate::table::{Builder, Entry, Unflushed};
+use crate::wal;
+use staticdb_disk::Disk;
+use staticdb_joint::{Joint, JointHead, JointNo};
+use staticdb_types::{CommitNo, DataType, Error, HashRange, KeyHash, Object, Ranges};
+
 use crate::entries::write_commits;
 use crate::table::TableInfo;
 use crate::wal::Recovery;
 use staticdb_disk::fake::{FakeDisk, Fault};
 use staticdb_disk::{GROUP_HEAD, HEADER, write_group};
-use staticdb_joint::{Joint, JointHead};
-use staticdb_types::DataType;
 use staticdb_types::testing::Random;
 
 const FIRST_WAL: &str = "wal/000001.wal";

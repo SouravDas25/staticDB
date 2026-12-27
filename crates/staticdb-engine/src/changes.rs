@@ -3,15 +3,21 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::entries::{CHANGE_HEAD, MAX_CHANGES, POINTER_HEAD};
 use crate::handover::Handover;
 use crate::large::Large;
 use crate::stored::{MOST_SMALL, Pointer, Stored};
 use staticdb_disk::RANGE;
 use staticdb_types::{DataType, Error, Object, check_key};
 
+/// The most that the changes of one commit can take.
+pub const MAX_CHANGES: usize = 64 << 20;
+/// What comes before the key of each change.
+pub const CHANGE_HEAD: usize = 8;
+/// The owner number and size of a large value, in front of its slot ranges.
+pub const POINTER_HEAD: usize = 16;
+
 /// A value that was uploaded, but does not belong to a key yet. A large one is on the disk
-/// already. Made with [`Database::upload`](crate::Database::upload), and used with
+/// already. Made with `Database::upload`, and used with
 /// [`Changes::set_uploaded`].
 ///
 /// If it is dropped without being committed, its space is free again.
@@ -82,7 +88,7 @@ impl Changes {
     /// Adds or replaces a value.
     ///
     /// Values over 256 KiB are written to the disk on their own before the commit. If they
-    /// do not fit in memory, use [`Database::upload`](crate::Database::upload) instead.
+    /// do not fit in memory, use `Database::upload` instead.
     ///
     /// # Errors
     ///
