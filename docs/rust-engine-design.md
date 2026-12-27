@@ -338,7 +338,7 @@ file, WAL and manifest. The space is not taken up front.
 | Below 80% | Normal |
 | 80%, warning | Metrics show a warning. Later, shards start moving to SSDs with more room |
 | 90%, full | New and replaced values are refused. Reads, deletes, compaction and moving shards away still work |
-| 100% | Never passed |
+| 100% | Never passed, unless the limit was lowered |
 
 "Used" counts slots in use or reserved, plus the WAL and manifest. Free slots inside the page file
 do not count, because they can be reused.
@@ -350,8 +350,9 @@ and manifest. A small store is therefore full before 90%: with a limit of 4 GiB,
 the warning comes at about 2.2 GiB. If even the reserve runs out, the store only accepts reads.
 
 **Making room.** Deleting a large value frees its space at once. Smaller ones are freed by
-compaction, which works harder in a full store: it also merges when the deletes would free only 2%
-of the data, and saves the memory table early for that. `compact` frees everything.
+compaction, which works harder in a full store: it also merges when that would free only 2% of the
+data, and saves the memory table early for that. It does the same after an upload was refused.
+`compact` frees everything.
 
 **Replacing needs room too.** Data in use is never overwritten, so replacing a 1 GB value needs
 1 GB free for a moment. On a full store, delete it first.
@@ -364,8 +365,9 @@ written a table, and before each upload. It counts as full while less than the r
 free slots included. Space the file has already grown into is safe: growing a file reserves the
 space at once, on Linux with `fallocate`.
 
-**Changing the limit.** It can be raised at any time. If it is lowered below what is used, the
-store counts as full until enough is deleted or moved away.
+**Changing the limit.** It can be raised at any time. If it is lowered below what is
+used, the store counts as full until enough is deleted or moved away. Until then, it may take up to
+1 GiB more than it uses, because not even deletes could be saved without some room.
 
 **Metrics**, per store: limit, used and free space, warning and full state, refused writes, large
 values, tables that wait to be merged, how often commits were saved and how long that took, and
@@ -453,17 +455,21 @@ memory → new tables      up to 20, any of them can hold any key
   forgotten once it reaches the deepest level.
 - **Small steps.** A step handles one range of keys and rewrites about 256 MiB of the deeper level.
   What was moved no longer counts in the table it came from: the manifest records from which key on
-  the table still counts. All steps together never need more than about 800 MiB of free space,
-  however large the store is.
+  the table still counts. Tables of the deeper level without anything new in their range stay as
+  they are. All steps together never need more than about 800 MiB of free space, however large the
+  store is.
 - **Threads.** A step is cut into up to 4 ranges, which are merged at the same time. Then there is
   one flush, and one manifest change makes all of it count.
 - **Falling behind.** With more than 8 new tables, commits are slowed down, more with each table.
   With 20, saving memory tables waits, and commits wait with it.
-- **Failures.** A step that fails changes nothing and is tried again later. A table with a damaged
-  block is left as it is, and merging goes on without it.
+- **Failures.** A step that fails changes nothing and is tried again later. A table with a
+  damaged block is left as it is, and merging goes on around it. New tables then go to the level
+  above it. If the damaged table is itself a new one, everything newer stays above it, so old
+  values can take up to as much space again.
 
-It runs by itself; the `compact` command forces a full pass, after which no old data is left,
-except where a table is damaged.
+It runs by itself. The `compact` command forces a full pass, after which no old data from before it
+is left, except where a table is damaged. New commits go on meanwhile and do not keep it from
+ending.
 
 **Threads.** Waiting is async, and disk work runs on ordinary threads. See
 [Tokio and threads](#tokio-and-threads). All disk and clock access goes through a small
@@ -652,7 +658,7 @@ change, so for example a finished compaction happens entirely or not at all. Its
 
 | Kind | The rest |
 |---|---|
-| `1` Table added | Owner number (8), number of blocks (4), of keys (4) and of deletes among them (4), level (1), reserved (1), start, slot ranges in order: first slot (4) and count (4) |
+| `1` Table added | Owner number (8), number of blocks (4), of keys (4) and of deletes among them (4), lowest commit number (8), level (1), reserved (1), start, slot ranges in order: first slot (4) and count (4) |
 | `2` Table removed | Owner number (8) |
 | `3` WAL start | Number of the first WAL file that is still needed (8), number of its first group (8) |
 | `4` Shard | Shard number (8), last commit number in sorted tables (8) |
