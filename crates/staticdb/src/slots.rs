@@ -26,6 +26,8 @@ struct Map {
     free: u32,
     /// All slots before this one are used.
     lowest: u32,
+    /// No slots are given out any more.
+    is_closed: bool,
 }
 
 impl SlotMap {
@@ -36,6 +38,7 @@ impl SlotMap {
             total,
             free: total,
             lowest: 0,
+            is_closed: false,
         })))
     }
 
@@ -44,11 +47,21 @@ impl SlotMap {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Gives out no more slots. After a failure, nobody knows which ones the disk says are
+    /// in use, so none may be written to again.
+    pub fn close(&self) {
+        self.map().is_closed = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.map().is_closed
+    }
+
     /// Takes free slots, or gives `None` if there are too few. It prefers the first row
     /// that is long enough, and otherwise takes the first ones, wherever they are.
     pub fn take(&self, count: u32) -> Option<Slots> {
         let mut map = self.map();
-        if map.free < count {
+        if map.free < count || map.is_closed {
             return None;
         }
         map.lowest = map.find(map.lowest, false);

@@ -3,9 +3,11 @@
 //! So far this is one store on one disk. See `docs/rust-engine-design.md` for the design
 //! and the order of work.
 
+mod compaction;
 mod disk;
 mod error;
 mod format;
+mod levels;
 mod log;
 mod manifest;
 mod memtable;

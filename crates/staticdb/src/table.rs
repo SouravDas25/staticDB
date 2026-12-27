@@ -4,13 +4,14 @@
 //! the data types and the filter, and then one block that says how long each part is.
 
 mod build;
+mod cursor;
 mod filter;
 mod heads;
 mod index;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::error::Error;
@@ -18,10 +19,11 @@ use crate::format::{Input, MAX_KEY, Problem};
 use crate::manifest::TableInfo;
 use crate::object::{CommitNo, DataType, Object};
 use crate::pages::{BLOCK_DATA, OwnerId, PAGES, Reader};
-use crate::shard::HashedKey;
+use crate::shard::{Bound, HashedKey};
 use crate::slots::Slots;
 
-pub(crate) use build::Builder;
+pub(crate) use build::{Builder, Unflushed};
+pub(crate) use cursor::Cursor;
 pub(crate) use heads::Heads;
 
 use filter::Filter;
@@ -42,10 +44,15 @@ const DAMAGED_OBJECT: Problem = "an object is damaged";
 pub(crate) struct Table {
     owner: OwnerId,
     blocks: u32,
+    /// How many keys it has, deleted ones included.
+    objects: u32,
+    deletes: u32,
     slots: Slots,
     /// Kept in memory while there is room for it.
     head: RwLock<Option<Arc<Head>>>,
     last_used: AtomicU64,
+    /// A part of it could not be read back, so it has to stay as it is.
+    is_damaged: AtomicBool,
 }
 
 /// Everything in a table except the objects.
@@ -69,21 +76,74 @@ pub(crate) struct Found {
 }
 
 impl Table {
-    pub const fn new(owner: OwnerId, blocks: u32, slots: Slots) -> Self {
+    /// A table that is in the manifest, with the slots that it has there.
+    pub const fn new(info: &TableInfo, slots: Slots) -> Self {
         Self {
-            owner,
-            blocks,
+            owner: info.owner,
+            blocks: info.blocks,
+            objects: info.objects,
+            deletes: info.deletes,
             slots,
             head: RwLock::new(None),
             last_used: AtomicU64::new(0),
+            is_damaged: AtomicBool::new(false),
         }
     }
 
-    pub fn info(&self) -> TableInfo {
+    /// What the manifest needs to know. The place of the table is up to the caller.
+    pub fn info(&self, level: u8, start: Bound) -> TableInfo {
         TableInfo {
             owner: self.owner,
             blocks: self.blocks,
+            objects: self.objects,
+            deletes: self.deletes,
+            level,
+            start,
             ranges: self.slots.ranges().to_vec(),
+        }
+    }
+
+    pub const fn owner(&self) -> OwnerId {
+        self.owner
+    }
+
+    pub const fn blocks(&self) -> u32 {
+        self.blocks
+    }
+
+    /// How many keys it has, deleted ones included.
+    pub const fn objects(&self) -> u32 {
+        self.objects
+    }
+
+    pub const fn deletes(&self) -> u32 {
+        self.deletes
+    }
+
+    pub fn is_damaged(&self) -> bool {
+        self.is_damaged.load(Ordering::Relaxed)
+    }
+
+    /// The lowest commit number in the table.
+    pub fn first_commit(self: &Arc<Self>, reader: &mut Reader) -> Result<CommitNo, Error> {
+        Ok(self.head(reader)?.first_commit)
+    }
+
+    /// The head for something else than a lookup. It is not kept in memory, because tables
+    /// that are read from front to back are often removed right after.
+    fn head(self: &Arc<Self>, reader: &mut Reader) -> Result<Arc<Head>, Error> {
+        if let Some(head) = heads::loaded(self) {
+            return Ok(head);
+        }
+        let head = Head::read(self, reader);
+        head.map(Arc::new)
+            .inspect_err(|error| self.mark_damaged(error))
+    }
+
+    /// Notes that something in it could not be read back.
+    fn mark_damaged(&self, error: &Error) {
+        if matches!(error, Error::Damaged { .. }) {
+            self.is_damaged.store(true, Ordering::Relaxed);
         }
     }
 
@@ -101,32 +161,12 @@ impl Table {
         let Some(block) = head.index.find(key.hash, key.key) else {
             return Ok(None);
         };
-        Objects::from_block(self, &head, reader, block)?.find(key.key)
+        Objects::from_block(Arc::clone(self), head, reader, block, 1)?.find(key.key, reader)
     }
 
     /// Whether the part of the table that is in memory already rules this key out.
     pub fn rules_out(&self, key: &HashedKey<'_>) -> bool {
         heads::loaded(self).is_some_and(|head| !head.filter.may_contain(key.whole))
-    }
-
-    /// Everything in the table, in order.
-    #[cfg(test)]
-    pub fn scan(
-        self: &Arc<Self>,
-        heads: &Heads,
-        reader: &mut Reader,
-    ) -> Result<Vec<(String, Found)>, Error> {
-        let head = heads.get(self, reader)?;
-        let mut objects = Objects::from_block(self, &head, reader, 0)?;
-        let mut all = Vec::new();
-        while objects.at < usize::try_from(head.objects_size).unwrap() {
-            let next = objects.next_head()?;
-            objects.need(next.key_length)?;
-            let key = objects.bytes[objects.at..objects.at + next.key_length].to_vec();
-            objects.at += next.key_length;
-            all.push((String::from_utf8(key).unwrap(), objects.found(&next)?));
-        }
-        Ok(all)
     }
 
     fn damaged(&self, block: u32, problem: Problem) -> Error {
@@ -244,12 +284,13 @@ fn read_labels(input: &mut Input<'_>) -> Result<Vec<DataType>, Problem> {
 }
 
 /// Reads objects one after another, and loads blocks as they are needed.
-struct Objects<'a> {
-    table: &'a Table,
-    head: &'a Head,
-    reader: &'a mut Reader,
+struct Objects {
+    table: Arc<Table>,
+    head: Arc<Head>,
     first_block: u32,
     next_block: u32,
+    /// How many blocks are loaded at once.
+    ahead: u32,
     /// The bytes of the objects in the blocks from `first_block` to `next_block`.
     bytes: Vec<u8>,
     /// Where the next object starts in `bytes`.
@@ -306,50 +347,51 @@ impl ObjectHead {
     }
 }
 
-impl<'a> Objects<'a> {
+impl Objects {
     /// Starts with the first object that starts in this block.
     fn from_block(
-        table: &'a Table,
-        head: &'a Head,
-        reader: &'a mut Reader,
+        table: Arc<Table>,
+        head: Arc<Head>,
+        reader: &mut Reader,
         block: u32,
+        ahead: u32,
     ) -> Result<Self, Error> {
         let mut objects = Self {
             table,
             head,
-            reader,
             first_block: block,
             next_block: block,
+            ahead,
             bytes: Vec::new(),
             at: 0,
         };
-        let start = u16::from_le_bytes(objects.load(1)?);
+        let start = u16::from_le_bytes(objects.load(reader, 1)?);
         objects.at = start.into();
         if objects.at >= objects.bytes.len() {
-            return Err(table.damaged(block, "no object starts in a block"));
+            return Err(objects.table.damaged(block, "no object starts in a block"));
         }
         Ok(objects)
     }
 
-    /// Loads more blocks, and gives the start of the first one.
-    fn load(&mut self, count: u32) -> Result<[u8; START_SIZE], Error> {
-        let (first, end) = (self.next_block, self.next_block.saturating_add(count));
-        if end > self.head.object_blocks {
+    /// Loads at least this many blocks more, and gives the start of the first one.
+    fn load(&mut self, reader: &mut Reader, count: u32) -> Result<[u8; START_SIZE], Error> {
+        let left = self.head.object_blocks - self.next_block;
+        if count > left {
             return Err(self.damaged(DAMAGED_OBJECT));
         }
+        let count = count.max(self.ahead).min(left);
         let mut start = None;
         let ranges = self.table.slots.ranges();
         self.bytes.reserve(count as usize * PIECE);
-        self.reader
-            .read(self.table.owner, ranges, first, count, |data| {
-                let (place, objects) = data.split_at(START_SIZE);
-                start = start.or_else(|| place.try_into().ok());
-                self.bytes.extend_from_slice(objects);
-            })?;
-        self.next_block = end;
-        if end == self.head.object_blocks {
+        reader.read(self.table.owner, ranges, self.next_block, count, |data| {
+            let (place, objects) = data.split_at(START_SIZE);
+            start = start.or_else(|| place.try_into().ok());
+            self.bytes.extend_from_slice(objects);
+        })?;
+        self.next_block += count;
+        if self.next_block == self.head.object_blocks {
             // The rest of the last block is filled up with zeros.
-            let filler = u64::from(end) * PIECE as u64 - self.head.objects_size;
+            let filler = u64::from(self.next_block) * PIECE as u64 - self.head.objects_size;
             let filler = usize::try_from(filler).expect("it is less than a block");
             self.bytes.truncate(self.bytes.len() - filler);
         }
@@ -357,11 +399,11 @@ impl<'a> Objects<'a> {
     }
 
     /// Makes sure that this many bytes after `at` are loaded.
-    fn need(&mut self, count: usize) -> Result<(), Error> {
+    fn need(&mut self, reader: &mut Reader, count: usize) -> Result<(), Error> {
         let missing = (self.at + count).saturating_sub(self.bytes.len());
         if missing > 0 {
             let blocks = u32::try_from(missing.div_ceil(PIECE)).unwrap_or(u32::MAX);
-            self.load(blocks)?;
+            self.load(reader, blocks)?;
             if self.at + count > self.bytes.len() {
                 return Err(self.damaged(DAMAGED_OBJECT));
             }
@@ -370,49 +412,46 @@ impl<'a> Objects<'a> {
     }
 
     /// Reads the numbers in front of the next object, and moves on to its key.
-    fn next_head(&mut self) -> Result<ObjectHead, Error> {
+    fn next_head(&mut self, reader: &mut Reader) -> Result<ObjectHead, Error> {
         loop {
             // The object before can be longer than what is loaded.
             if let Some(bytes) = self.bytes.get(self.at..) {
                 let mut input = Input(bytes);
-                if let Some(next) = ObjectHead::read(&mut input, self.head) {
+                if let Some(next) = ObjectHead::read(&mut input, &self.head) {
                     let next = next.map_err(|problem| self.damaged(problem))?;
                     self.at = self.bytes.len() - input.0.len();
                     return Ok(next);
                 }
             }
-            self.load(1)?;
+            self.load(reader, 1)?;
         }
     }
 
-    /// Reads the value of this object. `at` has to be behind its key.
-    fn found(&mut self, head: &ObjectHead) -> Result<Found, Error> {
-        self.need(head.value_length)?;
-        let bytes = &self.bytes[self.at..self.at + head.value_length];
-        let object = (head.kind == PUT).then(|| Object {
-            data_type: match head.data_type.checked_sub(1) {
-                None => DataType::Block,
-                Some(label) => self.head.labels[label].clone(),
-            },
-            bytes: bytes.into(),
-        });
-        self.at += head.value_length;
-        Ok(Found {
-            commit_no: head.commit_no,
-            object,
-        })
+    fn data_type(&self, head: &ObjectHead) -> &DataType {
+        match head.data_type.checked_sub(1) {
+            None => &DataType::Block,
+            Some(label) => &self.head.labels[label],
+        }
     }
 
     /// Looks for a key among the objects that start in the first block.
-    fn find(mut self, key: &str) -> Result<Option<Found>, Error> {
+    fn find(mut self, key: &str, reader: &mut Reader) -> Result<Option<Found>, Error> {
         let end = self.bytes.len();
         while self.at < end {
-            let next = self.next_head()?;
+            let next = self.next_head(reader)?;
             if next.key_length == key.len() {
-                self.need(key.len())?;
+                self.need(reader, key.len())?;
                 if self.bytes[self.at..self.at + key.len()] == *key.as_bytes() {
                     self.at += key.len();
-                    return self.found(&next).map(Some);
+                    self.need(reader, next.value_length)?;
+                    let bytes = &self.bytes[self.at..self.at + next.value_length];
+                    return Ok(Some(Found {
+                        commit_no: next.commit_no,
+                        object: (next.kind == PUT).then(|| Object {
+                            data_type: self.data_type(&next).clone(),
+                            bytes: bytes.into(),
+                        }),
+                    }));
                 }
             }
             self.at += next.key_length + next.value_length;

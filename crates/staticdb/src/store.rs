@@ -1,7 +1,8 @@
 //! The logic of a store: opening, recovery, commits and reads.
 //!
 //! New changes are in a memory table. When it is full, a new one is started, and the full
-//! one is saved as a sorted table. A read looks through all of them, newest first.
+//! one is saved as a sorted table. Sorted tables are merged into levels in the background.
+//! A read looks through all of them, newest first.
 //!
 //! This is plain code without threads or queues, so tests can run it step by step.
 //! See `worker` for the part that programs use.
@@ -11,18 +12,20 @@ mod tests;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use crate::compaction::{self, Failure, Limits};
 use crate::disk::{Disk, Lock, WriteError, create_complete, delete_unfinished, random};
 use crate::error::Error;
 use crate::format::StoreFile;
+use crate::levels::{Part, Tables};
 use crate::log::SaveError;
 use crate::manifest::{Change, MANIFEST, Manifest};
 use crate::memtable::Memtable;
 use crate::object::{Changes, CommitNo, Object};
 use crate::pages::{Pages, Reader};
-use crate::shard::{HashedKey, KeyHash, KeyHasher, ONLY_SHARD};
-use crate::table::{Builder, Heads, Table};
+use crate::shard::{Bound, HashedKey, KeyHash, KeyHasher, ONLY_SHARD};
+use crate::table::{Builder, Heads, Table, Unflushed};
 use crate::wal::{self, Recovery, Replay, Wal, WalStart};
 
 const STORE: &str = "STORE";
@@ -31,6 +34,10 @@ const LOCK: &str = "LOCK";
 const STORE_NO: u32 = 1;
 /// How many full memory tables can wait until they are saved. Then commits wait too.
 const MOST_WAITING: usize = 1;
+/// With more new tables than this, commits are slowed down, so that merging can keep up.
+const MANY_NEW_TABLES: usize = 8;
+/// With this many new tables, full memory tables wait until some are merged.
+const MOST_NEW_TABLES: usize = 20;
 
 /// Sizes that tests make small.
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +50,8 @@ pub(crate) struct Settings {
     pub growth: u32,
     /// A manifest smaller than this is not written again.
     pub manifest: u64,
+    /// When and how much to merge.
+    pub merging: Limits,
 }
 
 impl Settings {
@@ -51,6 +60,7 @@ impl Settings {
         heads: 512 << 20,
         growth: 1 << 10, // 64 MiB
         manifest: 1 << 20,
+        merging: Limits::NORMAL,
     };
 }
 
@@ -66,8 +76,15 @@ pub(crate) struct Shared {
     pages: Pages,
     heads: Heads,
     manifest: Mutex<Manifest>,
+    /// Held while a memory table is saved. The manifest is free until the end of it.
+    saving: Mutex<()>,
+    /// The same for merging tables.
+    merging: Mutex<()>,
+    limits: Limits,
     /// A flush of the page file or manifest failed, so nothing more may be written.
     stopped: AtomicBool,
+    /// The store is being closed, so nothing long may start.
+    closing: AtomicBool,
 }
 
 /// Where the data is.
@@ -77,8 +94,7 @@ struct Layers {
     memory: Arc<Memtable>,
     /// Full memory tables that are not saved as sorted tables yet, oldest first.
     full: Vec<Arc<FullTable>>,
-    /// Oldest first.
-    tables: Vec<Arc<Table>>,
+    tables: Tables,
 }
 
 struct FullTable {
@@ -136,9 +152,11 @@ impl Shared {
                 return Answer::Known(object);
             }
         }
-        if layers.tables.iter().all(|table| table.rules_out(&key)) {
+        let mut tables = layers.tables.with_key(&key);
+        if tables.all(|table| table.rules_out(&key)) {
             return Answer::Known(None);
         }
+        drop(tables);
         Answer::OnDisk(Search {
             key: key.key.into(),
             hash: key.hash,
@@ -155,7 +173,7 @@ impl Shared {
             hash: search.hash,
             whole: search.whole,
         };
-        for table in search.layers.tables.iter().rev() {
+        for table in search.layers.tables.with_key(&key) {
             if let Some(found) = table.get(&key, &self.heads, reader)? {
                 if found.commit_no > search.limit {
                     let problem = "a table has a commit that does not exist yet";
@@ -171,31 +189,6 @@ impl Shared {
         Reader::open(&*self.disk)
     }
 
-    /// Every key and its object, read from everywhere.
-    #[cfg(test)]
-    pub fn objects(&self) -> std::collections::BTreeMap<String, Object> {
-        let (layers, _) = self.now();
-        let mut reader = self.reader().unwrap();
-        let mut objects = std::collections::BTreeMap::new();
-        for table in &layers.tables {
-            for (key, found) in table.scan(&self.heads, &mut reader).unwrap() {
-                objects.insert(key, found.object);
-            }
-        }
-        let full = layers.full.iter().map(|full| &full.memory);
-        for memory in full.chain([&layers.memory]) {
-            let result: Result<(), ()> = memory.each_newest(|key, _, object| {
-                objects.insert(key.to_owned(), object.cloned());
-                Ok(())
-            });
-            result.unwrap();
-        }
-        objects
-            .into_iter()
-            .filter_map(|(key, object)| Some((key, object?)))
-            .collect()
-    }
-
     /// Whether a full memory table waits for [`Shared::save_full_table`].
     pub fn has_full_table(&self) -> bool {
         !self.now().0.full.is_empty()
@@ -206,61 +199,153 @@ impl Shared {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// Refuses everything from now on that would change the disk.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.pages.slots().close();
+    }
+
+    /// Makes long work end early, because the store is being closed.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    fn check_running(&self) -> io::Result<()> {
+        match self.is_stopped() {
+            true => Err(io::Error::other("an earlier flush failed")),
+            false => Ok(()),
+        }
+    }
+
+    fn write_failed(&self, error: WriteError) -> io::Error {
+        if matches!(error, WriteError::Flush(_)) {
+            self.stop();
+        }
+        error.into()
+    }
+
     /// Saves the oldest full memory table as a sorted table, and deletes the part of the
     /// WAL that held it. If it fails, everything can still be read, and nothing is lost.
     pub fn save_full_table(&self) -> io::Result<()> {
-        // One at a time.
-        let mut manifest = self.manifest.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one_at_a_time = lock(&self.saving);
         let Some(full) = self.now().0.full.first().cloned() else {
             return Ok(());
         };
-        if self.is_stopped() {
-            return Err(io::Error::other("an earlier flush failed"));
-        }
-        let first_commit = CommitNo(manifest.contents().last_commit.0 + 1);
-        let table = self.build(&full.memory, first_commit).map_err(|error| {
-            if matches!(error, WriteError::Flush(_)) {
-                self.stopped.store(true, Ordering::Release);
-            }
-            io::Error::from(error)
-        })?;
+        self.check_running()?;
+        let first_commit = CommitNo(lock(&self.manifest).contents().last_commit.0 + 1);
+        let table = self
+            .build(&full.memory, first_commit)
+            .map_err(|error| self.write_failed(error))?;
         let changes = vec![
-            Change::AddTable(table.info()),
+            Change::AddTable(table.info(0, Bound::START)),
             Change::WalStart(full.next_wal),
             Change::Shard(ONLY_SHARD, full.last_commit),
         ];
-        let result = manifest.change(changes);
-        if manifest.is_stopped() {
-            self.stopped.store(true, Ordering::Release);
-        }
-        match result {
-            Ok(()) => {}
-            Err(SaveError::NotSaved(error)) => return Err(error),
-            Err(SaveError::Unknown(error)) => {
-                // The manifest may list this table, so its slots can never be free again.
-                std::mem::forget(table);
-                return Err(error);
-            }
-            Err(SaveError::Stopped) => return Err(io::Error::other("an earlier flush failed")),
-        }
-        self.change_layers(|layers| {
+        self.record(changes, |layers| {
             layers.full.remove(0);
-            layers.tables.push(Arc::new(table));
-        });
+            layers.tables.new.push(Part {
+                table: Arc::new(table),
+                start: Bound::START,
+            });
+        })?;
         // What cannot be deleted now is deleted later, or when the store is opened again.
         let _ = wal::delete_before(&*self.disk, full.next_wal);
         Ok(())
     }
 
     fn build(&self, memory: &Memtable, first_commit: CommitNo) -> Result<Table, WriteError> {
-        let mut builder = Builder::new(&self.pages, first_commit).map_err(WriteError::Write)?;
-        memory
-            .each_newest(|key, commit_no, object| {
+        let write = || {
+            let mut builder = Builder::new(&self.pages, first_commit, true);
+            memory.each_newest(|key, commit_no, object| {
+                let object = object.map(|object| (&object.data_type, &object.bytes[..]));
                 builder.add(&self.hasher.with_hashes(key), commit_no, object)
-            })
-            .map_err(WriteError::Write)?;
-        builder.finish()
+            })?;
+            builder.finish()
+        };
+        let table = write().map_err(WriteError::Write)?;
+        let mut tables = Unflushed::flush(vec![table], &self.pages)?;
+        Ok(tables.remove(0))
     }
+
+    /// Saves these changes to the manifest, and then makes them in memory as well.
+    fn record(
+        &self,
+        changes: Vec<Change>,
+        change_layers: impl FnOnce(&mut Layers),
+    ) -> io::Result<()> {
+        // It is held until the end, so both change in the same order.
+        let mut manifest = lock(&self.manifest);
+        let result = manifest.change(changes);
+        if manifest.is_stopped() {
+            // The manifest may list the new tables. Their slots must not be used again,
+            // although nothing here refers to them any more.
+            self.stop();
+        }
+        match result {
+            Ok(()) => self.change_layers(change_layers),
+            Err(SaveError::NotSaved(error) | SaveError::Unknown(error)) => return Err(error),
+            Err(SaveError::Stopped) => self.check_running()?,
+        }
+        Ok(())
+    }
+
+    /// Does the next step of merging sorted tables, and gives `false` if there is nothing
+    /// to do. If it fails, everything can still be read, and nothing is lost.
+    ///
+    /// With `everything`, it goes on until no old data takes up space any more.
+    pub fn merge_tables(&self, reader: &mut Reader, everything: bool) -> io::Result<bool> {
+        let _one_at_a_time = lock(&self.merging);
+        let layers = self.now().0;
+        let Some(step) = compaction::pick(&layers.tables, &self.limits, everything) else {
+            return Ok(false);
+        };
+        self.check_running()?;
+        let result = step.run(
+            &self.pages,
+            &self.hasher,
+            reader,
+            self.limits.table,
+            &self.closing,
+        );
+        let finished = match result {
+            Ok(finished) => finished,
+            // The damaged table is left alone from now on. Others may still be merged.
+            Err(Failure::Read(Error::Damaged { .. })) => return Ok(true),
+            Err(Failure::Read(Error::Io(error))) => {
+                return Err(io::Error::new(error.kind(), error));
+            }
+            Err(Failure::Read(error)) => return Err(io::Error::other(error)),
+            Err(Failure::Write(error)) => return Err(self.write_failed(error)),
+            Err(Failure::Interrupted) => return Err(io::ErrorKind::Interrupted.into()),
+        };
+        self.record(step.changes(&finished), |layers| {
+            step.apply(&mut layers.tables, finished);
+        })?;
+        Ok(true)
+    }
+
+    /// Whether another memory table can be saved. If not, merging makes room for it.
+    pub fn has_room_for_table(&self) -> bool {
+        let tables = &self.now().0.tables;
+        // If damage keeps the tables from being merged, more of them are the lesser evil.
+        tables.new.len() < MOST_NEW_TABLES
+            || compaction::pick(tables, &self.limits, false).is_none()
+    }
+
+    /// How far merging is behind: 0 if it keeps up, and more the slower commits should be.
+    pub fn backlog(&self) -> usize {
+        let new = self.now().0.tables.new.len();
+        new.saturating_sub(MANY_NEW_TABLES)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic leaves at most a table that was never listed.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// An open store. Exactly one thread owns it and makes the commits.
@@ -289,14 +374,15 @@ impl Store {
         let manifest = Manifest::open(Arc::clone(&disk), STORE_NO, settings.manifest)?;
         let contents = manifest.contents();
         let pages = Pages::open(&*disk, STORE_NO, settings.growth)?;
-        let mut tables = Vec::with_capacity(contents.tables.len());
-        for table in &contents.tables {
-            let slots = pages.slots().claim(&table.ranges).ok_or_else(|| {
+        let mut tables = Tables::default();
+        for info in &contents.tables {
+            let slots = pages.slots().claim(&info.ranges).ok_or_else(|| {
                 let problem = "a table has slots that are not free or do not exist";
                 Error::damaged(MANIFEST, 0, problem)
             })?;
-            tables.push(Arc::new(Table::new(table.owner, table.blocks, slots)));
+            tables.add(info, Table::new(info, slots));
         }
+        tables.sort();
 
         // Files that a crash left behind. They do no harm if they cannot be deleted.
         let _ = delete_unfinished(&*disk, "")
@@ -352,7 +438,11 @@ impl Store {
             pages,
             heads: Heads::new(settings.heads),
             manifest: Mutex::new(manifest),
+            saving: Mutex::default(),
+            merging: Mutex::default(),
+            limits: settings.merging,
             stopped: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
         };
         let store = Self {
             shared: Arc::new(shared),
@@ -463,8 +553,8 @@ fn create(disk: &dyn Disk) -> Result<StoreFile, Error> {
     Wal::create(disk, STORE_NO)?;
 
     let store_file = StoreFile {
-        database_id: random()?,
-        hash_secret: random()?,
+        database_id: random(disk)?,
+        hash_secret: random(disk)?,
     };
     create_complete(disk, STORE, &store_file.encode(STORE_NO)).map_err(io::Error::from)?;
     Ok(store_file)

@@ -66,6 +66,27 @@ pub(crate) struct HashedKey<'a> {
     pub whole: u64,
 }
 
+/// A point in the sort order: just before this key, or before all keys with this hash if
+/// there is no key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Bound {
+    pub hash: KeyHash,
+    pub key: Option<Box<str>>,
+}
+
+impl Bound {
+    /// Before every key.
+    pub const START: Self = Self {
+        hash: KeyHash(0),
+        key: None,
+    };
+
+    /// Whether this key comes after the bound.
+    pub fn is_before(&self, hash: KeyHash, key: &str) -> bool {
+        (self.hash, self.key.as_deref()) <= (hash, Some(key))
+    }
+}
+
 /// The part of a key that decides its shard: the text in the first pair of braces,
 /// or the whole key if there is none or it is empty.
 fn hashed_part(key: &str) -> &str {
@@ -93,6 +114,27 @@ mod tests {
             ("{{user1}}", "{user1"),
         ] {
             assert_eq!(hashed_part(key), part, "{key}");
+        }
+    }
+
+    #[test]
+    fn bounds_are_between_keys() {
+        let bound = |hash, key: Option<&str>| Bound {
+            hash: KeyHash(hash),
+            key: key.map(Into::into),
+        };
+        let sorted = [
+            Bound::START,
+            bound(5, None),
+            bound(5, Some("a")),
+            bound(5, Some("b")),
+            bound(6, None),
+        ];
+        assert!(sorted.is_sorted());
+        for (key, after) in [((4, "z"), 1), ((5, "a"), 3), ((5, "aa"), 3), ((6, "a"), 5)] {
+            let is_before = |bound: &&Bound| bound.is_before(KeyHash(key.0), key.1);
+            assert_eq!(sorted.iter().take_while(is_before).count(), after);
+            assert_eq!(sorted.iter().filter(is_before).count(), after);
         }
     }
 

@@ -31,6 +31,9 @@ pub(crate) trait Disk: Send + Sync + 'static {
     fn flush_names(&self, folder: &str) -> io::Result<()>;
     /// Locks the store, or gives `None` if it is locked already.
     fn lock(&self, name: &str) -> io::Result<Option<Lock>>;
+    /// Fills this with random bytes. They are different every time, but tests can repeat
+    /// them.
+    fn fill_random(&self, bytes: &mut [u8]) -> io::Result<()>;
 }
 
 pub(crate) trait DiskFile: Send {
@@ -115,10 +118,9 @@ pub(crate) fn create_complete(
     Ok(file)
 }
 
-/// Random bytes from the operating system.
-pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub(crate) fn random<const N: usize>(disk: &dyn Disk) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
-    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    disk.fill_random(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -219,6 +221,10 @@ impl Disk for RealDisk {
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => name_file(&path, Err(error)),
         }
+    }
+
+    fn fill_random(&self, bytes: &mut [u8]) -> io::Result<()> {
+        getrandom::fill(bytes).map_err(|error| io::Error::other(error.to_string()))
     }
 }
 

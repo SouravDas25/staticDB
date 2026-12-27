@@ -55,7 +55,7 @@ impl Log {
         first_group: u64,
         entries: Option<&[u8]>,
     ) -> Result<Self, WriteError> {
-        let marker = random().map_err(WriteError::Write)?;
+        let marker = random(disk).map_err(WriteError::Write)?;
         let header = FileHeader {
             kind: id.kind,
             file_no: id.file_no,

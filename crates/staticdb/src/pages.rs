@@ -4,9 +4,10 @@
 //! is damaged, in the wrong place or left over from an earlier owner is always noticed.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::disk::{Disk, DiskFile, WriteError, create_complete};
+use crate::disk::{Disk, DiskFile, WriteError, create_complete, random};
 use crate::error::Error;
 use crate::format::{FileHeader, FileKind};
 use crate::slots::{SlotMap, SlotRange, Slots};
@@ -30,11 +31,22 @@ pub(crate) struct OwnerId(pub u64);
 pub(crate) struct Pages {
     /// The file for everything that changes it.
     file: Mutex<Box<dyn DiskFile>>,
+    /// The same file for flushing it, so that others can write meanwhile.
+    flusher: Mutex<Flusher>,
     slots: SlotMap,
     /// The first slot. It never becomes free.
     _header: Slots,
     /// The fewest slots that the file grows by at once.
     growth: u32,
+    /// Where the next owner number comes from.
+    next_owner: AtomicU64,
+}
+
+struct Flusher {
+    file: Box<dyn DiskFile>,
+    /// A flush failed. The next one could seem to work although data is missing, because
+    /// the operating system reports each error only once.
+    has_failed: bool,
 }
 
 impl Pages {
@@ -63,14 +75,30 @@ impl Pages {
         let slots = SlotMap::new(total);
         Ok(Self {
             file: Mutex::new(file),
+            flusher: Mutex::new(Flusher {
+                file: disk.open(PAGES)?,
+                has_failed: false,
+            }),
             _header: slots.take(1).expect("the first slot was just read"),
             slots,
             growth,
+            next_owner: AtomicU64::new(u64::from_le_bytes(random(disk)?)),
         })
     }
 
     fn file(&self) -> MutexGuard<'_, Box<dyn DiskFile>> {
         self.file.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A number that no owner ever had before. It starts at random each time the file is
+    /// opened, and is never the same twice until it is closed.
+    pub fn new_owner(&self) -> OwnerId {
+        let number = self.next_owner.fetch_add(1, Ordering::Relaxed);
+        // Different numbers stay different (`SplitMix64`), but no longer look alike.
+        let mut x = number.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        OwnerId(x ^ (x >> 31))
     }
 
     /// Which slots are free.
@@ -83,6 +111,9 @@ impl Pages {
         loop {
             if let Some(slots) = self.slots.take(count) {
                 return Ok(slots);
+            }
+            if self.slots.is_closed() {
+                return Err(io::Error::other("an earlier flush failed"));
             }
             let file = self.file();
             let total = self.slots.total();
@@ -111,7 +142,16 @@ impl Pages {
 
     /// Makes everything written so far survive a power cut.
     pub fn flush(&self) -> Result<(), WriteError> {
-        self.file().flush().map_err(WriteError::Flush)
+        let flusher = self.flusher.lock();
+        let mut flusher = flusher.unwrap_or_else(PoisonError::into_inner);
+        if flusher.has_failed {
+            let error = io::Error::other("an earlier flush failed");
+            return Err(WriteError::Flush(error));
+        }
+        flusher.file.flush().map_err(|error| {
+            flusher.has_failed = true;
+            WriteError::Flush(error)
+        })
     }
 }
 

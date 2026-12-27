@@ -268,7 +268,8 @@ impl FakeDisk {
             steps: 0,
             flushes: 0,
             power_off: false,
-            random,
+            // Never the same numbers again, even if the seed is.
+            random: Random(random.next() ^ state.random.clone().next()),
         })
     }
 
@@ -477,6 +478,12 @@ impl Disk for FakeDisk {
 
     fn lock(&self, _: &str) -> io::Result<Option<Lock>> {
         Ok(Some(Box::new(())))
+    }
+
+    fn fill_random(&self, bytes: &mut [u8]) -> io::Result<()> {
+        let mut state = self.state();
+        bytes.fill_with(|| state.random.next().to_le_bytes()[0]);
+        Ok(())
     }
 }
 

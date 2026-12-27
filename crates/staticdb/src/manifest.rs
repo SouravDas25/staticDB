@@ -11,7 +11,7 @@ use crate::format::{FileKind, Input, Problem};
 use crate::log::{Log, LogId, SaveError};
 use crate::object::CommitNo;
 use crate::pages::{OwnerId, SLOT_BLOCKS};
-use crate::shard::{ONLY_SHARD, ShardId};
+use crate::shard::{Bound, KeyHash, ONLY_SHARD, ShardId};
 use crate::slots::SlotRange;
 use crate::wal::WalStart;
 
@@ -22,20 +22,30 @@ const ADD_TABLE: u8 = 1;
 const REMOVE_TABLE: u8 = 2;
 const WAL_START: u8 = 3;
 const SHARD: u8 = 4;
+const TABLE_START: u8 = 5;
 
-/// Where a sorted table is.
+/// What is known about a sorted table without reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TableInfo {
     pub owner: OwnerId,
     pub blocks: u32,
+    /// How many keys it has, deleted ones included.
+    pub objects: u32,
+    pub deletes: u32,
+    /// 1 is the deepest level. 0 is for new tables, which are not in a level yet.
+    pub level: u8,
+    /// Everything in the table before this no longer counts.
+    pub start: Bound,
     pub ranges: Vec<SlotRange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Change {
-    /// A new table. Its commits are newer than those in all tables before it.
+    /// If the table is not in a level, its commits are newer than those in all others.
     AddTable(TableInfo),
     RemoveTable(OwnerId),
+    /// From now on, a table counts only from this point on.
+    TableStart(OwnerId, Bound),
     /// Everything before this is in sorted tables.
     WalStart(WalStart),
     /// The last commit of this shard that is in sorted tables.
@@ -47,7 +57,7 @@ pub(crate) enum Change {
 pub(crate) struct Contents {
     pub wal_start: WalStart,
     pub last_commit: CommitNo,
-    /// Oldest first.
+    /// Those that are not in a level are in order, oldest first.
     pub tables: Vec<TableInfo>,
 }
 
@@ -61,21 +71,38 @@ impl Contents {
     fn apply(&mut self, change: Change) -> Result<(), Problem> {
         match change {
             Change::AddTable(table) => {
-                if self.tables.iter().any(|old| old.owner == table.owner) {
+                let has_same_place = |old: &TableInfo| {
+                    table.level > 0 && old.level == table.level && old.start == table.start
+                };
+                let mut tables = self.tables.iter();
+                if tables.any(|old| old.owner == table.owner || has_same_place(old)) {
                     return Err("a table is listed twice");
                 }
                 self.tables.push(table);
             }
             Change::RemoveTable(owner) => {
-                let at = self.tables.iter().position(|table| table.owner == owner);
-                self.tables
-                    .remove(at.ok_or("a removed table was never added")?);
+                let at = self.position(owner)?;
+                self.tables.remove(at);
+            }
+            Change::TableStart(owner, start) => {
+                let at = self.position(owner)?;
+                if start <= self.tables[at].start {
+                    return Err("the start of a table moved back");
+                }
+                self.tables[at].start = start;
             }
             Change::WalStart(start) => self.wal_start = start,
             Change::Shard(ONLY_SHARD, last_commit) => self.last_commit = last_commit,
             Change::Shard(..) => return Err("a shard is unknown"),
         }
         Ok(())
+    }
+
+    fn position(&self, owner: OwnerId) -> Result<usize, Problem> {
+        let mut tables = self.tables.iter();
+        tables
+            .position(|table| table.owner == owner)
+            .ok_or("a changed table was never added")
     }
 
     /// The changes that turn an empty list into this one, ready to be written.
@@ -185,19 +212,28 @@ fn write_change(out: &mut Vec<u8>, change: &Change) {
         Change::RemoveTable(_) => REMOVE_TABLE,
         Change::WalStart(_) => WAL_START,
         Change::Shard(..) => SHARD,
+        Change::TableStart(..) => TABLE_START,
     };
     out.extend_from_slice(&[kind, 0, 0, 0]);
     out.extend_from_slice(&[0; 4]); // The length is filled in below.
     match change {
         Change::AddTable(table) => {
             out.extend_from_slice(&table.owner.0.to_le_bytes());
-            out.extend_from_slice(&table.blocks.to_le_bytes());
+            for number in [table.blocks, table.objects, table.deletes] {
+                out.extend_from_slice(&number.to_le_bytes());
+            }
+            out.extend_from_slice(&[table.level, 0]);
+            write_bound(out, &table.start);
             for range in &table.ranges {
                 out.extend_from_slice(&range.first.to_le_bytes());
                 out.extend_from_slice(&range.count.to_le_bytes());
             }
         }
         Change::RemoveTable(owner) => out.extend_from_slice(&owner.0.to_le_bytes()),
+        Change::TableStart(owner, start) => {
+            out.extend_from_slice(&owner.0.to_le_bytes());
+            write_bound(out, start);
+        }
         Change::WalStart(start) => {
             out.extend_from_slice(&start.file_no.to_le_bytes());
             out.extend_from_slice(&start.group_no.to_le_bytes());
@@ -209,6 +245,27 @@ fn write_change(out: &mut Vec<u8>, change: &Change) {
     }
     let length = u32::try_from(out.len() - start - ENTRY_HEAD).expect("a change is short");
     out[start + 4..start + 8].copy_from_slice(&length.to_le_bytes());
+}
+
+/// A key is never empty, so a length of 0 means that there is none.
+fn write_bound(out: &mut Vec<u8>, bound: &Bound) {
+    let key = bound.key.as_deref().unwrap_or_default();
+    let length = u16::try_from(key.len()).expect("keys are checked when they are set");
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(&bound.hash.0.to_le_bytes());
+    out.extend_from_slice(key.as_bytes());
+}
+
+fn read_bound(input: &mut Input<'_>) -> Result<Bound, Problem> {
+    const SHORT: Problem = "the start of a table is cut off";
+    let length = u16::from_le_bytes(input.array().ok_or(SHORT)?);
+    let hash = KeyHash(input.u64().ok_or(SHORT)?);
+    let key = str::from_utf8(input.take(length.into()).ok_or(SHORT)?);
+    let key = key.map_err(|_| "a key is not UTF-8")?;
+    Ok(Bound {
+        hash,
+        key: (!key.is_empty()).then(|| key.into()),
+    })
 }
 
 fn read_change(input: &mut Input<'_>) -> Result<Change, Problem> {
@@ -227,6 +284,10 @@ fn read_change(input: &mut Input<'_>) -> Result<Change, Problem> {
             ShardId(input.u64().ok_or(SHORT)?),
             CommitNo(input.u64().ok_or(SHORT)?),
         ),
+        (TABLE_START, [0, 0, 0]) => {
+            let owner = OwnerId(input.u64().ok_or(SHORT)?);
+            Change::TableStart(owner, read_bound(&mut input)?)
+        }
         _ => return Err("a change is of an unknown kind"),
     };
     if !input.0.is_empty() {
@@ -239,6 +300,10 @@ fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
     const SHORT: Problem = "a table is cut off";
     let owner = OwnerId(input.u64().ok_or(SHORT)?);
     let blocks = input.u32().ok_or(SHORT)?;
+    let objects = input.u32().ok_or(SHORT)?;
+    let deletes = input.u32().ok_or(SHORT)?;
+    let [level, reserved] = input.array().ok_or(SHORT)?;
+    let start = read_bound(input)?;
     let mut ranges = Vec::new();
     let mut slots: u32 = 0;
     while !input.0.is_empty() {
@@ -254,9 +319,16 @@ fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
     if blocks == 0 || slots != blocks.div_ceil(SLOT_BLOCKS) {
         return Err("a table has the wrong number of slots");
     }
+    if deletes > objects || reserved != 0 {
+        return Err("a table has impossible numbers");
+    }
     Ok(TableInfo {
         owner,
         blocks,
+        objects,
+        deletes,
+        level,
+        start,
         ranges,
     })
 }
@@ -274,10 +346,23 @@ mod tests {
             })
             .collect();
         let slots: u32 = ranges.iter().map(|range| range.count).sum();
+        let objects = u32::try_from(random.below(1000)).unwrap();
         TableInfo {
             owner: OwnerId(random.next()),
             blocks: slots * SLOT_BLOCKS - u32::try_from(random.below(16)).unwrap(),
+            objects,
+            deletes: objects / 3,
+            level: u8::try_from(random.below(3)).unwrap(),
+            start: bound(random),
             ranges,
+        }
+    }
+
+    fn bound(random: &mut Random) -> Bound {
+        let key = random.chance(30).then(|| "k".repeat(1 + random.below(20)));
+        Bound {
+            hash: KeyHash(random.next()),
+            key: key.map(Into::into),
         }
     }
 
@@ -299,6 +384,13 @@ mod tests {
             let old = &contents.tables[random.below(contents.tables.len())];
             changes.push(Change::RemoveTable(old.owner));
         }
+        if let Some(table) = contents.tables.first() {
+            let mut start = bound(random);
+            start.hash.0 = start.hash.0.saturating_add(table.start.hash.0);
+            if start > table.start && !changes.contains(&Change::RemoveTable(table.owner)) {
+                changes.push(Change::TableStart(table.owner, start));
+            }
+        }
         changes
     }
 
@@ -318,17 +410,33 @@ mod tests {
             &Change::AddTable(TableInfo {
                 owner: OwnerId(7),
                 blocks: 40,
+                objects: 30,
+                deletes: 5,
+                level: 2,
+                start: Bound {
+                    hash: KeyHash(6),
+                    key: Some("abc".into()),
+                },
                 ranges: vec![
                     SlotRange { first: 3, count: 2 },
                     SlotRange { first: 9, count: 1 },
                 ],
             }),
         );
-        let mut expected = vec![1, 0, 0, 0, 28, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
-        for number in [40_u32, 3, 2, 9, 1] {
+        let mut expected = vec![1, 0, 0, 0, 51, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
+        for number in [40_u32, 30, 5] {
+            expected.extend_from_slice(&number.to_le_bytes());
+        }
+        expected.extend_from_slice(b"\x02\0\x03\0\x06\0\0\0\0\0\0\0abc");
+        for number in [3_u32, 2, 9, 1] {
             expected.extend_from_slice(&number.to_le_bytes());
         }
         assert_eq!(out, expected);
+
+        let mut out = Vec::new();
+        write_change(&mut out, &Change::TableStart(OwnerId(7), Bound::START));
+        assert_eq!(out[..8], [5, 0, 0, 0, 18, 0, 0, 0]);
+        assert_eq!((out[8], &out[9..]), (7, &[0; 17][..]));
 
         let mut out = Vec::new();
         write_change(&mut out, &Change::Shard(ShardId(1), CommitNo(9)));
@@ -448,12 +556,27 @@ mod tests {
     #[test]
     fn nonsense_is_an_error() {
         let mut random = Random(1);
-        let good = table(&mut random);
+        let good = TableInfo {
+            level: 1,
+            ..table(&mut random)
+        };
         let mut contents = Contents::NEW;
         contents.apply(Change::AddTable(good.clone())).unwrap();
+        let same_place = TableInfo {
+            owner: OwnerId(1),
+            ..good.clone()
+        };
+        let new = TableInfo {
+            level: 0,
+            ..same_place.clone()
+        };
+        assert!(contents.clone().apply(Change::AddTable(new)).is_ok());
         for bad in [
             Change::AddTable(good.clone()),
+            Change::AddTable(same_place),
             Change::RemoveTable(OwnerId(1)),
+            Change::TableStart(OwnerId(1), good.start.clone()),
+            Change::TableStart(good.owner, good.start.clone()),
             Change::Shard(ShardId(2), CommitNo(1)),
         ] {
             assert!(contents.clone().apply(bad).is_err());
@@ -469,11 +592,15 @@ mod tests {
             let is_whole = [24, 48].contains(&cut);
             assert_eq!(last.is_ok(), is_whole, "cut {cut}");
         }
-        let mut bad = good;
-        bad.blocks += SLOT_BLOCKS;
-        let mut out = Vec::new();
-        write_change(&mut out, &Change::AddTable(bad));
-        assert!(read_change(&mut Input(&out)).is_err());
+        let mut more_blocks = good.clone();
+        more_blocks.blocks += SLOT_BLOCKS;
+        let mut more_deletes = good;
+        more_deletes.deletes = more_deletes.objects + 1;
+        for bad in [more_blocks, more_deletes] {
+            let mut out = Vec::new();
+            write_change(&mut out, &Change::AddTable(bad));
+            assert!(read_change(&mut Input(&out)).is_err());
+        }
         assert!(read_change(&mut Input(&[9, 0, 0, 0, 0, 0, 0, 0])).is_err());
         assert!(read_change(&mut Input(&[3, 1, 0, 0, 0, 0, 0, 0])).is_err());
     }

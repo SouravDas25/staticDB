@@ -27,18 +27,49 @@ fn new_pages(disk: &FakeDisk) -> Pages {
 }
 
 fn build(pages: &Pages, objects: &Objects) -> Result<Arc<Table>, WriteError> {
+    build_with(pages, objects, true)
+}
+
+fn build_with(
+    pages: &Pages,
+    objects: &Objects,
+    has_filter: bool,
+) -> Result<Arc<Table>, WriteError> {
     let hasher = hasher();
-    let mut builder = Builder::new(pages, FIRST).map_err(WriteError::Write)?;
-    for ((_, key), found) in objects {
-        builder
-            .add(
-                &hasher.with_hashes(key),
-                found.commit_no,
-                found.object.as_ref(),
-            )
-            .map_err(WriteError::Write)?;
+    let write = || {
+        let mut builder = Builder::new(pages, FIRST, has_filter);
+        for ((_, key), found) in objects {
+            let object = found.object.as_ref();
+            let object = object.map(|object| (&object.data_type, &object.bytes[..]));
+            builder.add(&hasher.with_hashes(key), found.commit_no, object)?;
+        }
+        builder.finish()
+    };
+    let table = write().map_err(WriteError::Write)?;
+    let mut tables = Unflushed::flush(vec![table], pages)?;
+    Ok(Arc::new(tables.remove(0)))
+}
+
+/// Everything in a table from a place on, in order.
+fn scan(table: &Arc<Table>, start: &Bound, reader: &mut Reader) -> Vec<(String, Found)> {
+    let hasher = hasher();
+    let mut all = Vec::new();
+    let mut cursor = Cursor::open(table, start, &hasher, reader).unwrap();
+    while let Some(now) = &mut cursor {
+        let object = now.object().map(|(data_type, bytes)| Object {
+            data_type: data_type.clone(),
+            bytes: bytes.into(),
+        });
+        let commit_no = now.commit_no();
+        let key = now.key();
+        assert_eq!(now.place(), (key.hash, key.key.as_bytes()));
+        assert_eq!(key.whole, hasher.with_hashes(key.key).whole);
+        all.push((key.key.to_owned(), Found { commit_no, object }));
+        if !now.advance(&hasher, reader).unwrap() {
+            cursor = None;
+        }
     }
-    builder.finish().map(Arc::new)
+    all
 }
 
 fn random_objects(random: &mut Random, count: usize, sizes: Sizes) -> Objects {
@@ -63,6 +94,11 @@ fn random_objects(random: &mut Random, count: usize, sizes: Sizes) -> Objects {
 }
 
 fn check(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
+    check_lookups(disk, table, objects);
+    check_scans(disk, table, objects);
+}
+
+fn check_lookups(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
     let hasher = hasher();
     let heads = Heads::new(NO_LIMIT);
     let mut reader = Reader::open(disk).unwrap();
@@ -78,9 +114,37 @@ fn check(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
             }
         }
     }
-    let all = table.scan(&heads, &mut reader).unwrap();
-    let expected = objects.iter().map(|((_, key), found)| (key, found));
-    assert!(all.iter().map(|(key, found)| (key, found)).eq(expected));
+}
+
+fn check_scans(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
+    let mut reader = Reader::open(disk).unwrap();
+    let deletes = objects.values().filter(|found| found.object.is_none());
+    let counts = (table.objects() as usize, table.deletes() as usize);
+    assert_eq!(counts, (objects.len(), deletes.count()));
+
+    // From the start, from some keys on, and from between them.
+    let places = objects.keys().step_by(objects.len().div_ceil(9));
+    let mut starts = vec![Bound::START];
+    for (hash, key) in places {
+        for key in [None, Some(key.clone()), Some(format!("{key}\0"))] {
+            starts.push(Bound {
+                hash: *hash,
+                key: key.map(Into::into),
+            });
+        }
+    }
+    starts.push(Bound {
+        hash: KeyHash(u64::MAX),
+        key: None,
+    });
+    for start in starts {
+        let expected = objects
+            .iter()
+            .filter(|((hash, key), _)| start.is_before(*hash, key))
+            .map(|((_, key), found)| (key, found));
+        let all = scan(table, &start, &mut reader);
+        assert!(all.iter().map(|(key, found)| (key, found)).eq(expected));
+    }
 }
 
 #[test]
@@ -103,6 +167,9 @@ fn every_object_is_found() {
         let disk = FakeDisk::new(seed);
         let pages = new_pages(&disk);
         let objects = random_objects(&mut random, count, sizes);
+        let without_filter = build_with(&pages, &objects, false).unwrap();
+        check(&disk, &without_filter, &objects);
+        drop(without_filter);
         let table = build(&pages, &objects).unwrap();
         check(&disk, &table, &objects);
         // It has exactly the slots that it needs.
@@ -113,11 +180,11 @@ fn every_object_is_found() {
         );
 
         // The same after opening it again.
-        let info = table.info();
+        let info = table.info(0, Bound::START);
         drop(table);
         assert_eq!(pages.slots().total() - pages.slots().free(), 1);
         let slots = pages.slots().claim(&info.ranges).unwrap();
-        let table = Arc::new(Table::new(info.owner, info.blocks, slots));
+        let table = Arc::new(Table::new(&info, slots));
         check(&disk, &table, &objects);
     }
 }
@@ -249,7 +316,12 @@ fn a_failed_table_gives_its_slots_back() {
         match build(&pages, &objects) {
             Ok(_) => break,
             Err(WriteError::Write(_)) => writes += 1,
-            Err(WriteError::Flush(_)) => flushes += 1,
+            Err(WriteError::Flush(_)) => {
+                // The next flush works, but it says nothing about what was lost before.
+                assert!(matches!(build(&pages, &objects), Err(WriteError::Flush(_))));
+                flushes += 1;
+                continue;
+            }
         }
         assert_eq!(pages.slots().total() - pages.slots().free(), 1);
         let table = build(&pages, &objects).unwrap();
@@ -324,112 +396,22 @@ fn the_head_used_least_goes_first() {
 /// ever have two owners, none may be lost, and the file must stop growing.
 #[test]
 fn slots_are_used_again_and_never_twice() {
-    let (mut added, mut removed, mut failed, mut crashes) = (0, 0, 0, 0);
-    let mut largest = 0;
-    for seed in 0..60 {
-        let mut random = Random(seed);
-        let mut disk = FakeDisk::new(seed);
-        Pages::create(&disk, 1).unwrap();
-        Manifest::create(&disk, 1).unwrap();
-        // The contents of every table that was ever made.
-        let mut contents = HashMap::new();
-        // The tables that have to be there, and those that may be there instead.
-        let mut possible = vec![Vec::new()];
-        for _ in 0..15 {
-            disk.plan(Fault::None);
-            // The store does this first too. A killed program may not have got to it.
-            disk.flush_names("").unwrap();
-            let mut manifest = Manifest::open(Arc::new(disk.clone()), 1, 500).unwrap();
-            let pages = Pages::open(&disk, 1, 4).unwrap();
-            let mut tables = Vec::new();
-            for info in &manifest.contents().tables {
-                let slots = pages.slots().claim(&info.ranges).unwrap();
-                tables.push(Arc::new(Table::new(info.owner, info.blocks, slots)));
-            }
-            let owners = |tables: &[Arc<Table>]| -> Vec<_> {
-                tables.iter().map(|table| table.owner.0).collect()
-            };
-            assert!(possible.contains(&owners(&tables)));
-            for table in &tables {
-                check(&disk, table, &contents[&table.owner.0]);
-            }
-
-            // Removed tables that someone is still reading.
-            let mut reading: Vec<Arc<Table>> = Vec::new();
-            let step = 1 + random.below(120) as u64;
-            disk.plan(match random.below(4) {
-                0 => Fault::Fail(step),
-                1 => Fault::Forget(step),
-                2 => Fault::Broken(step),
-                _ => Fault::PowerCut(step),
-            });
-            for _ in 0..random.below(40) {
-                let mut changes = Vec::new();
-                let mut next = tables.clone();
-                if next.len() < 8 && random.chance(70) {
-                    let count = 1 + random.below(30);
-                    let objects = random_objects(&mut random, count, |random| {
-                        (random.below(10), random.below(20_000))
-                    });
-                    match build(&pages, &objects) {
-                        Ok(table) => {
-                            contents.insert(table.owner.0, objects);
-                            changes.push(Change::AddTable(table.info()));
-                            next.push(table);
-                        }
-                        Err(WriteError::Write(_)) => {
-                            failed += 1;
-                            continue;
-                        }
-                        Err(WriteError::Flush(_)) => break,
-                    }
-                }
-                if !tables.is_empty() && random.chance(60) {
-                    let old = next.remove(random.below(tables.len()));
-                    changes.push(Change::RemoveTable(old.owner));
-                }
-                let adds = matches!(changes.first(), Some(Change::AddTable(_)));
-                match manifest.change(changes) {
-                    Ok(()) => {
-                        possible = vec![owners(&next)];
-                        let old = std::mem::replace(&mut tables, next);
-                        added += usize::from(adds);
-                        for old in old {
-                            if !owners(&tables).contains(&old.owner.0) {
-                                removed += 1;
-                                if random.chance(50) {
-                                    reading.push(old);
-                                }
-                            }
-                        }
-                    }
-                    Err(SaveError::NotSaved(_)) => {
-                        failed += 1;
-                        drop(next); // The new table gives its slots back.
-                    }
-                    Err(_) => {
-                        possible = vec![owners(&tables), owners(&next)];
-                        break;
-                    }
-                }
-                if !reading.is_empty() && random.chance(40) {
-                    // Whatever was written since, it is still the same.
-                    let table = reading.swap_remove(random.below(reading.len()));
-                    check(&disk, &table, &contents[&table.owner.0]);
-                }
-                let used: u32 = tables.iter().chain(&reading).map(|t| t.slots.count()).sum();
-                let slots = pages.slots();
-                assert_eq!(slots.total() - slots.free(), 1 + used, "seed {seed}");
-                largest = largest.max(slots.total());
-            }
-            crashes += 1;
-            disk = if disk.power_is_off() || random.chance(50) {
-                disk.after_power_cut(random.next())
-            } else {
-                disk.after_kill()
-            };
-        }
-    }
+    let totals = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..12)
+            .map(|thread| {
+                let seeds = (thread..60).step_by(12);
+                scope.spawn(|| seeds.map(use_slots).collect::<Vec<_>>())
+            })
+            .collect();
+        let totals = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap());
+        totals.fold([0; 5], |a, b| {
+            let sum = |i| a[i] + b[i];
+            [sum(0), sum(1), sum(2), sum(3), a[4].max(b[4])]
+        })
+    });
+    let [added, removed, failed, crashes, largest] = totals;
     println!("{added} added, {removed} removed, {failed} failed, {crashes} crashes");
     assert!(
         added > 3000 && removed > 2000 && failed > 100,
@@ -437,4 +419,114 @@ fn slots_are_used_again_and_never_twice() {
     );
     // A table has 5 slots on average. At most 8 are in use, and some are still read.
     assert!((60..250).contains(&largest), "{largest} slots");
+}
+
+/// Gives how many tables were added and removed, how often that failed, how many crashes
+/// there were, and the largest number of slots in the file.
+fn use_slots(seed: u64) -> [usize; 5] {
+    let (mut added, mut removed, mut failed, mut crashes) = (0, 0, 0, 0);
+    let mut largest = 0;
+    let mut random = Random(seed);
+    let mut disk = FakeDisk::new(seed);
+    Pages::create(&disk, 1).unwrap();
+    Manifest::create(&disk, 1).unwrap();
+    // The contents of every table that was ever made.
+    let mut contents = HashMap::new();
+    // The tables that have to be there, and those that may be there instead.
+    let mut possible = vec![Vec::new()];
+    for _ in 0..15 {
+        disk.plan(Fault::None);
+        // The store does this first too. A killed program may not have got to it.
+        disk.flush_names("").unwrap();
+        let mut manifest = Manifest::open(Arc::new(disk.clone()), 1, 500).unwrap();
+        let pages = Pages::open(&disk, 1, 4).unwrap();
+        let mut tables = Vec::new();
+        for info in &manifest.contents().tables {
+            let slots = pages.slots().claim(&info.ranges).unwrap();
+            tables.push(Arc::new(Table::new(info, slots)));
+        }
+        let owners = |tables: &[Arc<Table>]| -> Vec<_> {
+            tables.iter().map(|table| table.owner.0).collect()
+        };
+        assert!(possible.contains(&owners(&tables)));
+        for table in &tables {
+            check_lookups(&disk, table, &contents[&table.owner.0]);
+        }
+
+        // Removed tables that someone is still reading.
+        let mut reading: Vec<Arc<Table>> = Vec::new();
+        let step = 1 + random.below(120) as u64;
+        disk.plan(match random.below(4) {
+            0 => Fault::Fail(step),
+            1 => Fault::Forget(step),
+            2 => Fault::Broken(step),
+            _ => Fault::PowerCut(step),
+        });
+        for _ in 0..random.below(40) {
+            let mut changes = Vec::new();
+            let mut next = tables.clone();
+            if next.len() < 8 && random.chance(70) {
+                let count = 1 + random.below(30);
+                let objects = random_objects(&mut random, count, |random| {
+                    (random.below(10), random.below(20_000))
+                });
+                match build(&pages, &objects) {
+                    Ok(table) => {
+                        contents.insert(table.owner.0, objects);
+                        changes.push(Change::AddTable(table.info(0, Bound::START)));
+                        next.push(table);
+                    }
+                    Err(WriteError::Write(_)) => {
+                        failed += 1;
+                        continue;
+                    }
+                    Err(WriteError::Flush(_)) => break,
+                }
+            }
+            if !tables.is_empty() && random.chance(60) {
+                let old = next.remove(random.below(tables.len()));
+                changes.push(Change::RemoveTable(old.owner));
+            }
+            let adds = matches!(changes.first(), Some(Change::AddTable(_)));
+            match manifest.change(changes) {
+                Ok(()) => {
+                    possible = vec![owners(&next)];
+                    let old = std::mem::replace(&mut tables, next);
+                    added += usize::from(adds);
+                    for old in old {
+                        if !owners(&tables).contains(&old.owner.0) {
+                            removed += 1;
+                            if random.chance(50) {
+                                reading.push(old);
+                            }
+                        }
+                    }
+                }
+                Err(SaveError::NotSaved(_)) => {
+                    failed += 1;
+                    drop(next); // The new table gives its slots back.
+                }
+                Err(_) => {
+                    possible = vec![owners(&tables), owners(&next)];
+                    break;
+                }
+            }
+            if !reading.is_empty() && random.chance(40) {
+                // Whatever was written since, it is still the same.
+                let table = reading.swap_remove(random.below(reading.len()));
+                check_lookups(&disk, &table, &contents[&table.owner.0]);
+            }
+            let used: u32 = tables.iter().chain(&reading).map(|t| t.slots.count()).sum();
+            let slots = pages.slots();
+            assert_eq!(slots.total() - slots.free(), 1 + used, "seed {seed}");
+            largest = largest.max(slots.total());
+        }
+        crashes += 1;
+        disk = if disk.power_is_off() || random.chance(50) {
+            disk.after_power_cut(random.next())
+        } else {
+            disk.after_kill()
+        };
+    }
+    [added, removed, failed, crashes, largest as usize]
 }

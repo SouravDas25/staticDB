@@ -1,7 +1,8 @@
 //! A store's threads and queues.
 //!
 //! Callers wait in async code, which does not hold a thread. Ordinary threads do all of
-//! the disk work: one makes the commits, one saves full memory tables, and several read.
+//! the disk work: one makes the commits, one saves full memory tables, one merges sorted
+//! tables, and several read.
 
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -25,6 +27,8 @@ use crate::wal::Recovery;
 const QUEUE: usize = 1024;
 /// How many threads read from the disk. An SSD does many reads at once.
 const READERS: usize = 16;
+/// The longest that commits are held up at once so that merging can keep up.
+const MOST_PAUSE: Duration = Duration::from_millis(100);
 
 /// An open store: one folder that holds its data and write-ahead log.
 ///
@@ -94,15 +98,17 @@ impl Store {
                 .and_then(|disk| store::Store::open(Arc::new(disk), settings))
                 .and_then(|(store, recovery)| {
                     let readers = start_readers(store.shared(), waiting_reads)?;
-                    let saver = Saver::start(store.shared())?;
-                    Ok((store, recovery, readers, saver))
+                    let merger = start_merger(store.shared())?;
+                    let saver = start_saver(store.shared(), merger.signal.clone())?;
+                    Ok((store, recovery, readers, saver, merger))
                 });
             match store {
-                Ok((mut store, recovery, readers, saver)) => {
+                Ok((mut store, recovery, readers, saver, merger)) => {
                     // If nobody waits for this any more, the queues are closed too.
                     let _ = opened.send(Ok((Arc::clone(store.shared()), recovery)));
-                    run(&mut store, &saver, waiting);
-                    drop(saver);
+                    run(&mut store, &saver.signal, waiting);
+                    store.shared().close();
+                    drop((saver, merger));
                     for reader in readers {
                         // It fails only if the thread panicked, and then it is gone.
                         let _ = reader.join();
@@ -234,99 +240,150 @@ fn start_readers(
     (0..READERS).map(start).collect()
 }
 
-/// The thread that saves full memory tables.
-struct Saver {
-    state: Arc<(Mutex<SaverState>, Condvar)>,
+/// Starts the thread that saves full memory tables.
+fn start_saver(shared: &Arc<Shared>, merger: Signal) -> io::Result<Background> {
+    let shared = Arc::clone(shared);
+    Background::start("staticdb-saver", move || {
+        if !shared.has_full_table() || shared.is_closing() {
+            return Ok(false);
+        }
+        merger
+            .wait_until(|| shared.has_room_for_table() || shared.is_closing())
+            .map_err(|error| io::Error::new(error.kind(), error))?;
+        shared.save_full_table()?;
+        merger.wake();
+        Ok(true)
+    })
+}
+
+/// Starts the thread that merges sorted tables.
+fn start_merger(shared: &Arc<Shared>) -> io::Result<Background> {
+    let shared = Arc::clone(shared);
+    let mut reader = shared.reader()?;
+    let merger = Background::start("staticdb-merger", move || {
+        shared.merge_tables(&mut reader, false)
+    })?;
+    // The program can have ended before everything was merged.
+    merger.signal.wake();
+    Ok(merger)
+}
+
+/// A thread that does one kind of work whenever there is some.
+struct Background {
+    signal: Signal,
     thread: Option<JoinHandle<()>>,
 }
 
+/// Wakes a background thread, and waits for it.
+#[derive(Clone, Default)]
+struct Signal(Arc<(Mutex<Progress>, Condvar)>);
+
 #[derive(Default)]
-struct SaverState {
+struct Progress {
     wanted: bool,
     /// The thread has to stop, or has stopped.
     ended: bool,
-    /// How many times it has tried to save a table.
+    /// How many pieces of work it has finished or failed at.
     attempts: u64,
     /// Why the last attempt failed.
     error: Option<Arc<io::Error>>,
 }
 
-impl Saver {
-    fn start(shared: &Arc<Shared>) -> io::Result<Self> {
+impl Background {
+    /// `work` does one piece of work, and gives `false` if there is none. When it fails,
+    /// it is tried again the next time that somebody wakes the thread.
+    fn start(
+        name: &str,
+        mut work: impl FnMut() -> io::Result<bool> + Send + 'static,
+    ) -> io::Result<Self> {
         /// Lets nobody wait for a thread that is gone, even if it panicked.
-        struct End(Arc<(Mutex<SaverState>, Condvar)>);
+        struct End(Signal);
         impl Drop for End {
             fn drop(&mut self) {
-                lock(&self.0.0).ended = true;
-                self.0.1.notify_all();
+                self.0.change(|now| now.ended = true);
             }
         }
 
-        let state = Arc::<(Mutex<SaverState>, Condvar)>::default();
-        let (shared, end) = (Arc::clone(shared), End(Arc::clone(&state)));
-        let thread = spawn("staticdb-saver", move || {
-            let (state, changed) = &*end.0;
+        let signal = Signal::default();
+        let end = End(signal.clone());
+        let thread = spawn(name, move || {
+            let signal = &end.0;
             loop {
-                let mut now = wait_while(changed, lock(state), |now| !now.wanted && !now.ended);
+                let mut now = signal.wait_while(|now| !now.wanted && !now.ended);
                 if now.ended {
                     return;
                 }
                 now.wanted = false;
                 drop(now);
-                while shared.has_full_table() {
-                    let result = shared.save_full_table();
-                    let mut now = lock(state);
-                    now.attempts += 1;
-                    now.error = result.err().map(Arc::new);
-                    changed.notify_all();
-                    if now.error.is_some() || now.ended {
+                loop {
+                    let result = work();
+                    if matches!(result, Ok(false)) {
+                        break;
+                    }
+                    let mut must_stop = result.is_err();
+                    signal.change(|now| {
+                        now.attempts += 1;
+                        now.error = result.err().map(Arc::new);
+                        must_stop |= now.ended;
+                    });
+                    if must_stop {
                         break;
                     }
                 }
             }
         })?;
         Ok(Self {
-            state,
+            signal,
             thread: Some(thread),
         })
     }
-
-    /// Asks for all full tables to be saved, without waiting for it.
-    fn wake(&self) {
-        lock(&self.state.0).wanted = true;
-        self.state.1.notify_all();
-    }
-
-    /// Waits until the store can take the next commit, or until saving a table fails.
-    fn make_room(&self, store: &store::Store) -> Result<(), Error> {
-        // A stopped store refuses the commit by itself.
-        if !store.must_wait() || store.shared().is_stopped() {
-            return Ok(());
-        }
-        let (state, changed) = &*self.state;
-        let mut now = lock(state);
-        let before = now.attempts;
-        now.wanted = true;
-        changed.notify_all();
-        let now = wait_while(changed, now, |now| {
-            store.must_wait() && !now.ended && now.attempts == before
-        });
-        if !store.must_wait() {
-            return Ok(());
-        }
-        let stopped = || Arc::new(io::Error::other("the thread that saves tables stopped"));
-        Err(Error::NotSaved(now.error.clone().unwrap_or_else(stopped)))
-    }
 }
 
-impl Drop for Saver {
+impl Drop for Background {
     fn drop(&mut self) {
-        lock(&self.state.0).ended = true;
-        self.state.1.notify_all();
+        self.signal.change(|now| now.ended = true);
         if let Some(thread) = self.thread.take() {
             // It fails only if the thread panicked, and then it is gone.
             let _ = thread.join();
         }
+    }
+}
+
+impl Signal {
+    fn change(&self, change: impl FnOnce(&mut Progress)) {
+        change(&mut lock(&self.0.0));
+        self.0.1.notify_all();
+    }
+
+    fn wait_while(&self, condition: impl FnMut(&mut Progress) -> bool) -> MutexGuard<'_, Progress> {
+        self.0
+            .1
+            .wait_while(lock(&self.0.0), condition)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks for all the work that there is, without waiting for it.
+    fn wake(&self) {
+        self.change(|now| now.wanted = true);
+    }
+
+    /// Asks for work until this is true. Fails if the work does.
+    fn wait_until(&self, is_done: impl Fn() -> bool) -> Result<(), Arc<io::Error>> {
+        if is_done() {
+            return Ok(());
+        }
+        let mut before = 0;
+        self.change(|now| {
+            before = now.attempts;
+            now.wanted = true;
+        });
+        let has_failed = |now: &Progress| now.attempts > before && now.error.is_some();
+        let now = self.wait_while(|now| !is_done() && !now.ended && !has_failed(now));
+        if is_done() {
+            return Ok(());
+        }
+        let stopped = || Arc::new(io::Error::other("a background thread stopped"));
+        Err(now.error.clone().unwrap_or_else(stopped))
     }
 }
 
@@ -335,18 +392,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn wait_while<'a, T>(
-    changed: &Condvar,
-    guard: MutexGuard<'a, T>,
-    condition: impl FnMut(&mut T) -> bool,
-) -> MutexGuard<'a, T> {
-    changed
-        .wait_while(guard, condition)
-        .unwrap_or_else(PoisonError::into_inner)
+/// Waits until the store can take the next commit, or until saving a table fails.
+fn make_room(store: &store::Store, saver: &Signal) -> Result<(), Error> {
+    // A stopped store refuses the commit by itself.
+    if store.shared().is_stopped() {
+        return Ok(());
+    }
+    saver
+        .wait_until(|| !store.must_wait())
+        .map_err(Error::NotSaved)
+}
+
+/// Slows commits down while merging is behind, more and more the further it is.
+fn pause(backlog: usize, last_commit: Duration) {
+    if backlog > 0 {
+        let backlog = u32::try_from(backlog).unwrap_or(u32::MAX);
+        thread::sleep(last_commit.saturating_mul(backlog).min(4 * MOST_PAUSE) / 4);
+    }
 }
 
 /// The writer thread: saves commits until nobody can send any more.
-fn run(store: &mut store::Store, saver: &Saver, mut jobs: mpsc::Receiver<Job>) {
+fn run(store: &mut store::Store, saver: &Signal, mut jobs: mpsc::Receiver<Job>) {
     // The program can have ended before a full table was saved.
     saver.wake();
     let mut waiting = Vec::new();
@@ -365,7 +431,12 @@ fn run(store: &mut store::Store, saver: &Saver, mut jobs: mpsc::Receiver<Job>) {
             }
 
             let had_full_table = store.shared().has_full_table();
-            let result = saver.make_room(store).and_then(|()| store.commit(&group));
+            let result = make_room(store, saver).and_then(|()| {
+                let start = Instant::now();
+                let result = store.commit(&group);
+                pause(store.shared().backlog(), start.elapsed());
+                result
+            });
             if !had_full_table && store.shared().has_full_table() {
                 saver.wake();
             }

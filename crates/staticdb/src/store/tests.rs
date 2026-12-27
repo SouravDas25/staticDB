@@ -7,6 +7,7 @@ use super::*;
 use crate::disk::fake::{FakeDisk, Fault, Random};
 use crate::format::{GROUP_HEAD, HEADER, write_commits, write_group};
 use crate::object::DataType;
+use crate::table::Cursor;
 
 const FIRST_WAL: &str = "wal/000001.wal";
 /// Tables are full after a few commits, only some of their heads fit in memory, and the
@@ -16,6 +17,14 @@ const SMALL: Settings = Settings {
     heads: 1500,
     growth: 4,
     manifest: 300,
+    merging: Limits {
+        new_tables: 3,
+        ratio: 2,
+        smallest_level: 1,
+        table: 1,
+        new_together: 30,
+        step: 6,
+    },
 };
 /// Everything stays in one memory table.
 const LARGE: Settings = Settings {
@@ -29,8 +38,83 @@ fn open(disk: &FakeDisk, settings: Settings) -> Result<(Store, Recovery), Error>
     Store::open(Arc::new(disk.clone()), settings)
 }
 
+/// Every key and its object, read from everywhere. It also checks that everything is where
+/// it belongs.
 fn objects(store: &Store) -> Objects {
-    store.shared().objects()
+    let shared = store.shared();
+    let layers = shared.now().0;
+    let mut reader = shared.reader().unwrap();
+    let mut newest = BTreeMap::new();
+    let mut add = |key: String, commit_no: CommitNo, object: Option<Object>| {
+        if let Some((older, _)) = newest.insert(key, (commit_no, object)) {
+            assert!(older < commit_no, "an older change is above a newer one");
+        }
+    };
+    let levels = layers.tables.levels.iter();
+    for (depth, level) in levels.enumerate() {
+        assert!(level.is_sorted_by(|a, b| a.start < b.start));
+        for (at, part) in level.iter().enumerate() {
+            let end = level.get(at + 1).map(|next| &next.start);
+            for (key, commit_no, object) in scan(shared, part, &mut reader) {
+                let hash = shared.hasher.hash(&key);
+                assert!(end.is_none_or(|end| !end.is_before(hash, &key)));
+                assert!(
+                    depth > 0 || object.is_some(),
+                    "a delete is kept for nothing"
+                );
+                add(key, commit_no, object);
+            }
+        }
+    }
+    for part in &layers.tables.new {
+        for (key, commit_no, object) in scan(shared, part, &mut reader) {
+            add(key, commit_no, object);
+        }
+    }
+    let full = layers.full.iter().map(|full| &full.memory);
+    for memory in full.chain([&layers.memory]) {
+        let result: Result<(), ()> = memory.each_newest(|key, commit_no, object| {
+            add(key.to_owned(), commit_no, object.cloned());
+            Ok(())
+        });
+        result.unwrap();
+    }
+    newest
+        .into_iter()
+        .filter_map(|(key, (_, object))| Some((key, object?)))
+        .collect()
+}
+
+/// The part of a table that counts, in order.
+fn scan(
+    shared: &Shared,
+    part: &Part,
+    reader: &mut Reader,
+) -> Vec<(String, CommitNo, Option<Object>)> {
+    let mut all = Vec::new();
+    let mut cursor = Cursor::open(&part.table, &part.start, &shared.hasher, reader).unwrap();
+    while let Some(now) = &mut cursor {
+        let object = now.object().map(|(data_type, bytes)| Object {
+            data_type: data_type.clone(),
+            bytes: bytes.into(),
+        });
+        all.push((now.key().key.to_owned(), now.commit_no(), object));
+        if !now.advance(&shared.hasher, reader).unwrap() {
+            cursor = None;
+        }
+    }
+    all
+}
+
+/// One step of merging. Gives `false` if there is nothing to do.
+fn merge(store: &Store, everything: bool) -> io::Result<bool> {
+    let mut reader = store.shared().reader().unwrap();
+    store.shared().merge_tables(&mut reader, everything)
+}
+
+/// Merges until there is nothing left to do.
+fn merge_all(store: &Store, everything: bool) {
+    while merge(store, everything).unwrap() {}
 }
 
 /// Commits, and saves a full memory table first if it has to.
@@ -44,7 +128,7 @@ fn commit(store: &mut Store, group: &[Changes]) -> Result<CommitNo, Error> {
 
 /// How many sorted tables there are.
 fn tables(store: &Store) -> usize {
-    store.shared().now().0.tables.len()
+    store.shared().now().0.tables.count()
 }
 
 fn wal_files(disk: &FakeDisk) -> Vec<String> {
@@ -57,12 +141,22 @@ fn set(key: &str, value: &[u8]) -> Changes {
     changes
 }
 
+/// The names of all keys that [`random_changes`] uses. Some are in groups.
+fn random_key(number: usize) -> String {
+    match number {
+        0..12 => format!("{{group{}}}key{}", number / 4, number % 4),
+        _ => format!("key{number}"),
+    }
+}
+
+const RANDOM_KEYS: usize = 30;
+
 /// A few random changes. There are few keys, so they are often replaced and deleted.
 fn random_changes(random: &mut Random) -> Changes {
     let types = ["block", "text/plain", "image/png"];
     let mut changes = Changes::new();
     for _ in 0..=random.below(3) {
-        let key = format!("{{group{}}}key{}", random.below(3), random.below(4));
+        let key = random_key(random.below(RANDOM_KEYS));
         if random.chance(25) {
             changes.delete(&key).unwrap();
         } else {
@@ -95,15 +189,13 @@ fn after(objects: &Objects, group: &[Changes]) -> Objects {
 fn check_reads(store: &Store, expected: &Objects) {
     let shared = store.shared();
     let mut reader = shared.reader().unwrap();
-    for group in 0..3 {
-        for key in 0..5 {
-            let key = format!("{{group{group}}}key{key}");
-            let object = match shared.get(&key) {
-                Answer::Known(object) => object,
-                Answer::OnDisk(search) => shared.search(&search, &mut reader).unwrap(),
-            };
-            assert_eq!(object.as_ref(), expected.get(&key));
-        }
+    let missing = ["{group1}key4", "missing"].map(str::to_owned);
+    for key in (0..RANDOM_KEYS).map(random_key).chain(missing) {
+        let object = match shared.get(&key) {
+            Answer::Known(object) => object,
+            Answer::OnDisk(search) => shared.search(&search, &mut reader).unwrap(),
+        };
+        assert_eq!(object.as_ref(), expected.get(&key), "{key}");
     }
 }
 
@@ -111,27 +203,23 @@ fn check_reads(store: &Store, expected: &Objects) {
 fn check_slots(store: &Store) {
     let shared = store.shared();
     let slots = shared.pages.slots();
-    let used: u32 = shared
-        .now()
-        .0
-        .tables
-        .iter()
-        .flat_map(|table| table.info().ranges)
-        .map(|range| range.count)
-        .sum();
-    assert_eq!(slots.total() - slots.free(), 1 + used);
+    let tables = &shared.now().0.tables;
+    let parts = tables.levels.iter().flatten().chain(&tables.new);
+    let used = parts.map(|part| part.table.blocks().div_ceil(16));
+    assert_eq!(slots.total() - slots.free(), 1 + used.sum::<u32>());
 }
 
 /// One store that lives through many faults, crashes and restarts.
 ///
 /// `possible` holds every state that the store may be in. It has more than one only
 /// while the result of a commit is unknown.
-fn live(seed: u64) -> [u64; 6] {
+fn live(seed: u64) -> [u64; 8] {
     let mut random = Random(seed);
     let mut disk = FakeDisk::new(seed);
     let mut possible = vec![Objects::new()];
     let [mut saved, mut not_saved, mut unknown, mut failed_opens] = [0; 4];
     let [mut saved_tables, mut failed_tables] = [0; 2];
+    let [mut merges, mut failed_merges] = [0; 2];
     for _ in 0..12 {
         let step = 1 + random.below(40) as u64;
         disk.plan(match random.below(8) {
@@ -155,6 +243,14 @@ fn live(seed: u64) -> [u64; 6] {
                             Err(_) => failed_tables += 1,
                         }
                         assert_eq!(objects(&store), now);
+                    }
+                    if random.chance(30) {
+                        match merge(&store, random.chance(20)) {
+                            Ok(is_done) => merges += u64::from(is_done),
+                            Err(_) => failed_merges += 1,
+                        }
+                        assert_eq!(objects(&store), now);
+                        check_slots(&store);
                     }
                     let group: Vec<_> = (0..=random.below(3))
                         .map(|_| random_changes(&mut random))
@@ -194,6 +290,8 @@ fn live(seed: u64) -> [u64; 6] {
         failed_opens,
         saved_tables,
         failed_tables,
+        merges,
+        failed_merges,
     ]
 }
 
@@ -205,22 +303,24 @@ fn random_lives() {
             .map(|thread| scope.spawn(move || live_all((thread..3000).step_by(THREADS as usize))))
             .collect();
         let counts = threads.into_iter().map(|thread| thread.join().unwrap());
-        counts.fold([0; 6], add)
+        counts.fold([0; 8], add)
     });
-    println!("commits saved, not saved, unknown, failed opens, tables saved, failed: {totals:?}");
+    println!(
+        "commits saved, not saved, unknown, failed opens, tables saved, failed, merges, failed: {totals:?}"
+    );
     assert!(totals.iter().all(|&total| total > 500), "{totals:?}");
 }
 
-fn live_all(seeds: impl Iterator<Item = u64>) -> [u64; 6] {
+fn live_all(seeds: impl Iterator<Item = u64>) -> [u64; 8] {
     seeds
         .map(|seed| {
             let result = std::panic::catch_unwind(|| live(seed));
             result.unwrap_or_else(|_| panic!("seed {seed} failed, see above"))
         })
-        .fold([0; 6], add)
+        .fold([0; 8], add)
 }
 
-fn add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+fn add(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
     std::array::from_fn(|i| a[i] + b[i])
 }
 
@@ -240,8 +340,11 @@ fn power_cut_at_every_step() {
                 return (sure, next);
             }
             sure = next;
+            // Failed merges change nothing.
+            while !store.shared().is_stopped() && merge(&store, false).unwrap_or(false) {}
         }
-        assert!(tables(&store) > 3);
+        let levels = store.shared().now().0.tables.levels.len();
+        assert!(disk.power_is_off() || levels > 1, "{levels}");
         (sure.clone(), sure)
     };
     let disk = FakeDisk::new(1);
@@ -588,6 +691,142 @@ fn a_table_that_cannot_be_saved_is_kept_in_memory() {
     assert!(stopped >= 2 && tried_again >= 4, "{stopped} {tried_again}");
 }
 
+/// Replacing and deleting for a long time must not make the page file longer and longer.
+#[test]
+fn space_is_used_again() {
+    let mut disk = FakeDisk::new(1);
+    let mut random = Random(1);
+    let mut total = Vec::new();
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    let mut expected = Objects::new();
+    for round in 0..3000 {
+        let group = [random_changes(&mut random)];
+        commit(&mut store, &group).unwrap();
+        expected = after(&expected, &group);
+        merge_all(&store, false);
+        if round % 1000 == 999 {
+            assert_eq!(objects(&store), expected);
+            total.push(store.shared().pages.slots().total());
+            // Also after opening it again.
+            disk = disk.after_power_cut(round);
+            store = open(&disk, SMALL).unwrap().0;
+        }
+    }
+    assert!(total[2] <= total[0] * 5 / 4, "{total:?}");
+
+    let mut nothing = Changes::new();
+    for key in expected.keys() {
+        nothing.delete(key).unwrap();
+    }
+    commit(&mut store, &[nothing]).unwrap();
+    // This makes the memory table full, so that the deletes are saved.
+    commit(&mut store, &[set("filler", &[1; 6000])]).unwrap();
+    commit(&mut store, &[set("filler", b"")]).unwrap();
+    store.shared().save_full_table().unwrap();
+    merge_all(&store, true);
+    let layers = store.shared().now().0;
+    assert_eq!((layers.tables.count(), layers.full.len()), (1, 0));
+    assert_eq!(objects(&store).len(), 1);
+    drop(layers);
+    let slots = store.shared().pages.slots();
+    assert_eq!(slots.total() - slots.free(), 2);
+}
+
+/// A disk with enough tables for a merge that takes several steps.
+fn before_merging() -> (FakeDisk, Objects) {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, MANY_STEPS).unwrap();
+    for round in 0..20 {
+        let mut changes = Changes::new();
+        for number in 0..4 {
+            let key = format!("key{}", (number * 7 + round * 3) % 40);
+            let value = vec![round; 1700];
+            changes.set(&key, value, DataType::Block).unwrap();
+        }
+        changes.delete(&format!("key{round}")).unwrap();
+        commit(&mut store, &[changes]).unwrap();
+        if round < 14 {
+            merge_all(&store, false);
+        }
+    }
+    let objects = objects(&store);
+    (disk, objects)
+}
+
+/// Each step of merging does as little as possible.
+const MANY_STEPS: Settings = Settings {
+    merging: Limits {
+        new_tables: 2,
+        step: 1,
+        ..SMALL.merging
+    },
+    ..SMALL
+};
+
+/// Fails and cuts the power at every step of some merges.
+#[test]
+fn a_failed_merge_changes_nothing() {
+    let (start, expected) = before_merging();
+    let work = |disk: &FakeDisk| -> io::Result<Store> {
+        let (store, _) = open(disk, MANY_STEPS).unwrap();
+        disk.plan(Fault::None);
+        while merge(&store, true)? {}
+        Ok(store)
+    };
+    let disk = start.after_kill();
+    let store = work(&disk).unwrap();
+    assert_eq!(objects(&store), expected);
+    let steps = disk.steps();
+    assert!(steps > 60, "{steps}");
+
+    let try_fault = |fault: Fault| -> [u32; 2] {
+        let disk = start.after_kill();
+        let (store, _) = open(&disk, MANY_STEPS).unwrap();
+        disk.plan(fault);
+        let error = loop {
+            match merge(&store, true) {
+                Ok(true) => {}
+                Ok(false) => panic!("{fault:?} never happened"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(objects(&store), expected, "{fault:?}: {error}");
+        check_slots(&store);
+        let mut outcomes = [0; 2];
+        if store.is_stopped() {
+            assert!(merge(&store, true).is_err());
+            outcomes[0] = 1;
+        } else if matches!(fault, Fault::Fail(_) | Fault::Forget(_)) {
+            merge_all(&store, true);
+            assert_eq!(objects(&store), expected);
+            outcomes[1] = 1;
+        }
+        for seed in 0..5 {
+            let (store, _) = open(&disk.after_power_cut(seed), MANY_STEPS).unwrap();
+            assert_eq!(objects(&store), expected, "{fault:?}, seed {seed}");
+            check_slots(&store);
+            merge_all(&store, true);
+            assert_eq!(objects(&store), expected, "{fault:?}, seed {seed}");
+        }
+        outcomes
+    };
+    let faults = [Fault::Fail, Fault::Forget, Fault::Broken, Fault::PowerCut];
+    let outcomes = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..16)
+            .map(|thread| {
+                let steps = (1 + thread..=steps).step_by(16);
+                let faults = steps.flat_map(|step| faults.map(|fault| fault(step)));
+                scope.spawn(|| faults.map(try_fault).collect::<Vec<_>>())
+            })
+            .collect();
+        let outcomes = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap());
+        outcomes.fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+    });
+    assert!(outcomes.iter().all(|&count| count > 20), "{outcomes:?}");
+}
+
 #[test]
 fn a_missing_store_file_does_not_start_over() {
     let disk = FakeDisk::new(1);
@@ -728,6 +967,7 @@ fn readers_see_whole_commits() {
     std::thread::scope(|scope| {
         let _end = SetOnDrop(&done);
         scope.spawn(|| save_tables_until(&done, &shared));
+        scope.spawn(|| merge_tables_until(&done, &shared));
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
@@ -764,7 +1004,6 @@ fn readers_see_whole_commits() {
             assert!(reader.join().unwrap() > 5);
         }
     });
-    assert!(tables(&store) > 5);
     check_slots(&store);
 }
 
@@ -781,6 +1020,15 @@ fn save_tables_until(done: &AtomicBool, shared: &Shared) {
     while !done.load(Ordering::Relaxed) {
         shared.save_full_table().unwrap();
         std::thread::yield_now();
+    }
+}
+
+fn merge_tables_until(done: &AtomicBool, shared: &Shared) {
+    let mut reader = shared.reader().unwrap();
+    while !done.load(Ordering::Relaxed) {
+        if !shared.merge_tables(&mut reader, false).unwrap() {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -807,6 +1055,7 @@ fn layers_and_commits_always_fit_together() {
     std::thread::scope(|scope| {
         let _end = SetOnDrop(&done);
         scope.spawn(|| save_tables_until(&done, &shared));
+        scope.spawn(|| merge_tables_until(&done, &shared));
         // Some check only one key, so that they get more snapshots.
         for older in [0, 0, 0, 0, 3, 3] {
             let (shared, done) = (&shared, &done);
@@ -835,5 +1084,6 @@ fn layers_and_commits_always_fit_together() {
             commit(&mut store, number);
         }
     });
-    assert!(tables(&store) > 1900);
+    assert_eq!(objects(&store).len(), 2001);
+    check_slots(&store);
 }

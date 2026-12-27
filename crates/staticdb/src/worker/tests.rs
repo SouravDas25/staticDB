@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use super::*;
+use crate::compaction::Limits;
 use crate::disk::fake::{FakeDisk, Fault, Random};
 use crate::object::DataType;
 
@@ -12,6 +13,14 @@ const SMALL: Settings = Settings {
     heads: 10_000,
     growth: 16,
     manifest: 2000,
+    merging: Limits {
+        new_tables: 4,
+        ratio: 4,
+        smallest_level: 100,
+        table: 30,
+        new_together: 200,
+        step: 100,
+    },
 };
 
 fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<CommitNo, Error>>) {
@@ -48,15 +57,16 @@ fn temporary_folder(name: &str) -> PathBuf {
 /// Runs the writer with these jobs already waiting, and gives the number of flushes.
 fn save(disk: &FakeDisk, jobs: impl IntoIterator<Item = Job>) -> u64 {
     let (mut store, _) = open(disk, Settings::NORMAL);
-    let saver = Saver::start(store.shared()).unwrap();
+    let merger = start_merger(store.shared()).unwrap();
+    let saver = start_saver(store.shared(), merger.signal.clone()).unwrap();
     let before = disk.flushes();
     let (sender, receiver) = mpsc::channel(QUEUE);
     for job in jobs {
         assert!(sender.try_send(job).is_ok());
     }
     drop(sender);
-    run(&mut store, &saver, receiver);
-    drop(saver);
+    run(&mut store, &saver.signal, receiver);
+    drop((saver, merger));
     disk.flushes() - before
 }
 
@@ -72,7 +82,10 @@ fn waiting_commits_share_one_flush() {
     }
     let (store, recovery) = open(&disk.after_power_cut(1), Settings::NORMAL);
     assert_eq!(recovery.commits, 500);
-    assert_eq!(store.shared().objects().len(), 500);
+    for i in 0..500 {
+        let key = format!("key{i}");
+        assert!(matches!(store.shared().get(&key), Answer::Known(Some(_))));
+    }
 }
 
 #[test]
