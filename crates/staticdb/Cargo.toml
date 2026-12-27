@@ -12,16 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-crc32fast.workspace = true
-staticdb-disk.workspace = true
-staticdb-engine.workspace = true
-staticdb-joint.workspace = true
-staticdb-types.workspace = true
-tokio.workspace = true
+staticdb-store.workspace = true
 
 [dev-dependencies]
-mimalloc.workspace = true
-staticdb-disk = { workspace = true, features = ["testing"] }
-staticdb-engine = { workspace = true, features = ["testing"] }
-staticdb-types = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

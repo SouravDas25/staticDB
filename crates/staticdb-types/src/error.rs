@@ -1,4 +1,4 @@
-//! The one error type of the engine.
+//! The one error type of StaticDB.
 
 use std::fmt;
 use std::io;

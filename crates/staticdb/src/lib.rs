@@ -3,27 +3,12 @@
 //! A [`Database`] is spread over one or more folders, usually one on each SSD. See
 //! `docs/rust-engine-design.md` for the design and the order of work.
 //!
-//! This crate decides which store gets what, and moves data between them. Everything about a
-//! single store is in `staticdb-engine`.
+//! This is the only crate that is meant for programs. The work is done in `staticdb-store`.
 
-/// With the allocator of Windows, tests with many threads mostly wait for each other. This
-/// one makes them about eight times faster.
-#[cfg(test)]
-#[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-mod database;
-mod members;
-mod mover;
-mod opening;
-mod options;
-mod problems;
-mod router;
-
-pub use database::Database;
-pub use options::{Folder, Options};
-pub use staticdb_engine::{Changes, Fill, Recovery, Status, Upload, ValueStream};
-pub use staticdb_types::{DataType, Error, Label, Object};
+pub use staticdb_store::{
+    Changes, DataType, Database, Error, Fill, Folder, Label, Object, Options, Recovery, Status,
+    Upload, ValueStream,
+};
 
 /// The version of this library.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

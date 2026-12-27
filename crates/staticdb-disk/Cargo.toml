@@ -1,6 +1,6 @@
 [package]
 name = "staticdb-disk"
-description = "Files, slots and checksums for StaticDB"
+description = "One store of StaticDB on one disk: its log, tables, merging and large values"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,13 +12,16 @@ publish.workspace = true
 workspace = true
 
 [features]
-testing = ["staticdb-types/testing"]
+testing = ["staticdb-files/testing", "staticdb-types/testing"]
 
 [dependencies]
-crc32fast.workspace = true
-fs4.workspace = true
-getrandom.workspace = true
+staticdb-files.workspace = true
+staticdb-joint.workspace = true
 staticdb-types.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
+mimalloc.workspace = true
+staticdb-files = { workspace = true, features = ["testing"] }
 staticdb-types = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

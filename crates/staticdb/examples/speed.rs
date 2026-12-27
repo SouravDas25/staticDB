@@ -1,4 +1,4 @@
-//! Measures the engine on a real disk. It takes about a minute and 4 GB.
+//! Measures the database on a real disk. It takes about a minute and 4 GB.
 //!
 //! ```text
 //! cargo run --release --example speed -- <new folder> [<another one> ...]

@@ -117,7 +117,8 @@ keys makes two commits, and after a crash it can find only the first one.
 | Store | Finds out which disk has a key, from its partition key. Has the list of collections, and moves partitions | Files, WAL, tables, slots |
 | Disk, one per SSD | Saves and finds the bytes of a key, and survives crashes. Everything on its SSD is its own business | Structs, collections, partition keys, other disks |
 
-These names differ from the rest of this document: what is called "store" there is a disk here.
+These names differ from the rest of this document: what is called "store" there is a disk here. The
+crates have the new names already, but in the code, the type for one disk is still called `Store`.
 
 The disk deals only in bytes. It is given a key, and it answers with the value or with "I do not have
 this key":
@@ -146,14 +147,16 @@ packs small objects into tables, and saves the places in the manifest without lo
 about 24 bytes of memory for each, or 24 GB for a billion. The index of a table says which 4 KiB to
 read instead.
 
-| Crate | Comes from |
+| Crate | What is in it |
 |---|---|
-| `staticdb` | The API of today, later with structs |
-| `staticdb-store` | What `staticdb` does today with several stores |
-| `staticdb-disk` | `staticdb-engine` |
-| `staticdb-files` | `staticdb-disk`: Log and Pages. Only the disk uses it |
+| `staticdb` | The API, later with structs |
+| `staticdb-store` | Finds the disk for each key, and moves data |
+| `staticdb-disk` | Everything on one SSD |
+| `staticdb-files` | Log and Pages. The disk uses it, and the store for its few files, such as `STORE` |
 | `staticdb-bitmap` | The map of free slots, now in `slots.rs`. Finds, marks and frees numbers, and knows nothing about files. Only Pages uses it |
-| `staticdb-types` | Stays |
+| `staticdb-types` | Keys, objects and errors |
+
+All but `staticdb-bitmap` exist. `staticdb-joint` goes away with joint commits.
 
 The WAL and the manifest stay modules of the disk. Only the disk uses them, and they describe its own
 tables.
@@ -445,7 +448,8 @@ Files get a new format version, and older stores cannot be opened.
 
 ### Order of work
 
-1. The crates get their new names, and `staticdb` is split into the API and the store. Files only move.
+1. **Done.** The crates have their new names, and `staticdb` is split into the API and the store. Files
+   only moved.
 2. Collections and addresses of three parts. Keys become bytes instead of text. Files get the new format
    version here.
 3. The table of partitions instead of ranges, and one partition key for each commit. A partition is a
@@ -1383,26 +1387,27 @@ A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
 | Crate | Contents | Knows nothing about | Added in |
 |---|---|---|---|
 | `staticdb-types` | Keys and their hashes, key ranges, objects, errors | Files | Step 6 |
-| `staticdb-disk` | Everything that touches files: the disk, the page file with its slots, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
+| `staticdb-files` | Everything that touches files: the disk, the page file with its slots, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
 | `staticdb-joint` | Decides whether a commit over several stores counts, while running and after a crash | Files and stores | Step 6 |
-| `staticdb-engine` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores | Step 6 |
-| `staticdb` | The whole database: which store gets what, moving data, the API for programs, later the query language | What is inside a store | Step 1 |
+| `staticdb-disk` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores | Step 6 |
+| `staticdb-store` | The whole database: which store gets what, and moving data | What is inside a store | Step 6 |
+| `staticdb` | The API for programs, later the query language | Where data is | Step 1 |
 | `staticdb-cli` | Command-line shell | | Step 1 |
 | `staticdb-server` | HTTP server, later replication and cluster | | Step 9 |
 | `staticdb-python` | Python package, using PyO3 | | Step 10 |
 
 ```
-staticdb ──► staticdb-engine ──► staticdb-disk ──► staticdb-types
-    │               └──────────► staticdb-joint ──────────┘
-    └── opens the disks and settles joint commits itself
+staticdb ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-types
+                   │                  └─────────► staticdb-joint ──────────┘
+                   └── opens the disks and settles joint commits itself
 ```
 
 Rules for the borders between the crates:
 
 - **Only downwards.** A crate uses the ones below it, and never the other way round. The compiler
   makes sure of that. Inside a crate, modules do not use each other in circles either.
-- **Each file format stays inside the crate that writes the file.** The engine has the WAL, the
-  manifest and the sorted tables. `staticdb` has the `STORE` file. `staticdb-disk` only knows
+- **Each file format stays inside the crate that writes the file.** `staticdb-disk` has the WAL, the
+  manifest and the sorted tables. `staticdb-store` has the `STORE` file. `staticdb-files` only knows
   headers, groups and blocks.
 - **Data is shared as the types of `staticdb-types`,** or as handles that say nothing about what is
   behind them, such as `Upload`, `Ticket` and `Transfer`.
@@ -1425,12 +1430,12 @@ Roughly from the top layer down:
 |---|---|---|
 | `staticdb` | `query` | Reads and runs the query language. Step 7 |
 | | `session` | Pending changes, commit and rollback. Step 7 |
-| | `database` | What programs use |
+| `staticdb-store` | `database` | What programs use |
 | | `mover` | Moves ranges between stores, and decides when |
 | | `router` | Finds the store for each key, splits commits, and puts their parts into the queues |
 | | `opening` | Opens all stores, and lets them settle what a crash left open |
 | | `members` | Which stores belong to a database. Makes, adds and removes them |
-| `staticdb-engine` | `worker` | A store's threads and queues. This is the store that others use |
+| `staticdb-disk` | `worker` | A store's threads and queues. This is the store that others use |
 | | `transfer` | Copies a range of keys to another store, and prepares the handover |
 | | `stream` | Values as streams, for upload and download |
 | | `store` | A store's logic: `opening` and recovery, `commits`, and in `shared` reading, saving tables and merging |
@@ -1444,7 +1449,7 @@ Roughly from the top layer down:
 | | `wal`, `entries` | Writes and replays the WAL, and what its entries look like |
 | | `changes`, `handover` | The changes of a commit, and what it says when a range moves |
 | `staticdb-joint` | | Decides about joint commits |
-| `staticdb-disk` | `log`, `groups` | A file of groups with one flush each, used for the WAL and the manifest |
+| `staticdb-files` | `log`, `groups` | A file of groups with one flush each, used for the WAL and the manifest |
 | | `pages`, `slots` | Reads and writes checked blocks in `pages.dat`, and which slots are free |
 | | `disk` | The only module that touches files. Tests swap in a fake one |
 | `staticdb-types` | `hash`, `ranges` | Key hash, key groups and hash ranges |

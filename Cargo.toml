@@ -14,8 +14,9 @@ publish = false
 [workspace.dependencies]
 staticdb = { path = "crates/staticdb" }
 staticdb-disk = { path = "crates/staticdb-disk" }
-staticdb-engine = { path = "crates/staticdb-engine" }
+staticdb-files = { path = "crates/staticdb-files" }
 staticdb-joint = { path = "crates/staticdb-joint" }
+staticdb-store = { path = "crates/staticdb-store" }
 staticdb-types = { path = "crates/staticdb-types" }
 
 crc32fast = "1.5.6"

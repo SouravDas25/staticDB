@@ -1,0 +1,1030 @@
+//! A store's threads and queues.
+//!
+//! Callers wait in async code, which does not hold a thread. Ordinary threads do all of
+//! the disk work: one makes the commits, one saves full memory tables, one merges sorted
+//! tables, one flushes large values, and several read and write the page file.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::io;
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncRead;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+use crate::changes::{Changes, Upload, Uploaded};
+use crate::entries::{MAX_ENTRIES, MOST_ENTRY_HEAD};
+use crate::large::{Large, UnflushedValue, Uploading};
+use crate::queue::{Place, Queue, Received};
+use crate::space::Fill;
+use crate::store;
+use crate::store::{Answer, Flushed, Found, Shared, Ticket, Value, Waiting};
+use crate::stream::{DiskJob, ValueStream, no_answer, read_part, start_job};
+use crate::wal::Recovery;
+use staticdb_files::{Disk, PageFile};
+use staticdb_joint::Wake;
+use staticdb_types::{CommitNo, Error, Object, Territory};
+
+/// How many commits can wait, and how many reads. Past that, callers wait for a place in the
+/// queue.
+const QUEUE: usize = 1024;
+/// How many threads read and write the page file for callers. An SSD does many things at
+/// once.
+const DISK_THREADS: usize = 16;
+/// How many threads merge tables at the same time.
+const MERGERS: usize = 4;
+/// How many times saving a memory table waits for merging to make room, before it fails.
+const MERGE_ROUNDS: usize = 5;
+/// The longest that commits are held up at once so that merging can keep up.
+const MOST_PAUSE: Duration = Duration::from_millis(100);
+/// How long a store without new commits waits until it writes down how joint commits ended.
+const NOTE_AFTER: Duration = Duration::from_millis(100);
+
+/// What a store is doing, for monitoring.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Status {
+    /// The number of the store. It never changes.
+    pub store: u32,
+    /// How many bytes the store may take.
+    pub limit: u64,
+    /// How many bytes it takes now. Free space inside its files does not count.
+    pub used: u64,
+    /// How many bytes can still be written before new values are refused.
+    pub free: u64,
+    /// Whether it is time to make room.
+    pub fill: Fill,
+    /// Which share of all keys the store has, from 0 to 1.
+    pub share: f64,
+    /// How many commits and uploads were refused because the store was full.
+    pub refused: u64,
+    /// How many keys have a value over 256 KiB.
+    pub large_values: usize,
+    /// How many sorted tables wait to be merged. With more than 8, commits are slowed down.
+    pub unmerged_tables: usize,
+    /// How many times the store has tried to save commits, and how long that took in total.
+    /// Commits that wait at the same time are saved together.
+    pub saves: u64,
+    /// See [`Status::saves`].
+    pub save_time: Duration,
+    /// Whether commits are refused until the database is opened again, because a flush
+    /// failed or a store is missing that would have to be asked about a commit.
+    pub is_stopped: bool,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    refused: AtomicU64,
+    saves: AtomicU64,
+    save_nanos: AtomicU64,
+}
+
+type Answered<T> = oneshot::Sender<Result<T, Error>>;
+
+/// Something for the writer thread.
+enum Job {
+    /// It has a place in the queue until it is saved, unless it comes from the mover.
+    Commit(Waiting, Option<Place>),
+    Compact(Answered<()>),
+    /// Something was refused because there is too little room, so look for more.
+    MakeRoom,
+    /// Merging is as far as it can get without what is in memory: a full table that is not
+    /// saved yet, or deletes that would make room.
+    SaveEarly,
+    /// Save what is in memory as a sorted table, whatever it is.
+    SaveMemory,
+    /// Another store has settled something.
+    Settled,
+}
+
+/// A store with its threads.
+pub struct Store {
+    jobs: Arc<Queue<Job>>,
+    wake: Wake,
+    disk: mpsc::UnboundedSender<DiskJob>,
+    flushes: mpsc::UnboundedSender<Answered<Flushed>>,
+    /// How many reads can still be started. Streams have their own limit.
+    reads: Semaphore,
+    shared: Arc<Shared>,
+    counters: Arc<Counters>,
+    recovery: Recovery,
+    /// Ends when all threads have finished and the folder is unlocked.
+    closed: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.jobs.close();
+    }
+}
+
+impl Store {
+    /// Starts the threads of an open store.
+    pub fn start(mut store: store::Store, recovery: Recovery) -> io::Result<Self> {
+        /// Lets nobody wait for the writer if it is gone, even if it panicked.
+        struct End(Arc<Queue<Job>>);
+        impl Drop for End {
+            fn drop(&mut self) {
+                self.0.end();
+            }
+        }
+
+        let jobs = Arc::new(Queue::new(QUEUE));
+        let (disk, disk_jobs) = mpsc::unbounded_channel();
+        let (flushes, waiting_flushes) = mpsc::unbounded_channel();
+        let (finished, closed) = oneshot::channel();
+        let shared = Arc::clone(store.shared());
+        let counters = Arc::<Counters>::default();
+        let mut threads = start_disk_threads(&shared, disk_jobs)?;
+        threads.push(start_flusher(&shared, waiting_flushes)?);
+        let background = Background::start(&shared, &jobs)?;
+
+        let (queue, writer_counters) = (End(Arc::clone(&jobs)), Arc::clone(&counters));
+        spawn("staticdb-writer", move || {
+            run(&mut store, &background, &writer_counters, &queue.0);
+            drop(queue);
+            store.shared().close();
+            drop(background);
+            for thread in threads {
+                // It fails only if the thread panicked, and then it is gone.
+                let _ = thread.join();
+            }
+            // The store is gone after this, so its folder is unlocked.
+            drop(store);
+            let _ = finished.send(());
+        })?;
+        let to_writer = Arc::downgrade(&jobs);
+        let wake = move || {
+            if let Some(jobs) = to_writer.upgrade() {
+                // If the writer is gone, there is nothing to wake.
+                let _ = jobs.send(Job::Settled);
+            }
+        };
+        Ok(Self {
+            jobs,
+            wake: Arc::new(wake),
+            disk,
+            flushes,
+            reads: Semaphore::new(QUEUE),
+            shared,
+            counters,
+            recovery,
+            closed: Mutex::new(Some(closed)),
+        })
+    }
+
+    /// Only for this crate and for tests.
+    pub(crate) const fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    pub fn number(&self) -> u32 {
+        self.shared.store_no()
+    }
+
+    /// The disk, for files that do not belong to this crate.
+    pub fn files(&self) -> &Arc<dyn Disk> {
+        self.shared.disk()
+    }
+
+    pub fn territory(&self) -> Arc<Territory> {
+        self.shared.territory()
+    }
+
+    /// Whether it accepts no commits any more.
+    pub fn is_stopped(&self) -> bool {
+        self.shared.is_stopped()
+    }
+
+    /// Whether it accepts only deletes.
+    pub fn is_full(&self) -> bool {
+        self.shared.is_full()
+    }
+
+    /// How many tables are waiting to be merged, with those that came from other stores.
+    pub fn waiting_tables(&self) -> usize {
+        self.shared.waiting_tables()
+    }
+
+    /// Changes how many bytes the store may take.
+    pub fn set_limit(&self, limit: u64) -> Result<(), Error> {
+        self.shared.set_limit(limit)
+    }
+
+    pub const fn recovery(&self) -> Recovery {
+        self.recovery
+    }
+
+    /// Makes the writer look again at joint commits.
+    pub fn wake(&self) -> Wake {
+        Arc::clone(&self.wake)
+    }
+
+    /// Does this on a disk thread, and waits for the result without holding a thread.
+    async fn on_disk<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Shared, &mut PageFile) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        start_job(&self.disk, work).await.map_err(no_answer)?
+    }
+
+    /// Makes sure that everything written to the page file so far stays there. Everybody who
+    /// waits at the same time shares one flush.
+    async fn flush(&self) -> Result<Flushed, Error> {
+        let (reply, result) = oneshot::channel();
+        // If the thread is gone, nobody answers.
+        let _ = self.flushes.send(reply);
+        result.await.map_err(no_answer)?
+    }
+
+    /// Waits for a place in the queue for commits.
+    pub async fn place(&self) -> Result<Place, Error> {
+        self.jobs.place().await.ok_or(Error::Unavailable)
+    }
+
+    /// Puts a commit into the queue. If the writer is gone, whoever waits for the commit gets
+    /// an error.
+    pub fn send(&self, changes: Changes, ticket: Ticket, place: Option<Place>) {
+        let waiting = Waiting {
+            changes,
+            ticket,
+            refused: None,
+        };
+        let _ = self.jobs.send(Job::Commit(waiting, place));
+    }
+
+    /// Notes that something did not fit, and looks for room.
+    pub fn was_refused(&self) {
+        self.counters.refused.fetch_add(1, Ordering::Relaxed);
+        let _ = self.jobs.send(Job::MakeRoom);
+    }
+
+    /// Says whether it is a good time to write tables again without what was given away.
+    pub fn set_cleaning(&self, is_wanted: bool) {
+        self.shared.set_cleaning(is_wanted);
+        if is_wanted {
+            // This also wakes the thread that merges.
+            let _ = self.jobs.send(Job::MakeRoom);
+        }
+    }
+
+    /// Saves what is in memory as a sorted table, without waiting for it.
+    pub fn save_memory(&self) {
+        let _ = self.jobs.send(Job::SaveMemory);
+    }
+
+    /// Where the value of this key is, if the key belongs to this store.
+    async fn find(&self, key: &str) -> Result<Found<Value>, Error> {
+        let search = match self.shared.get(key)? {
+            Answer::Known(found) => return Ok(found),
+            Answer::OnDisk(search) => search,
+        };
+        // It is only closed together with the store.
+        let _permit = self.reads.acquire().await;
+        self.on_disk(move |shared, file| shared.search(&search, file))
+            .await
+    }
+
+    /// The object of this key, if the key belongs to this store. The whole value is read into
+    /// memory.
+    pub async fn get(&self, key: &str) -> Result<Found<Object>, Error> {
+        let (data_type, value) = match self.find(key).await? {
+            Found::Elsewhere => return Ok(Found::Elsewhere),
+            Found::Here(None) => return Ok(Found::Here(None)),
+            Found::Here(Some(Value::Small(object))) => return Ok(Found::Here(Some(object))),
+            Found::Here(Some(Value::Large(data_type, value))) => (data_type, value),
+        };
+        let read = move |_: &Shared, file: &mut PageFile| {
+            let mut bytes = Vec::new();
+            value.read(file, 0, usize::MAX, &mut bytes)?;
+            Ok(bytes.into())
+        };
+        let bytes = self.on_disk(read).await?;
+        Ok(Found::Here(Some(Object { data_type, bytes })))
+    }
+
+    /// The same as a stream. A large value first waits for one of these permits, because it
+    /// takes [`STREAM_MEMORY`](crate::STREAM_MEMORY).
+    pub async fn get_stream(
+        &self,
+        key: &str,
+        streams: &Arc<Semaphore>,
+    ) -> Result<Found<ValueStream>, Error> {
+        let mut found = self.find(key).await?;
+        let mut memory = None;
+        if matches!(found, Found::Here(Some(Value::Large(..)))) {
+            memory = Some(permit(streams).await);
+            // It is looked up again after waiting. Until then, its slots can be used again.
+            found = self.find(key).await?;
+        }
+        Ok(match found {
+            Found::Elsewhere => Found::Elsewhere,
+            Found::Here(None) => Found::Here(None),
+            Found::Here(Some(Value::Small(object))) => {
+                Found::Here(Some(ValueStream::small(object)))
+            }
+            Found::Here(Some(Value::Large(data_type, value))) => {
+                let memory = match memory {
+                    Some(memory) => memory,
+                    None => permit(streams).await,
+                };
+                let (disk, part) = (self.disk.downgrade(), self.shared.most_small());
+                Found::Here(Some(ValueStream::large(
+                    data_type, value, disk, part, memory,
+                )))
+            }
+        })
+    }
+
+    /// Writes the large values of a commit to this store, which it is for. Some may have been
+    /// uploaded to one of these other stores, and are copied.
+    pub async fn prepare(
+        &self,
+        part: &mut Changes,
+        others: &[Arc<Self>],
+        streams: &Semaphore,
+    ) -> Result<(), Error> {
+        let most_small = self.shared.most_small();
+        let mut written = Vec::new();
+        if part.large(most_small).next().is_some() {
+            let changes = part.clone();
+            let write =
+                move |shared: &Shared, file: &mut PageFile| shared.write_large(&changes, file);
+            written = self.on_disk(write).await?;
+        }
+        let elsewhere = part.uploaded_elsewhere(|large| self.shared.has(large));
+        for (key, value) in elsewhere {
+            let copy = self.copy_large(&value, others, streams).await?;
+            written.push((key, copy));
+        }
+        if !written.is_empty() {
+            let flushed = self.flush().await?;
+            for (key, value) in written {
+                part.set_large(&key, value.after(&flushed))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies a large value from one of the others to this store.
+    async fn copy_large(
+        &self,
+        value: &Arc<Large>,
+        others: &[Arc<Self>],
+        streams: &Semaphore,
+    ) -> Result<UnflushedValue, Error> {
+        let mut others = others.iter();
+        let from = others.find(|store| store.shared.has(value));
+        let from = from.ok_or(Error::Invalid("a value was uploaded to another database"))?;
+        // It is only closed together with the database.
+        let _memory = streams.acquire().await;
+        let size = value.size();
+        let start = move |shared: &Shared, _: &mut PageFile| shared.start_upload(Some(size));
+        let mut writing = self.on_disk(start).await?;
+        let most = self.shared.most_small();
+        let mut done = 0;
+        while done < size {
+            let value = Arc::clone(value);
+            let read = move |_: &Shared, file: &mut PageFile| {
+                let mut part = Vec::new();
+                value.read(file, done, most, &mut part)?;
+                Ok(part)
+            };
+            let part = from.on_disk(read).await?;
+            done += part.len() as u64;
+            let write = move |shared: &Shared, file: &mut PageFile| {
+                shared.write_upload(&mut writing, file, &part)?;
+                Ok(writing)
+            };
+            writing = self.on_disk(write).await?;
+        }
+        Ok(writing.finish())
+    }
+
+    /// Writes a value to the disk while it arrives. It can be at most this large. It takes
+    /// [`STREAM_MEMORY`](crate::STREAM_MEMORY), which the caller has to see to.
+    pub async fn upload(
+        &self,
+        input: impl AsyncRead,
+        size: Option<u64>,
+        largest: u64,
+    ) -> Result<Upload, Error> {
+        const WRONG_SIZE: Error = Error::Invalid("the value does not have the size that was given");
+        let check_size = |total: u64| match size {
+            _ if total > largest => Err(Error::TooLarge("the value is too large")),
+            Some(size) if total > size => Err(WRONG_SIZE),
+            _ => Ok(()),
+        };
+        check_size(size.unwrap_or(0))?;
+        let part_size = self.shared.most_small();
+        let start = |size| self.on_disk(move |shared, _| shared.start_upload(size));
+        // An upload that cannot fit is refused before anything is read.
+        let mut upload: Option<Uploading> = match size {
+            Some(size) if size > part_size as u64 => Some(start(Some(size)).await?),
+            _ => None,
+        };
+
+        let mut input = pin!(input);
+        let from_input = |error| Error::Input(Arc::new(error));
+        let mut part = Vec::new();
+        let mut spare = Vec::new();
+        let mut total = 0;
+        let read = read_part(input.as_mut(), &mut part, part_size);
+        read.await.map_err(from_input)?;
+        loop {
+            total += part.len() as u64;
+            check_size(total)?;
+            let is_last = part.len() < part_size;
+            if is_last && size.is_some_and(|size| size != total) {
+                return Err(WRONG_SIZE);
+            }
+            let mut writing = match upload.take() {
+                Some(upload) => upload,
+                None if is_last => return Ok(Upload(Uploaded::Small(part.into()))),
+                None => start(None).await?,
+            };
+            if part.is_empty() {
+                upload = Some(writing);
+                break;
+            }
+            let written = start_job(&self.disk, move |shared, file| {
+                shared.write_upload(&mut writing, file, &part)?;
+                Ok((writing, part))
+            });
+            // The next part is read while this one is written.
+            let mut next = std::mem::take(&mut spare);
+            next.clear();
+            if !is_last {
+                let read = read_part(input.as_mut(), &mut next, part_size);
+                read.await.map_err(from_input)?;
+            }
+            let (writing, used) = written.await.map_err(no_answer)??;
+            upload = Some(writing);
+            if is_last {
+                break;
+            }
+            (part, spare) = (next, used);
+        }
+        let value = upload.expect("it was started").finish();
+        let flushed = self.flush().await?;
+        Ok(Upload(Uploaded::Large(value.after(&flushed))))
+    }
+
+    /// Merges everything that is saved by now. The answer comes when that is done.
+    pub fn compact(&self) -> oneshot::Receiver<Result<(), Error>> {
+        let (reply, result) = oneshot::channel();
+        // If the thread is gone, nobody answers.
+        let _ = self.jobs.send(Job::Compact(reply));
+        result
+    }
+
+    pub fn status(&self) -> Status {
+        let (space, used) = (self.shared.space(), self.shared.used());
+        let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        Status {
+            store: self.number(),
+            limit: space.limit(),
+            used,
+            free: space.free(used),
+            fill: space.fill(used),
+            share: self.shared.territory().own.share(),
+            refused: count(&self.counters.refused),
+            large_values: self.shared.large_values(),
+            unmerged_tables: self.shared.new_tables(),
+            saves: count(&self.counters.saves),
+            save_time: Duration::from_nanos(count(&self.counters.save_nanos)),
+            is_stopped: self.shared.is_stopped(),
+        }
+    }
+
+    /// Lets the threads end. Everybody who has this gets a channel that ends when they have,
+    /// but only the first one.
+    pub fn close(&self) -> Option<oneshot::Receiver<()>> {
+        self.jobs.close();
+        lock(&self.closed).take()
+    }
+}
+
+async fn permit(streams: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+    let permit = Arc::clone(streams).acquire_owned().await;
+    permit.expect("it is only closed together with the database")
+}
+
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name(name.to_owned()).spawn(run)
+}
+
+/// Starts the threads that read and write the page file. They stop when nobody can send any
+/// more.
+fn start_disk_threads(
+    shared: &Arc<Shared>,
+    jobs: mpsc::UnboundedReceiver<DiskJob>,
+) -> io::Result<Vec<JoinHandle<()>>> {
+    let jobs = Arc::new(Mutex::new(jobs));
+    let start = |_| {
+        let (shared, jobs) = (Arc::clone(shared), Arc::clone(&jobs));
+        let mut file = shared.open_file()?;
+        spawn("staticdb-files", move || {
+            loop {
+                // One thread waits for the next job, and the others wait for their turn.
+                let job = lock(&jobs).blocking_recv();
+                let Some(job) = job else { return };
+                job(&shared, &mut file);
+            }
+        })
+    };
+    (0..DISK_THREADS).map(start).collect()
+}
+
+/// Starts the thread that flushes large values. It stops when nobody can send any more.
+fn start_flusher(
+    shared: &Arc<Shared>,
+    mut waiting: mpsc::UnboundedReceiver<Answered<Flushed>>,
+) -> io::Result<JoinHandle<()>> {
+    let shared = Arc::clone(shared);
+    spawn("staticdb-flusher", move || {
+        let mut replies = Vec::new();
+        while waiting.blocking_recv_many(&mut replies, QUEUE) > 0 {
+            let result = shared.flush();
+            for reply in replies.drain(..) {
+                // The caller may have stopped waiting.
+                let _ = reply.send(result.clone());
+            }
+        }
+    })
+}
+
+/// The threads that save memory tables and merge sorted tables.
+struct Background {
+    // The saver waits for the merger, so it has to stop first.
+    saver: Worker,
+    merger: Worker,
+    /// Those who wait until everything is merged.
+    compactions: Compactions,
+}
+
+type Compactions = Arc<Mutex<Wanted>>;
+
+#[derive(Default)]
+struct Wanted {
+    /// Each one waits until everything up to this commit is merged.
+    replies: Vec<(CommitNo, Answered<()>)>,
+    /// Nobody works on it any more.
+    ended: bool,
+}
+
+/// Lets nobody wait for a thread that is gone, even if it panicked.
+struct EndCompactions(Compactions);
+
+impl Drop for EndCompactions {
+    fn drop(&mut self) {
+        let mut waiting = lock(&self.0);
+        waiting.ended = true;
+        // Whoever waits for these gets an error.
+        waiting.replies.clear();
+    }
+}
+
+impl Background {
+    fn start(shared: &Arc<Shared>, jobs: &Arc<Queue<Job>>) -> io::Result<Self> {
+        let compactions = Compactions::default();
+        let merger = start_merger(shared, jobs, &compactions)?;
+        let saver = start_saver(shared, merger.signal.clone(), &compactions)?;
+        // The program can have ended before this was finished.
+        merger.signal.wake();
+        saver.signal.wake();
+        Ok(Self {
+            saver,
+            merger,
+            compactions,
+        })
+    }
+}
+
+/// The newest commit that someone wants to be merged.
+fn newest_wanted(compactions: &Compactions) -> Option<CommitNo> {
+    let waiting = lock(compactions);
+    let waiting = waiting.replies.iter();
+    // The others have stopped waiting.
+    let waiting = waiting.filter(|(_, reply)| !reply.is_closed());
+    waiting.map(|(commit, _)| *commit).max()
+}
+
+/// Answers everyone who waits for a commit up to this one.
+fn answer(compactions: &Compactions, last: CommitNo, result: &Result<(), Error>) {
+    let mut waiting = lock(compactions);
+    for (_, reply) in waiting
+        .replies
+        .extract_if(.., |(commit, _)| *commit <= last)
+    {
+        // The caller may have stopped waiting.
+        let _ = reply.send(result.clone());
+    }
+}
+
+/// Starts the thread that saves full memory tables.
+fn start_saver(
+    shared: &Arc<Shared>,
+    merger: Signal,
+    compactions: &Compactions,
+) -> io::Result<Worker> {
+    let (shared, compactions) = (Arc::clone(shared), Arc::clone(compactions));
+    let save = move || -> Result<bool, Arc<io::Error>> {
+        if !shared.has_full_table() || shared.is_closing() {
+            return Ok(false);
+        }
+        let attempt = || {
+            merger.wait_until(|| shared.has_room_for_table() || shared.is_closing())?;
+            shared.save_full_table().map_err(Arc::new)
+        };
+        let mut result = attempt();
+        for _ in 0..MERGE_ROUNDS {
+            match &result {
+                // Merging may be using the last room right now, and makes more of it. It can also
+                // have failed itself, because this thread used that room just before.
+                Err(error) if error.kind() == io::ErrorKind::StorageFull => merger.wait_a_round(),
+                _ => break,
+            }
+            result = attempt();
+        }
+        result?;
+        merger.wake();
+        Ok(true)
+    };
+    let end = EndCompactions(Arc::clone(&compactions));
+    Worker::start("staticdb-saver", move || {
+        let _ = &end;
+        // Those who come later have nothing to do with this attempt.
+        let wanted = newest_wanted(&compactions);
+        let result = save();
+        if let (Err(error), Some(last)) = (&result, wanted) {
+            answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
+        }
+        result
+    })
+}
+
+/// Starts the thread that merges sorted tables.
+fn start_merger(
+    shared: &Arc<Shared>,
+    jobs: &Arc<Queue<Job>>,
+    compactions: &Compactions,
+) -> io::Result<Worker> {
+    let (shared, compactions) = (Arc::clone(shared), Arc::clone(compactions));
+    let jobs = Arc::clone(jobs);
+    let files: io::Result<Vec<_>> = (0..MERGERS).map(|_| shared.open_file()).collect();
+    let mut files = files?;
+    let mut has_turn = false;
+    let mut target = None;
+    let end = EndCompactions(Arc::clone(&compactions));
+    Worker::start("staticdb-merger", move || {
+        let _ = &end;
+        let refused = shared.space().wanted();
+        // It stays the same until everything up to it is merged. Those who come later wait for
+        // the next round, so nobody waits for more than two.
+        target = target.or_else(|| newest_wanted(&compactions));
+        let wanted = target;
+        // It has to be checked first, or the last memory table could be saved right after
+        // there was nothing to merge.
+        let is_saved = wanted.is_none_or(|last| shared.is_saved(last));
+        // While someone waits for everything to be merged, every second step is for that. The
+        // others keep up with new commits.
+        has_turn = !has_turn;
+        let mut result = Ok(false);
+        if wanted.is_none() || !has_turn {
+            result = shared.merge_tables(&mut files, None);
+        }
+        let mut is_merged = false;
+        if wanted.is_some() && matches!(result, Ok(false)) {
+            result = shared.merge_tables(&mut files, wanted);
+            is_merged = matches!(result, Ok(false));
+            if is_merged && has_turn {
+                result = shared.merge_tables(&mut files, None);
+            }
+        }
+        shared.shrink();
+
+        let has_ended = matches!(result, Ok(false));
+        if shared.has_full_table() || (has_ended && shared.should_save_early()) {
+            // Saving a memory table can have failed while merging needed the room. The writer
+            // sees to it, because only it can start a new one.
+            let _ = jobs.send(Job::SaveEarly);
+        } else if has_ended {
+            shared.space().give_up(refused);
+        }
+        let result = result.map_err(Arc::new);
+        if let Some(last) = wanted {
+            if is_merged && is_saved {
+                answer(&compactions, last, &Ok(()));
+                target = None;
+                // Others may have come since.
+                return result.map(|_| true);
+            } else if let Err(error) = &result {
+                target = None;
+                answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
+            }
+        }
+        result
+    })
+}
+
+/// A thread that does one kind of work whenever there is some.
+struct Worker {
+    signal: Signal,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Wakes a background thread, and waits for it.
+#[derive(Clone, Default)]
+struct Signal(Arc<(Mutex<Progress>, Condvar)>);
+
+#[derive(Default)]
+struct Progress {
+    wanted: bool,
+    /// The thread has to stop, or has stopped.
+    ended: bool,
+    /// How many times it has looked for work.
+    rounds: u64,
+    /// How many pieces of work it has finished or failed at.
+    attempts: u64,
+    /// Why the last attempt failed.
+    error: Option<Arc<io::Error>>,
+}
+
+impl Worker {
+    /// `work` does one piece of work, and gives `false` if there is none. When it fails,
+    /// it is tried again the next time that somebody wakes the thread.
+    fn start(
+        name: &str,
+        mut work: impl FnMut() -> Result<bool, Arc<io::Error>> + Send + 'static,
+    ) -> io::Result<Self> {
+        /// Lets nobody wait for a thread that is gone, even if it panicked.
+        struct End(Signal);
+        impl Drop for End {
+            fn drop(&mut self) {
+                self.0.change(|now| now.ended = true);
+            }
+        }
+
+        let signal = Signal::default();
+        let end = End(signal.clone());
+        let thread = spawn(name, move || {
+            let signal = &end.0;
+            loop {
+                let mut now = signal.wait_while(|now| !now.wanted && !now.ended);
+                if now.ended {
+                    return;
+                }
+                now.wanted = false;
+                drop(now);
+                loop {
+                    let result = work();
+                    if matches!(result, Ok(false)) {
+                        // Somebody may wait for just that.
+                        signal.change(|now| now.rounds += 1);
+                        break;
+                    }
+                    let mut must_stop = result.is_err();
+                    signal.change(|now| {
+                        now.rounds += 1;
+                        now.attempts += 1;
+                        now.error = result.err();
+                        must_stop |= now.ended;
+                    });
+                    if must_stop {
+                        break;
+                    }
+                }
+            }
+        })?;
+        Ok(Self {
+            signal,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.signal.change(|now| now.ended = true);
+        if let Some(thread) = self.thread.take() {
+            // It fails only if the thread panicked, and then it is gone.
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Signal {
+    fn change(&self, change: impl FnOnce(&mut Progress)) {
+        change(&mut lock(&self.0.0));
+        self.0.1.notify_all();
+    }
+
+    fn wait_while(&self, condition: impl FnMut(&mut Progress) -> bool) -> MutexGuard<'_, Progress> {
+        self.0
+            .1
+            .wait_while(lock(&self.0.0), condition)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks for all the work that there is, without waiting for it.
+    fn wake(&self) {
+        self.change(|now| now.wanted = true);
+    }
+
+    /// Waits for the piece of work that is being done now, or for the next one. It does not
+    /// matter whether it works, or whether there is any.
+    fn wait_a_round(&self) {
+        let mut before = 0;
+        self.change(|now| {
+            before = now.rounds;
+            now.wanted = true;
+        });
+        drop(self.wait_while(|now| now.rounds == before && !now.ended));
+    }
+
+    /// Asks for work until this is true. Fails if the work does.
+    fn wait_until(&self, is_done: impl Fn() -> bool) -> Result<(), Arc<io::Error>> {
+        if is_done() {
+            return Ok(());
+        }
+        let mut before = 0;
+        self.change(|now| {
+            before = now.attempts;
+            now.wanted = true;
+        });
+        let has_failed = |now: &Progress| now.attempts > before && now.error.is_some();
+        let now = self.wait_while(|now| !is_done() && !now.ended && !has_failed(now));
+        if is_done() {
+            return Ok(());
+        }
+        let stopped = || Arc::new(io::Error::other("a background thread stopped"));
+        Err(now.error.clone().unwrap_or_else(stopped))
+    }
+}
+
+/// Nothing in this module panics while it holds a lock.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits until the store can take the next commit, or until saving a table fails.
+fn make_room(store: &store::Store, saver: &Signal) -> Result<(), Error> {
+    // A stopped store refuses the commit by itself.
+    if store.shared().is_stopped() {
+        return Ok(());
+    }
+    saver
+        .wait_until(|| !store.must_wait())
+        .map_err(Error::NotSaved)
+}
+
+/// Slows commits down while merging is behind, more and more the further it is.
+fn pause(backlog: usize, last_commit: Duration) {
+    if backlog > 0 {
+        let backlog = u32::try_from(backlog).unwrap_or(u32::MAX);
+        thread::sleep(last_commit.saturating_mul(backlog).min(4 * MOST_PAUSE) / 4);
+    }
+}
+
+/// The writer thread: saves commits until the queue is closed and everything is settled.
+fn run(store: &mut store::Store, background: &Background, counters: &Counters, queue: &Queue<Job>) {
+    let mut jobs = VecDeque::new();
+    loop {
+        // Other stores may have settled something.
+        store.settle();
+        wake_others(store, background);
+        // If a full memory table waits for another store, it cannot be saved yet, and nothing
+        // can be added.
+        if jobs.is_empty() || store.must_wait_for_others() {
+            let patience = store.has_note().then_some(NOTE_AFTER);
+            let can_end = jobs.is_empty() && !store.has_pending();
+            match queue.receive(&mut jobs, patience, can_end) {
+                Received::Items => {}
+                // If it fails, the next group tries it again.
+                Received::TimedOut => drop(store.save_note()),
+                Received::Closed => break,
+            }
+            continue;
+        }
+        let group = next_group(store, &mut jobs);
+        if !group.is_empty() {
+            let saver = &background.saver.signal;
+            commit(store, saver, counters, group);
+            save_early_if_worth(store, saver);
+        } else if let Some(job) = jobs.pop_front() {
+            do_job(store, background, job);
+        }
+    }
+    let _ = store.save_note();
+}
+
+/// Wakes the threads that have something to do now.
+fn wake_others(store: &store::Store, background: &Background) {
+    if store.shared().has_freed_slots() {
+        background.merger.signal.wake();
+    }
+    // A full table may have waited for a joint commit.
+    if store.shared().has_full_table() {
+        background.saver.signal.wake();
+    }
+}
+
+/// Takes the commits from the front of the queue that fit into one group. Those that need
+/// room in a full store will be refused.
+fn next_group(store: &store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waiting, Option<Place>)> {
+    let mut group = Vec::new();
+    let mut size = 0;
+    while let Some(Job::Commit(waiting, _)) = jobs.front() {
+        size += MOST_ENTRY_HEAD + waiting.changes.size();
+        if size > MAX_ENTRIES {
+            break;
+        }
+        let Some(Job::Commit(mut waiting, place)) = jobs.pop_front() else {
+            unreachable!("it was just there");
+        };
+        if waiting.changes.needs_room() && store.shared().is_full() {
+            waiting.refused = Some(Error::StoreFull(store.shared().store_no()));
+        }
+        group.push((waiting, place));
+    }
+    group
+}
+
+fn do_job(store: &mut store::Store, background: &Background, job: Job) {
+    let (saver, merger) = (&background.saver.signal, &background.merger.signal);
+    match job {
+        // There was nothing else in front.
+        Job::Commit(..) | Job::Settled => {}
+        Job::Compact(reply) => {
+            match make_room(store, saver).and_then(|()| store.save_early()) {
+                Ok(()) => {
+                    let last = store.last_saved();
+                    let mut waiting = lock(&background.compactions);
+                    if !waiting.ended {
+                        waiting.replies.push((last, reply));
+                    }
+                    drop(waiting);
+                    saver.wake();
+                    merger.wake();
+                }
+                Err(error) => {
+                    // The caller may have stopped waiting.
+                    let _ = reply.send(Err(error));
+                }
+            }
+        }
+        Job::MakeRoom => {
+            save_early_if_worth(store, saver);
+            // If looking for free space has failed before, it is tried again.
+            merger.wake();
+        }
+        // This does not wake the merger, or both would keep waking each other if saving
+        // fails.
+        Job::SaveEarly => save_early_if_worth(store, saver),
+        Job::SaveMemory => {
+            // If this fails, it is saved once it is full.
+            let _ = make_room(store, saver).and_then(|()| store.save_early());
+            saver.wake();
+        }
+    }
+}
+
+fn commit(
+    store: &mut store::Store,
+    saver: &Signal,
+    counters: &Counters,
+    group: Vec<(Waiting, Option<Place>)>,
+) {
+    // The places are free again at the end.
+    let (group, _places): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+    if let Err(error) = make_room(store, saver) {
+        return store.refuse(group, &error);
+    }
+    let start = Instant::now();
+    store.save(group);
+    let time = start.elapsed();
+    let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+    counters.saves.fetch_add(1, Ordering::Relaxed);
+    counters.save_nanos.fetch_add(nanos, Ordering::Relaxed);
+    pause(store.shared().backlog(), time);
+}
+
+/// Saves the memory table before it is full, if that makes room in a full store. It also
+/// makes sure that a full one is saved.
+fn save_early_if_worth(store: &mut store::Store, saver: &Signal) {
+    if store.shared().should_save_early() {
+        // If this fails, it is tried again when the next commit is refused.
+        let _ = store.save_early();
+    }
+    // It can also be a new one, while the one from before has just been saved.
+    if store.shared().has_full_table() {
+        saver.wake();
+    }
+}
