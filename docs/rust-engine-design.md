@@ -1,8 +1,8 @@
 # StaticDB in Rust: design
 
 Status: steps 1 to 5 are done: setup, the WAL with memory tables, sorted tables on disk, merging
-them, and large values with a space limit. That is a complete engine for one SSD. Step 6, several
-SSDs, is being built. Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
+them, and large values with a space limit. The code of step 6, several SSDs, is done too, but some of
+its tests were put off. See [Still to test](#still-to-test). Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
 
 ## Goal
 
@@ -981,50 +981,75 @@ queries. The old `debug print` command is not carried over.
 
 A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
 
-| Crate | Contents | Added in |
-|---|---|---|
-| `staticdb` | Engine, shards, API, query language | Step 1 |
-| `staticdb-cli` | Command-line shell | Step 1 |
-| `staticdb-server` | HTTP server, later replication and cluster | Step 9 |
-| `staticdb-python` | Python package, using PyO3 | Step 10 |
+| Crate | Contents | Knows nothing about | Added in |
+|---|---|---|---|
+| `staticdb-types` | Keys and their hashes, key ranges, objects, errors | Files | Step 6 |
+| `staticdb-disk` | Everything that touches files: the disk, the page file with its slots, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
+| `staticdb-joint` | Decides whether a commit over several stores counts, while running and after a crash | Files and stores | Step 6 |
+| `staticdb-engine` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores | Step 6 |
+| `staticdb` | The whole database: which store gets what, moving data, the API for programs, later the query language | What is inside a store | Step 1 |
+| `staticdb-cli` | Command-line shell | | Step 1 |
+| `staticdb-server` | HTTP server, later replication and cluster | | Step 9 |
+| `staticdb-python` | Python package, using PyO3 | | Step 10 |
+
+```
+staticdb ──► staticdb-engine ──► staticdb-disk ──► staticdb-types
+    │               └──────────► staticdb-joint ──────────┘
+    └── opens the disks and settles joint commits itself
+```
+
+Rules for the borders between the crates:
+
+- **Only downwards.** A crate uses the ones below it, and never the other way round. The compiler
+  makes sure of that. Inside a crate, modules do not use each other in circles either.
+- **Each file format stays inside the crate that writes the file.** The engine has the WAL, the
+  manifest and the sorted tables. `staticdb` has the `STORE` file. `staticdb-disk` only knows
+  headers, groups and blocks.
+- **Data is shared as the types of `staticdb-types`,** or as handles that say nothing about what is
+  behind them, such as `Upload`, `Ticket` and `Transfer`.
+- **Programs only use `staticdb`.** It passes on what they need from the others. Those can change at
+  any time.
+- **Tests that have to look inside** use the feature `testing` of the lower crates. It is never on in
+  a normal build.
 
 The license stays GPL v3.
 
 ## Rust structure
 
-The modules up to step 5 exist. The others are planned, and the code samples are sketches.
+The modules up to step 6 exist. The others are planned, and the code samples are sketches.
 
 ### Modules
 
-The `staticdb` crate, roughly from the top layer down:
+Roughly from the top layer down:
 
-| Module | Job | Added in |
+| Crate | Module | Job |
 |---|---|---|
-| `query` | Reads and runs the query language | Step 7 |
-| `session` | Pending changes, commit and rollback | Step 7 |
-| `database` | The whole database: finds the store for each key, and splits commits | Step 6 |
-| `mover` | Moves ranges between stores, and decides when | Step 6 |
-| `members` | Which stores belong to a database. Makes, adds and removes them | Step 6 |
-| `joint` | Decides whether a joint commit counts, while running and after a crash | Step 6 |
-| `stream` | Values as streams, for upload and download | Step 5 |
-| `large` | Large values in slots of their own, and which key has which | Step 5 |
-| `space` | How much space a store may take, and when it is full | Step 5 |
-| `worker` | A store's threads and queues | Step 2 |
-| `store` | A store's logic: opening, recovery, commits and reads | Step 2 |
-| `compaction` | Chooses and merges sorted tables | Step 4 |
-| `levels` | Which sorted tables there are, and which of them can hold a key | Step 4 |
-| `memtable` | Recent changes in memory | Step 2 |
-| `table` | Builds and reads sorted tables. Keeps their indexes and filters in memory | Step 3 |
-| `manifest` | Which tables, shards and slots are in use | Step 3 |
-| `wal` | Writes and replays the WAL | Step 2 |
-| `log` | A file of groups with one flush each, used for the WAL and the manifest | Step 3 |
-| `slots` | Which slots are free | Step 3 |
-| `pages` | Reads and writes checked blocks in `pages.dat` | Step 3 |
-| `shard` | Key hash, key groups and hash ranges | Steps 2 and 6 |
-| `format` | Turns bytes into types and back | Step 2 |
-| `object` | Objects, data types and changes | Step 2 |
-| `disk` | The only module that touches files. Tests swap in a fake one | Step 2 |
-| `error` | All errors | Step 2 |
+| `staticdb` | `query` | Reads and runs the query language. Step 7 |
+| | `session` | Pending changes, commit and rollback. Step 7 |
+| | `database` | What programs use |
+| | `mover` | Moves ranges between stores, and decides when |
+| | `router` | Finds the store for each key, splits commits, and puts their parts into the queues |
+| | `opening` | Opens all stores, and lets them settle what a crash left open |
+| | `members` | Which stores belong to a database. Makes, adds and removes them |
+| `staticdb-engine` | `worker` | A store's threads and queues. This is the store that others use |
+| | `transfer` | Copies a range of keys to another store, and prepares the handover |
+| | `stream` | Values as streams, for upload and download |
+| | `store` | A store's logic: `opening` and recovery, `commits`, and in `shared` reading, saving tables and merging |
+| | `compaction` | Chooses and merges sorted tables |
+| | `levels` | Which sorted tables there are, and which of them can hold a key |
+| | `memtable` | Recent changes in memory |
+| | `table` | Builds and reads sorted tables. Keeps their indexes and filters in memory |
+| | `large` | Large values in slots of their own, and which key has which |
+| | `space` | How much space a store may take, and when it is full |
+| | `manifest` | Which tables, ranges and slots are in use |
+| | `wal`, `entries` | Writes and replays the WAL, and what its entries look like |
+| | `changes`, `handover` | The changes of a commit, and what it says when a range moves |
+| `staticdb-joint` | | Decides about joint commits |
+| `staticdb-disk` | `log`, `groups` | A file of groups with one flush each, used for the WAL and the manifest |
+| | `pages`, `slots` | Reads and writes checked blocks in `pages.dat`, and which slots are free |
+| | `disk` | The only module that touches files. Tests swap in a fake one |
+| `staticdb-types` | `hash`, `ranges` | Key hash, key groups and hash ranges |
+| | `object`, `error`, `bytes` | Objects and data types, all errors, and reading numbers from files |
 
 ### Tokio and threads
 
@@ -1180,11 +1205,11 @@ HTTP.
 |---|---|---|
 | `tokio` | Channels, semaphore and `AsyncRead` in the engine. The full runtime in the server, a small one in the shell and the Python package | All |
 | `tokio-util` | `StreamReader` and `ReaderStream` | Server |
-| `crc32fast` | Checksums | Engine |
-| `siphasher` | The key hash | Engine |
-| `getrandom` | The database ID, the hash secret, file markers and the start of the owner numbers | Engine |
-| `fs4` | How much space is free on the SSD, and reserving it on Linux | Engine |
-| `mimalloc` | A faster memory allocator for the unit tests | Engine tests |
+| `crc32fast` | Checksums | Disk, database |
+| `siphasher` | The key hash | Types |
+| `getrandom` | The database ID, the hash secret, file markers and the start of the owner numbers | Disk |
+| `fs4` | How much space is free on the SSD, and reserving it on Linux | Disk |
+| `mimalloc` | A faster memory allocator for the unit tests | Tests of the engine and the database |
 
 Each is added in the step that first needs it. The bundled `json.hpp` needs no replacement.
 Tokio 1.55 and `tokio-util` 0.7.20 need Rust 1.85, and this workspace already asks for 1.89.
@@ -1208,8 +1233,9 @@ two steps, but they are the hardest.
 5. **Large values and space limits.** Done. Large values are streamed in and out with little
    memory, each store stays under its size limit, and a full one can be emptied and used again.
    Tested on Windows only.
-6. **Shards and several SSDs.** Hash ranges, splitting, moving, adding and draining.
-   Done when the shard tests below pass.
+6. **Shards and several SSDs.** The code is done: commits over several SSDs are all or nothing, and
+   data moves between them. The library is split into five crates. Tested on Windows only, and with
+   only one real SSD. It counts as done once what is listed under [Still to test](#still-to-test) is.
 7. **Database API and query language.**
    Done when every query above works, and bad input and old C++ databases give a clear error.
 8. **Command-line shell.**
@@ -1321,7 +1347,7 @@ the disk that the folder is on.
 
 ### Still to test
 
-Step 6 works and has tests for all of its parts, but these checks were put off until the code is
+Step 6 works and has tests for all of its parts, but these checks were put off while the code was
 split into several crates:
 
 - **Long crash runs with moves.** Commits over several stores survived 14,000 random runs with five
