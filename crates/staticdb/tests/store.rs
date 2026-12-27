@@ -1,8 +1,6 @@
 //! Tests on a real disk, using only what programs can use.
 
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use staticdb::{Changes, DataType, Error, Store};
@@ -123,75 +121,39 @@ async fn a_cut_off_commit_is_ignored_on_a_real_disk() {
     }
 }
 
-/// Not a test of its own. `kill_while_writing` starts it as another program, which
-/// commits without end and prints the number of each confirmed commit.
+/// Enough data for several sorted tables, with the sizes that programs get.
 #[tokio::test]
-#[ignore = "started by kill_while_writing"]
-async fn endless_writer() {
-    let Some(folder) = std::env::var_os("STATICDB_TEST_FOLDER") else {
-        return;
+async fn data_can_be_larger_than_a_memory_table() {
+    const SIZE: usize = 16 << 20;
+    let folder = folder("large");
+    let value = |number: u8| -> Vec<u8> {
+        let numbers = (0..SIZE).map(|at| (at / 1000).to_le_bytes()[0] ^ number);
+        numbers.collect()
     };
-    let store = Store::open(folder).await.unwrap();
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "\nready").unwrap();
-    for round in 0..=u64::MAX {
-        let mut changes = Changes::new();
-        for key in ["{pair}a", "{pair}b"] {
-            changes
-                .set(key, round.to_le_bytes(), DataType::Block)
-                .unwrap();
+    let store = Store::open(&folder).await.unwrap();
+    for number in 0..25 {
+        let mut changes = set(&format!("large{number}"), &value(number));
+        for small in 0..1000 {
+            let key = format!("small{number}-{small}");
+            changes.set(&key, [number; 50], DataType::Block).unwrap();
         }
-        let filler = vec![7; usize::try_from(round % 50).unwrap() * 1000];
-        changes.set("filler", filler, DataType::Block).unwrap();
         store.commit(changes).await.unwrap();
-        writeln!(out, "saved {round}").unwrap();
     }
-}
+    store.close().await;
 
-/// Kills a real program in the middle of its commits, again and again.
-#[tokio::test]
-async fn kill_while_writing() {
-    let folder = folder("kill");
-    for attempt in 0..15 {
-        let mut program = Command::new(std::env::current_exe().unwrap())
-            .args(["endless_writer", "--exact", "--ignored", "--nocapture"])
-            .env("STATICDB_TEST_FOLDER", &folder)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(program.stdout.take().unwrap()).lines();
-        let mut confirmed = None;
-        let wanted = 5 + attempt * 7;
-        for line in lines.by_ref().map(Result::unwrap) {
-            confirmed = line
-                .strip_prefix("saved ")
-                .map(|round| round.parse::<u64>().unwrap());
-            if confirmed >= Some(wanted) {
-                break;
-            }
+    let store = Store::open(&folder).await.unwrap();
+    // Most of the commits are in sorted tables by now.
+    assert!(store.recovery().commits < 20, "{:?}", store.recovery());
+    for number in 0..25 {
+        let large = store.get(&format!("large{number}")).await.unwrap().unwrap();
+        assert!(large.bytes[..] == value(number), "large{number}");
+        for small in (0..1000).step_by(100) {
+            let key = format!("small{number}-{small}");
+            let object = store.get(&key).await.unwrap().unwrap();
+            assert_eq!(object.bytes[..], [number; 50]);
         }
-        program.kill().unwrap();
-        program.wait().unwrap();
-        // It may have confirmed more before it was gone.
-        for line in lines.map(Result::unwrap) {
-            if let Some(round) = line.strip_prefix("saved ").and_then(|n| n.parse().ok()) {
-                confirmed = Some(round);
-            }
-        }
-        let confirmed = confirmed.expect("the program confirmed something");
-
-        let store = Store::open(&folder).await.unwrap();
-        let mut rounds = Vec::new();
-        for key in ["{pair}a", "{pair}b"] {
-            let object = store.get(key).await.unwrap().unwrap();
-            rounds.push(u64::from_le_bytes(object.bytes[..].try_into().unwrap()));
-        }
-        // Both keys are from the same commit. It is the last confirmed one or the next.
-        assert_eq!(rounds[0], rounds[1]);
-        assert!(
-            (confirmed..=confirmed + 1).contains(&rounds[0]),
-            "{rounds:?}"
-        );
-        store.close().await;
+        assert_eq!(store.get(&format!("missing{number}")).await.unwrap(), None);
     }
+    store.close().await;
+    std::fs::remove_dir_all(folder).unwrap();
 }

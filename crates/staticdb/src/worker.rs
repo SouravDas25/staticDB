@@ -3,6 +3,9 @@
 //! Callers wait in async code, which does not hold a thread. Ordinary threads do all of
 //! the disk work: one makes the commits, one saves full memory tables, and several read.
 
+#[cfg(test)]
+mod tests;
+
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -372,123 +375,5 @@ fn run(store: &mut store::Store, saver: &Saver, mut jobs: mpsc::Receiver<Job>) {
                 let _ = reply.send(result);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::disk::fake::{FakeDisk, Fault};
-    use crate::object::DataType;
-
-    fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<CommitNo, Error>>) {
-        let mut changes = Changes::new();
-        changes.set(key, value, DataType::Block).unwrap();
-        let (reply, result) = oneshot::channel();
-        (Job { changes, reply }, result)
-    }
-
-    fn open(disk: &FakeDisk, settings: Settings) -> (store::Store, Recovery) {
-        store::Store::open(Arc::new(disk.clone()), settings).unwrap()
-    }
-
-    fn start(disk: &FakeDisk, settings: Settings) -> impl Future<Output = Result<Store, Error>> {
-        let disk = disk.clone();
-        Store::start(move || Ok(disk), settings)
-    }
-
-    /// Runs the writer with these jobs already waiting, and gives the number of flushes.
-    fn save(disk: &FakeDisk, jobs: impl IntoIterator<Item = Job>) -> u64 {
-        let (mut store, _) = open(disk, Settings::NORMAL);
-        let saver = Saver::start(store.shared()).unwrap();
-        let before = disk.flushes();
-        let (sender, receiver) = mpsc::channel(QUEUE);
-        for job in jobs {
-            assert!(sender.try_send(job).is_ok());
-        }
-        drop(sender);
-        run(&mut store, &saver, receiver);
-        drop(saver);
-        disk.flushes() - before
-    }
-
-    #[test]
-    fn waiting_commits_share_one_flush() {
-        let disk = FakeDisk::new(1);
-        let (jobs, results): (Vec<_>, Vec<_>) = (0..500)
-            .map(|i| job(&format!("key{i}"), vec![1; 100]))
-            .unzip();
-        assert_eq!(save(&disk, jobs), 1);
-        for (expected, mut result) in (1..).zip(results) {
-            assert_eq!(result.try_recv().unwrap().unwrap(), CommitNo(expected));
-        }
-        let (store, recovery) = open(&disk.after_power_cut(1), Settings::NORMAL);
-        assert_eq!(recovery.commits, 500);
-        assert_eq!(store.shared().objects().len(), 500);
-    }
-
-    #[test]
-    fn groups_stay_under_their_limit() {
-        let disk = FakeDisk::new(1);
-        // Two of these fit in 64 MiB, but not three.
-        let (jobs, results): (Vec<_>, Vec<_>) = (0..5)
-            .map(|i| job(&format!("key{i}"), vec![1; 30 << 20]))
-            .unzip();
-        // Three groups. They still fit in one memory table.
-        assert_eq!(save(&disk, jobs), 3);
-        for (expected, mut result) in (1..).zip(results) {
-            assert_eq!(result.try_recv().unwrap().unwrap(), CommitNo(expected));
-        }
-    }
-
-    #[test]
-    fn a_failed_flush_is_reported_to_everyone_who_waits() {
-        let disk = FakeDisk::new(1);
-        drop(open(&disk, Settings::NORMAL));
-        // Opening flushes the names of both folders, and writes and flushes the last
-        // change of the manifest. Then come the write and the flush of the commit.
-        disk.plan(Fault::Fail(6));
-        let (jobs, results): (Vec<_>, Vec<_>) =
-            (0..3).map(|i| job(&format!("key{i}"), vec![1])).unzip();
-        save(&disk, jobs);
-        for mut result in results {
-            assert!(matches!(
-                result.try_recv().unwrap(),
-                Err(Error::ResultUnknown(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn a_caller_can_stop_waiting() {
-        let disk = FakeDisk::new(1);
-        let (first, result) = job("a", vec![1]);
-        drop(result);
-        let (second, mut result) = job("b", vec![2]);
-        save(&disk, [first, second]);
-        assert_eq!(result.try_recv().unwrap().unwrap(), CommitNo(2));
-    }
-
-    #[tokio::test]
-    async fn a_stopped_store_can_still_be_read() {
-        let disk = FakeDisk::new(1);
-        let store = start(&disk, Settings::NORMAL).await.unwrap();
-        let (a, _) = job("a", vec![1]);
-        let (b, _) = job("b", vec![2]);
-        store.commit(a.changes).await.unwrap();
-
-        disk.plan(Fault::Fail(2));
-        let unknown = store.commit(b.changes.clone()).await;
-        assert!(matches!(unknown, Err(Error::ResultUnknown(_))));
-        let refused = store.commit(b.changes).await;
-        assert!(matches!(refused, Err(Error::Unavailable)));
-        assert_eq!(store.get("a").await.unwrap().unwrap().bytes[..], [1]);
-        assert_eq!(store.get("b").await.unwrap(), None);
-        store.close().await;
-
-        // The data did reach this disk, so opening it again shows it.
-        let store = start(&disk.after_kill(), Settings::NORMAL).await.unwrap();
-        assert_eq!(store.get("b").await.unwrap().unwrap().bytes[..], [2]);
-        store.close().await;
     }
 }

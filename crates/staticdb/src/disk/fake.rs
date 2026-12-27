@@ -69,6 +69,8 @@ struct State {
     name_changes: Vec<NameChange>,
     files: Vec<Contents>,
     fault: Fault,
+    /// Files cannot be made longer with `set_size`, as on a full disk.
+    is_full: bool,
     steps: u64,
     flushes: u64,
     power_off: bool,
@@ -172,6 +174,7 @@ impl FakeDisk {
             name_changes: Vec::new(),
             files: Vec::new(),
             fault: Fault::None,
+            is_full: false,
             steps: 0,
             flushes: 0,
             power_off: false,
@@ -192,6 +195,10 @@ impl FakeDisk {
         let mut state = self.state();
         state.fault = fault;
         state.steps = 0;
+    }
+
+    pub fn fail_growth(&self, is_full: bool) {
+        self.state().is_full = is_full;
     }
 
     pub fn steps(&self) -> u64 {
@@ -217,6 +224,7 @@ impl FakeDisk {
             name_changes: state.name_changes.clone(),
             files: state.files.clone(),
             fault: Fault::None,
+            is_full: false,
             steps: 0,
             flushes: 0,
             power_off: false,
@@ -256,6 +264,7 @@ impl FakeDisk {
             name_changes: Vec::new(),
             files,
             fault: Fault::None,
+            is_full: false,
             steps: 0,
             flushes: 0,
             power_off: false,
@@ -510,9 +519,12 @@ impl DiskFile for FakeFile {
 
     fn set_size(&self, size: u64) -> io::Result<()> {
         let mut state = self.disk.state();
+        let size = usize::try_from(size).unwrap();
+        if state.is_full && size > state.files[self.file].now.size {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         let step = state.step();
         if matches!(step, Step::Work | Step::Interrupt) {
-            let size = usize::try_from(size).unwrap();
             state.files[self.file].change(Change::Size(size));
         }
         done(&step)

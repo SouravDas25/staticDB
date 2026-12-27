@@ -1,0 +1,347 @@
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use super::*;
+use crate::disk::fake::{FakeDisk, Fault, Random};
+use crate::object::DataType;
+
+/// Memory tables are full after a few commits, and not all heads fit in memory.
+const SMALL: Settings = Settings {
+    memory_table: 100_000,
+    heads: 10_000,
+    growth: 16,
+    manifest: 2000,
+};
+
+fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<CommitNo, Error>>) {
+    let mut changes = Changes::new();
+    changes.set(key, value, DataType::Block).unwrap();
+    let (reply, result) = oneshot::channel();
+    (Job { changes, reply }, result)
+}
+
+fn open(disk: &FakeDisk, settings: Settings) -> (store::Store, Recovery) {
+    store::Store::open(Arc::new(disk.clone()), settings).unwrap()
+}
+
+fn start(disk: &FakeDisk, settings: Settings) -> impl Future<Output = Result<Store, Error>> {
+    let disk = disk.clone();
+    Store::start(move || Ok(disk), settings)
+}
+
+/// Opens a store with small tables on the real disk.
+fn open_folder(folder: impl Into<PathBuf>) -> impl Future<Output = Result<Store, Error>> {
+    let folder = folder.into();
+    Store::start(move || RealDisk::new(&folder), SMALL)
+}
+
+/// A folder that does not exist yet.
+fn temporary_folder(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("staticdb-test-{name}"));
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    folder
+}
+
+/// Runs the writer with these jobs already waiting, and gives the number of flushes.
+fn save(disk: &FakeDisk, jobs: impl IntoIterator<Item = Job>) -> u64 {
+    let (mut store, _) = open(disk, Settings::NORMAL);
+    let saver = Saver::start(store.shared()).unwrap();
+    let before = disk.flushes();
+    let (sender, receiver) = mpsc::channel(QUEUE);
+    for job in jobs {
+        assert!(sender.try_send(job).is_ok());
+    }
+    drop(sender);
+    run(&mut store, &saver, receiver);
+    drop(saver);
+    disk.flushes() - before
+}
+
+#[test]
+fn waiting_commits_share_one_flush() {
+    let disk = FakeDisk::new(1);
+    let (jobs, results): (Vec<_>, Vec<_>) = (0..500)
+        .map(|i| job(&format!("key{i}"), vec![1; 100]))
+        .unzip();
+    assert_eq!(save(&disk, jobs), 1);
+    for (expected, mut result) in (1..).zip(results) {
+        assert_eq!(result.try_recv().unwrap().unwrap(), CommitNo(expected));
+    }
+    let (store, recovery) = open(&disk.after_power_cut(1), Settings::NORMAL);
+    assert_eq!(recovery.commits, 500);
+    assert_eq!(store.shared().objects().len(), 500);
+}
+
+#[test]
+fn groups_stay_under_their_limit() {
+    let disk = FakeDisk::new(1);
+    // Two of these fit in 64 MiB, but not three.
+    let (jobs, results): (Vec<_>, Vec<_>) = (0..5)
+        .map(|i| job(&format!("key{i}"), vec![1; 30 << 20]))
+        .unzip();
+    // Three groups. They still fit in one memory table.
+    assert_eq!(save(&disk, jobs), 3);
+    for (expected, mut result) in (1..).zip(results) {
+        assert_eq!(result.try_recv().unwrap().unwrap(), CommitNo(expected));
+    }
+}
+
+#[test]
+fn a_failed_flush_is_reported_to_everyone_who_waits() {
+    let disk = FakeDisk::new(1);
+    drop(open(&disk, Settings::NORMAL));
+    // Opening flushes the names of both folders, and writes and flushes the last
+    // change of the manifest. Then come the write and the flush of the commit.
+    disk.plan(Fault::Fail(6));
+    let (jobs, results): (Vec<_>, Vec<_>) =
+        (0..3).map(|i| job(&format!("key{i}"), vec![1])).unzip();
+    save(&disk, jobs);
+    for mut result in results {
+        assert!(matches!(
+            result.try_recv().unwrap(),
+            Err(Error::ResultUnknown(_))
+        ));
+    }
+}
+
+#[test]
+fn a_caller_can_stop_waiting() {
+    let disk = FakeDisk::new(1);
+    let (first, result) = job("a", vec![1]);
+    drop(result);
+    let (second, mut result) = job("b", vec![2]);
+    save(&disk, [first, second]);
+    assert_eq!(result.try_recv().unwrap().unwrap(), CommitNo(2));
+}
+
+#[tokio::test]
+async fn a_stopped_store_can_still_be_read() {
+    let disk = FakeDisk::new(1);
+    let store = start(&disk, Settings::NORMAL).await.unwrap();
+    let (a, _) = job("a", vec![1]);
+    let (b, _) = job("b", vec![2]);
+    store.commit(a.changes).await.unwrap();
+
+    disk.plan(Fault::Fail(2));
+    let unknown = store.commit(b.changes.clone()).await;
+    assert!(matches!(unknown, Err(Error::ResultUnknown(_))));
+    let refused = store.commit(b.changes).await;
+    assert!(matches!(refused, Err(Error::Unavailable)));
+    assert_eq!(store.get("a").await.unwrap().unwrap().bytes[..], [1]);
+    assert_eq!(store.get("b").await.unwrap(), None);
+    store.close().await;
+
+    // The data did reach this disk, so opening it again shows it.
+    let store = start(&disk.after_kill(), Settings::NORMAL).await.unwrap();
+    assert_eq!(store.get("b").await.unwrap().unwrap().bytes[..], [2]);
+    store.close().await;
+}
+
+/// The values of all keys after some random commits from many tasks at once.
+async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(String, Vec<u8>)> {
+    let tasks: Vec<_> = (0..200)
+        .map(|task| {
+            let store = Arc::clone(store);
+            tokio::spawn(async move {
+                let mut random = Random(round * 1000 + task);
+                let mut last = Vec::new();
+                for _ in 0..10 {
+                    let mut changes = Changes::new();
+                    let count = 1 + random.below(5);
+                    last = (0..count)
+                        .map(|number| {
+                            let size = random.below(3000);
+                            (format!("{{{task}}}{number}"), random.bytes(size))
+                        })
+                        .collect();
+                    for (key, value) in &last {
+                        changes.set(key, &value[..], DataType::Block).unwrap();
+                    }
+                    store.commit(changes).await.unwrap();
+                    // Nobody else changes these keys.
+                    for (key, value) in &last {
+                        let object = store.get(key).await.unwrap().unwrap();
+                        assert_eq!(object.bytes[..], *value);
+                    }
+                }
+                last
+            })
+        })
+        .collect();
+    let mut all = Vec::new();
+    for task in tasks {
+        all.extend(task.await.unwrap());
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_tasks_share_a_store_with_many_tables() {
+    let folder = temporary_folder("many-tables");
+    for round in 0..3 {
+        let store = Arc::new(open_folder(&folder).await.unwrap());
+        let expected = commit_from_many_tasks(&store, round).await;
+        Arc::into_inner(store).unwrap().close().await;
+
+        let store = open_folder(&folder).await.unwrap();
+        assert!(store.recovery().commits < 2000);
+        for (key, value) in &expected {
+            let object = store.get(key).await.unwrap().unwrap();
+            assert_eq!(object.bytes[..], *value);
+        }
+        assert_eq!(store.get("{1}missing").await.unwrap(), None);
+        store.close().await;
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// A disk that is full or broken for a while must not lose anything or need a restart.
+#[tokio::test]
+async fn commits_work_again_after_the_disk_does() {
+    let disk = FakeDisk::new(1);
+    let store = start(&disk, SMALL).await.unwrap();
+    let commit = |number: u32| {
+        let (job, _) = job(&format!("key{number}"), vec![1; 30_000]);
+        store.commit(job.changes)
+    };
+    let mut number = 0;
+    let mut refused = 0;
+    while refused < 3 {
+        // Only making the page file longer fails, as on a full disk.
+        disk.fail_growth(number > 5);
+        match commit(number).await {
+            Ok(_) => number += 1,
+            Err(Error::NotSaved(_)) => refused += 1,
+            Err(error) => panic!("{error}"),
+        }
+        assert!(number < 100);
+    }
+    // One full table waits, and the next one is full as well. Each holds four commits.
+    assert!(number >= 8, "{number}");
+    disk.fail_growth(false);
+    for _ in 0..20 {
+        commit(number).await.unwrap();
+        number += 1;
+    }
+    for number in 0..number {
+        assert!(store.get(&format!("key{number}")).await.unwrap().is_some());
+    }
+    store.close().await;
+    let store = start(&disk.after_power_cut(1), SMALL).await.unwrap();
+    for number in 0..number {
+        assert!(store.get(&format!("key{number}")).await.unwrap().is_some());
+    }
+    store.close().await;
+}
+
+/// Saving a table fails for good. Commits must be refused, and nobody may wait forever.
+#[tokio::test]
+async fn a_broken_disk_refuses_commits() {
+    for step in 1..60 {
+        let disk = FakeDisk::new(step);
+        let store = start(&disk, SMALL).await.unwrap();
+        disk.plan(Fault::Broken(step));
+        let mut saved = 0;
+        let mut errors = 0;
+        while errors < 3 {
+            let (job, _) = job(&format!("key{saved}"), vec![1; 30_000]);
+            match store.commit(job.changes).await {
+                Ok(_) => saved += 1,
+                Err(_) => errors += 1,
+            }
+        }
+        for number in 0..saved {
+            assert!(store.get(&format!("key{number}")).await.unwrap().is_some());
+        }
+        store.close().await;
+        let store = start(&disk.after_power_cut(step), SMALL).await.unwrap();
+        for number in 0..saved {
+            assert!(store.get(&format!("key{number}")).await.unwrap().is_some());
+        }
+        store.close().await;
+    }
+}
+
+/// Not a test of its own. `kill_while_writing` starts it as another program, which
+/// commits without end and prints the number of each confirmed commit.
+#[tokio::test]
+#[ignore = "started by kill_while_writing"]
+async fn endless_writer() {
+    let Some(folder) = std::env::var_os("STATICDB_TEST_FOLDER") else {
+        return;
+    };
+    let store = open_folder(folder).await.unwrap();
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "\nready").unwrap();
+    for round in 0..=u64::MAX {
+        let mut changes = Changes::new();
+        for key in ["{pair}a", "{pair}b"] {
+            changes
+                .set(key, round.to_le_bytes(), DataType::Block)
+                .unwrap();
+        }
+        // A memory table is full after a few commits.
+        let filler = vec![7; usize::try_from(round % 50).unwrap() * 1000];
+        changes.set("filler", filler, DataType::Block).unwrap();
+        store.commit(changes).await.unwrap();
+        writeln!(out, "saved {round}").unwrap();
+    }
+}
+
+/// Kills a real program in the middle of its commits, again and again.
+#[tokio::test]
+async fn kill_while_writing() {
+    let folder = temporary_folder("kill");
+    for attempt in 0..15 {
+        let mut program = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "worker::tests::endless_writer",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("STATICDB_TEST_FOLDER", &folder)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(program.stdout.take().unwrap()).lines();
+        let mut confirmed = None;
+        let wanted = 5 + attempt * 7;
+        for line in lines.by_ref().map(Result::unwrap) {
+            confirmed = line
+                .strip_prefix("saved ")
+                .map(|round| round.parse::<u64>().unwrap());
+            if confirmed >= Some(wanted) {
+                break;
+            }
+        }
+        program.kill().unwrap();
+        program.wait().unwrap();
+        // It may have confirmed more before it was gone.
+        for line in lines.map(Result::unwrap) {
+            if let Some(round) = line.strip_prefix("saved ").and_then(|n| n.parse().ok()) {
+                confirmed = Some(round);
+            }
+        }
+        let confirmed = confirmed.expect("the program confirmed something");
+
+        let store = open_folder(&folder).await.unwrap();
+        let mut rounds = Vec::new();
+        for key in ["{pair}a", "{pair}b"] {
+            let object = store.get(key).await.unwrap().unwrap();
+            rounds.push(u64::from_le_bytes(object.bytes[..].try_into().unwrap()));
+        }
+        // Both keys are from the same commit. It is the last confirmed one or the next.
+        assert_eq!(rounds[0], rounds[1]);
+        assert!(
+            (confirmed..=confirmed + 1).contains(&rounds[0]),
+            "{rounds:?}"
+        );
+        store.close().await;
+    }
+    assert!(!folder.join("wal").join("000001.wal").exists());
+    std::fs::remove_dir_all(folder).unwrap();
+}
