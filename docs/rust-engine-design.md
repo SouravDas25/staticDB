@@ -85,7 +85,7 @@ the same data on one machine
 
 ## Planned: collections and partition keys
 
-Decided on 2026-12-27. The lowest layer is built, the rest is not, see
+Decided on 2026-12-27. The first three steps are built, the rest is not, see
 [Order of work](#order-of-work). The goal is the simplest logic that is still safe, with little
 CPU and memory. Where this section says something else than the ones below it, this one is the plan
 and the others describe the code as it is now.
@@ -481,7 +481,7 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
 
 **The disk.** The store goes on using it as today, so what only the old store needs stays until step 9.
 
-3. Keys become bytes instead of text.
+3. **Done.** Keys are bytes instead of text.
 4. The memory as a cache with a size limit, instead of only the newest objects.
 5. The pool of buffers.
 6. Checking versions. The store can offer it only after step 9, because only the new way of moving keeps
@@ -527,7 +527,7 @@ shard is a range of those numbers. The hash is SipHash-2-4 with a random secret
 made when the database is created, so nobody can craft keys that all land on one
 shard. The hash can never change for an existing database.
 
-**Key groups.** If a key contains `{name}`, only the text inside the first pair of
+**Key groups.** If a key contains `{name}`, only what is inside the first pair of
 braces is hashed. `{user1}profile` and `{user1}orders` therefore always share a
 shard. If the braces are empty or never closed, the whole key is hashed as usual.
 
@@ -1066,7 +1066,7 @@ And each change:
 | 1 | 1 | Data type length. `0` means `block`. Always `0` for Delete |
 | 2 | 2 | Key length |
 | 4 | 4 | Value length, `0` for Delete |
-| 8 | | Key as UTF-8, then the data type, then the value |
+| 8 | | Key, then the data type, then the value |
 
 For Put, the value is the bytes as sent, and it can be empty. For Put large, it says where the
 bytes are:
@@ -1115,10 +1115,10 @@ directly, a later version could also resume a broken download from the middle.
 A table is a row of blocks: first the objects, then the index, data types and filter together,
 and then one block for the footer.
 
-**Objects** are sorted by hash, then key. Each key is there once. They form one long row of
-bytes, which is cut into blocks, so an object can continue into the next block. Each of these
-blocks starts with 2 bytes: where in the block the first new object starts, counted from byte 2,
-or `65535` if none does. For each object:
+**Objects** are sorted by hash, then by the bytes of the key. Each key is there once. They form
+one long row of bytes, which is cut into blocks, so an object can continue into the next block. Each
+of these blocks starts with 2 bytes: where in the block the first new object starts, counted from
+byte 2, or `65535` if none does. For each object:
 
 | Field | Size |
 |---|---|
@@ -1225,7 +1225,7 @@ same data. If their slots have new data by then, that is noticed as damage.
 
 | Item | Limit |
 |---|---|
-| Key | 1 to 65,535 bytes |
+| Key | 1 to 65,535 bytes of any kind |
 | Data type | 1 to 255 characters of printable ASCII |
 | Value | 0 bytes to 1 GiB. The upper limit is a setting, not part of the format |
 | The part of a commit in one store | 64 MiB, keys included. A large value counts as its pointer |
@@ -1352,6 +1352,8 @@ A sketch of the operations, not final signatures. Everything that may need the d
 `set_stream` is written to its slots straight away, but it is only visible after `commit`,
 and `rollback` frees them.
 
+**Keys** can be any bytes. A program can also give text, which stands for its bytes in UTF-8.
+
 **Data types.** Every value has one. `block` means plain bytes, and anything else is a label.
 The database saves the type and gives it back, but does not check that the bytes match it.
 Replacing a value replaces its type as well. Any program can use its own labels. A later
@@ -1396,7 +1398,7 @@ Import and export use the same simple format, one record after another:
 | 2 | 1 | Data type length. `0` means `block` |
 | 3 | 1 | Reserved, `0` |
 | 4 | 8 | Value length |
-| 12 | | Key as UTF-8, then the data type, then the value |
+| 12 | | Key, then the data type, then the value |
 
 A last record of 12 zero bytes marks the end, so a file that was cut off is noticed.
 
@@ -1421,8 +1423,8 @@ gives it the data type `text/plain; charset=utf-8`. Values with line breaks, bin
 another data type go through HTTP or the library. The shell prints text and JSON, and shows only
 the data type and size of anything else.
 
-Command words such as `commit`, and keys with spaces, line breaks or `=`, cannot be used in
-queries. The old `debug print` command is not carried over.
+Command words such as `commit`, keys with spaces, line breaks or `=`, and keys that are not text
+cannot be used in queries. The old `debug print` command is not carried over.
 
 ## Code layout
 
