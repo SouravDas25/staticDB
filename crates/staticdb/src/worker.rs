@@ -236,6 +236,15 @@ impl Store {
         let _ = self.jobs.send(Job::MakeRoom);
     }
 
+    /// Says whether it is a good time to write tables again without what was given away.
+    pub fn set_cleaning(&self, is_wanted: bool) {
+        self.shared.set_cleaning(is_wanted);
+        if is_wanted {
+            // This also wakes the thread that merges.
+            let _ = self.jobs.send(Job::MakeRoom);
+        }
+    }
+
     /// Saves what is in memory as a sorted table, without waiting for it.
     pub fn save_memory(&self) {
         let _ = self.jobs.send(Job::SaveMemory);

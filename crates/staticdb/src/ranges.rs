@@ -2,7 +2,7 @@
 
 use crate::format::Problem;
 use crate::object::CommitNo;
-use crate::shard::KeyHash;
+use crate::shard::{Bound, KeyHash};
 
 /// All hashes from the first to the last one, both included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,21 @@ impl HashRange {
         first: KeyHash(0),
         last: KeyHash(u64::MAX),
     };
+
+    /// All hashes that keys between these places can have. Without an end, it goes on to the
+    /// last hash.
+    pub fn between(start: &Bound, end: Option<&Bound>) -> Self {
+        let last = match end {
+            None => KeyHash(u64::MAX),
+            // Some keys with this hash can still be before the end.
+            Some(end) if end.key.is_some() || end.hash <= start.hash => end.hash,
+            Some(end) => KeyHash(end.hash.0 - 1),
+        };
+        Self {
+            first: start.hash,
+            last,
+        }
+    }
 
     pub fn contains(self, hash: KeyHash) -> bool {
         self.first <= hash && hash <= self.last
@@ -189,6 +204,15 @@ impl Territory {
         self.own.add(range);
         Ok(())
     }
+
+    /// Takes the ranges that were given away off the list if there is no old data from them
+    /// any more. Gives whether there were any.
+    pub fn forget(&mut self, has_data: impl Fn(HashRange, CommitNo) -> bool) -> bool {
+        let before = self.given.len();
+        self.given
+            .retain(|&(range, commit)| has_data(range, commit));
+        self.given.len() < before
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +275,34 @@ mod tests {
         assert!((ranges.share() - 1.0).abs() < 1e-9);
     }
 
+    /// Compares with looking at every key.
+    #[test]
+    fn hashes_between_two_places() {
+        let bounds = (1..5).flat_map(|hash| {
+            [None, Some("a"), Some("c")].map(|key| Bound {
+                hash: KeyHash(hash),
+                key: key.map(Into::into),
+            })
+        });
+        let bounds: Vec<_> = bounds.collect();
+        for (at, start) in bounds.iter().enumerate() {
+            for end in bounds[at + 1..].iter().map(Some).chain([None]) {
+                let is_between = |hash| {
+                    ["", "b", "d"].iter().any(|key| {
+                        start.is_before(hash, key)
+                            && end.is_none_or(|end| !end.is_before(hash, key))
+                    })
+                };
+                let found = HashRange::between(start, end);
+                for hash in (0..7).map(KeyHash) {
+                    let expected = is_between(hash);
+                    assert_eq!(found.contains(hash), expected, "{start:?} {end:?} {hash:?}");
+                }
+            }
+        }
+        assert_eq!(HashRange::between(&Bound::START, None), HashRange::ALL);
+    }
+
     #[test]
     fn old_data_keeps_a_range_from_coming_back() {
         let mut store = Territory::new([range(10, 50)].into_iter().collect());
@@ -265,7 +317,10 @@ mod tests {
             assert!(store.take(bad).is_err(), "{bad:?}");
         }
         store.take(range(51, 60)).unwrap();
-        store.given.retain(|(_, commit)| *commit == CommitNo(7));
+        let has_data = |_, commit| commit == CommitNo(7);
+        assert!(store.forget(has_data));
+        assert!(!store.forget(has_data));
+        assert_eq!(store.given, [(range(30, 39), CommitNo(7))]);
         store.take(range(10, 24)).unwrap();
         let own = [range(10, 29), range(40, 60)];
         assert_eq!(store.own.0, own);

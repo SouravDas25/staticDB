@@ -260,6 +260,7 @@ impl Opening {
             listed: Mutex::new(self.listed),
             merging: Mutex::default(),
             limits: self.settings.merging,
+            cleaning: AtomicBool::new(true),
             stopped: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             freed: AtomicBool::new(false),

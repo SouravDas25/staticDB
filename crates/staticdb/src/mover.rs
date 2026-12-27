@@ -410,7 +410,7 @@ impl Work<'_> {
             };
         };
         for store in [&from, &to] {
-            store.shared().set_cleaning(false);
+            store.set_cleaning(false);
         }
         match move_range(self.inner, plan.from, plan.to, range, self.pace) {
             Ok((range, bytes)) => {
@@ -452,7 +452,7 @@ impl Work<'_> {
             self.save_both(plan);
         }
         for store in self.stores() {
-            store.shared().set_cleaning(true);
+            store.set_cleaning(true);
         }
     }
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::manifest::TableInfo;
 use crate::object::CommitNo;
+use crate::ranges::HashRange;
 use crate::shard::{Bound, HashedKey};
 use crate::table::Table;
 
@@ -30,6 +31,24 @@ impl Part {
             ..self.table.info(level, self.start.clone())
         }
     }
+
+    /// Which hashes its keys can have. In a level, `end` is where the next part starts.
+    pub fn hashes(&self, end: Option<&Bound>) -> HashRange {
+        HashRange::between(&self.start, end)
+    }
+
+    /// Whether it can have old data from a range that was given away with this commit.
+    pub fn may_have(&self, end: Option<&Bound>, range: HashRange, commit: CommitNo) -> bool {
+        self.clean < commit
+            && self.table.first_commit() <= commit
+            && self.hashes(end).overlaps(range)
+    }
+}
+
+/// The parts of a level, each with where it ends. The last one has no end.
+pub(crate) fn with_ends(level: &[Part]) -> impl Iterator<Item = (&Part, Option<&Bound>)> {
+    let ends = level.iter().skip(1).map(|next| Some(&next.start));
+    level.iter().zip(ends.chain([None]))
 }
 
 #[derive(Clone, Default)]
@@ -81,6 +100,14 @@ impl Tables {
             level.get(after.checked_sub(1)?)
         });
         new.chain(levels).map(|part| &part.table)
+    }
+
+    /// Whether a table in the manifest can have old data from a range that was given away with
+    /// this commit. Those from other stores came later, and are not in the manifest yet.
+    pub fn may_have(&self, range: HashRange, commit: CommitNo) -> bool {
+        let new = self.new.iter().map(|part| (part, None));
+        let mut all = new.chain(self.levels.iter().flat_map(|level| with_ends(level)));
+        all.any(|(part, end)| part.may_have(end, range, commit))
     }
 
     /// How many tables there are.

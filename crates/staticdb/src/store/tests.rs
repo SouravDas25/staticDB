@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::disk::fake::{FakeDisk, Fault, Random};
 use crate::format::{GROUP_HEAD, HEADER, write_commits, write_group};
-use crate::joint::settle;
+use crate::joint::{Joint, JointHead, settle};
+use crate::manifest::TableInfo;
 use crate::members::{self, Member, Place};
 use crate::object::DataType;
 use crate::table::Cursor;
@@ -154,6 +155,9 @@ pub(crate) fn objects(store: &Store) -> Objects {
     let mut large_values = 0;
     let mut objects = Objects::new();
     for (key, (_, stored)) in newest {
+        if !layers.territory.own.contains(shared.hasher.hash(&key)) {
+            continue;
+        }
         let value = shared
             .resolve(&key, stored)
             .expect("the store knows every large value that is not replaced");
@@ -1187,16 +1191,18 @@ fn readers_see_whole_commits() {
     commit_all(&mut store, 0);
     let shared = Arc::clone(store.shared());
     let done = AtomicBool::new(false);
+    let checked = [(); 4].map(|()| AtomicU64::new(0));
     std::thread::scope(|scope| {
         let _end = SetOnDrop(&done);
         scope.spawn(|| save_tables_until(&done, &shared));
         scope.spawn(|| merge_tables_until(&done, &shared));
-        let readers: Vec<_> = (0..4)
-            .map(|_| {
-                scope.spawn(|| {
+        let readers: Vec<_> = checked
+            .iter()
+            .map(|checked| {
+                let (shared, keys, done) = (&shared, &keys, &done);
+                scope.spawn(move || {
                     let mut file = shared.open_file().unwrap();
-                    let mut checked = 0;
-                    loop {
+                    while !done.load(Ordering::Relaxed) {
                         let (layers, limit) = shared.now();
                         let mut read = |key: &String| {
                             let layers = Arc::clone(&layers);
@@ -1210,20 +1216,19 @@ fn readers_see_whole_commits() {
                         let first = read(&keys[0]);
                         assert_eq!(u64::from(first) + 1, limit.0);
                         assert!(keys.iter().all(|key| read(key) == first));
-                        checked += 1;
-                        if done.load(Ordering::Relaxed) {
-                            return checked;
-                        }
+                        checked.fetch_add(1, Ordering::Relaxed);
                     }
                 })
             })
             .collect();
-        for number in 1..=40 {
+        for number in 1.. {
             commit_all(&mut store, number);
-        }
-        done.store(true, Ordering::Relaxed);
-        for reader in readers {
-            assert!(reader.join().unwrap() > 5);
+            // On a busy machine, the readers can take longer. One that failed has ended.
+            let mut counts = checked.iter().map(|count| count.load(Ordering::Relaxed));
+            let is_enough = number >= 40 && counts.all(|count| count > 5);
+            if is_enough || readers.iter().any(|reader| reader.is_finished()) {
+                break;
+            }
         }
     });
     check_slots(&store);
@@ -1316,4 +1321,467 @@ fn layers_and_commits_always_fit_together() {
     });
     assert_eq!(objects(&store).len(), 2001);
     check_slots(&store);
+}
+
+/// Hands a range over, as the only store that has a part in it.
+fn hand_over(store: &mut Store, handover: Handover) -> Result<(), Error> {
+    if store.must_wait() && !store.shared().is_stopped() {
+        let result = store.shared().save_full_table();
+        result.map_err(|error| Error::NotSaved(Arc::new(error)))?;
+    }
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    let head = JointHead {
+        number: JointNo {
+            opening: 0,
+            count: store.last_saved().0 + 1,
+        },
+        stores: [store.shared().store_no()].into(),
+    };
+    let mut parts = Joint::start(head, vec![Arc::new(|| {})], reply, None);
+    store.save(vec![Waiting {
+        changes: Changes::handing_over(handover)?,
+        ticket: Ticket::Part(parts.remove(0)),
+        refused: None,
+    }]);
+    result.try_recv().expect("there is no other store")
+}
+
+/// Takes a range from another store, with all of these objects.
+fn take(store: &mut Store, range: HashRange, objects: &Objects) -> Result<(), Error> {
+    let shared = store.shared();
+    let sorted = objects.iter().map(|(key, object)| {
+        let key = shared.hasher.with_hashes(key);
+        ((key.hash, key.key), (key, Stored::Small(object.clone())))
+    });
+    let sorted: BTreeMap<_, _> = sorted.collect();
+    let write = || {
+        let commit = store.last_saved();
+        let mut builder = Builder::new(&shared.pages, commit, true);
+        let mut place = [0; _];
+        for (key, stored) in sorted.values() {
+            builder.add(key, commit, Entry::new(Some(stored), &mut place))?;
+        }
+        Unflushed::flush(vec![builder.finish()?], &shared.pages).map_err(io::Error::from)
+    };
+    let table = write().map_err(|error| Error::NotSaved(Arc::new(error)))?;
+    let taken = Taken {
+        range,
+        table: table.into_iter().next().map(Arc::new),
+        large: Vec::new(),
+    };
+    hand_over(store, Handover::Take(Arc::new(taken)))
+}
+
+/// Saves everything that is in memory as sorted tables.
+fn save_all(store: &mut Store) -> Result<(), Error> {
+    store.save_early()?;
+    while store.shared().has_full_table() {
+        store.shared().save_full_table()?;
+    }
+    Ok(())
+}
+
+/// Only the changes to keys that the store has.
+fn own_changes(store: &Store, random: &mut Random) -> Changes {
+    let territory = store.shared().territory();
+    let is_elsewhere = |key: &str| !territory.own.contains(store.shared().hasher.hash(key));
+    let parts = random_changes(random).split(|key| usize::from(is_elsewhere(key)));
+    let own = parts.into_iter().find(|(part, _)| *part == 0);
+    own.map(|(_, changes)| changes).unwrap_or_default()
+}
+
+/// Half of all keys.
+const HALF: HashRange = HashRange {
+    first: KeyHash(1 << 62),
+    last: KeyHash((1 << 62) + (1 << 63)),
+};
+
+/// What a store has: its keys, and which other ones it could have.
+type Owned = (Objects, Ranges);
+
+fn owned(store: &Store) -> Owned {
+    (objects(store), store.shared().territory().own.clone())
+}
+
+/// What the manifest should say about the tables.
+fn infos(store: &Store) -> Vec<TableInfo> {
+    let tables = &store.shared().now().0.tables;
+    let levels = tables.levels.iter().flatten().map(|part| part.info(1));
+    let new = tables.new.iter().map(|part| part.info(0));
+    levels.chain(new).collect()
+}
+
+/// Which ranges readers use has to agree with the manifest and the memory tables. No table can
+/// have dead data that is not on the list.
+fn check_ranges(store: &Store) {
+    let shared = store.shared();
+    let (layers, borders) = shared.listed_now();
+    let expected = layers.territory_after(&borders.territory);
+    assert_eq!(*layers.territory, expected);
+    let mut file = shared.open_file().unwrap();
+    let levels = layers.tables.levels.iter().flatten();
+    for part in levels.chain(&layers.tables.new) {
+        for (key, ..) in scan(shared, part, &mut file) {
+            let hash = shared.hasher.hash(&key);
+            let mut given = borders.territory.given.iter();
+            let is_listed = given.any(|(range, _)| range.contains(hash));
+            assert!(borders.territory.own.contains(hash) || is_listed, "{key}");
+        }
+    }
+}
+
+/// Fails and cuts the power at every step of giving a range away, saving that, merging,
+/// forgetting it and taking it back.
+#[test]
+fn faults_while_a_range_goes_away_and_comes_back() {
+    // Gives what is certain, and what may be there instead.
+    let work = |disk: &FakeDisk| -> (Owned, Owned) {
+        let mut random = Random(5);
+        let mut sure = Owned::default();
+        sure.1.add(HashRange::ALL);
+        let Ok((mut store, _)) = open(disk, SMALL) else {
+            return (sure.clone(), sure);
+        };
+        for round in 0..36 {
+            let mut next = sure.clone();
+            let result = match round {
+                14 => {
+                    next.1.remove(HALF);
+                    next.0
+                        .retain(|key, _| !HALF.contains(store.shared().hasher.hash(key)));
+                    hand_over(&mut store, Handover::Give(HALF))
+                }
+                26 => {
+                    // By now, everything is merged and forgotten.
+                    let is_forgotten = store.shared().territory().given.is_empty();
+                    assert!(is_forgotten || store.is_stopped());
+                    let keys = (0..RANDOM_KEYS / 2).map(random_key);
+                    let keys = keys.filter(|key| HALF.contains(store.shared().hasher.hash(key)));
+                    let objects: Objects = keys
+                        .map(|key| {
+                            let bytes = random.bytes(500).into();
+                            let data_type = DataType::Block;
+                            (key, Object { data_type, bytes })
+                        })
+                        .collect();
+                    assert!(!objects.is_empty());
+                    next.0.extend(objects.clone());
+                    next.1.add(HALF);
+                    take(&mut store, HALF, &objects)
+                }
+                _ => {
+                    let changes = own_changes(&store, &mut random);
+                    next.0 = after(&next.0, std::slice::from_ref(&changes));
+                    match changes.is_empty() {
+                        true => Ok(()),
+                        false => commit(&mut store, &[changes]).map(drop),
+                    }
+                }
+            };
+            if result.is_err() {
+                return (sure, next);
+            }
+            sure = next;
+            if [11, 18, 22, 30].contains(&round) && save_all(&mut store).is_err() {
+                return (sure.clone(), sure);
+            }
+            // Failed merges change nothing.
+            while !store.shared().is_stopped() && merge(&store, false).unwrap_or(false) {}
+            check_ranges(&store);
+        }
+        (sure.clone(), sure)
+    };
+    let disk = FakeDisk::new(1);
+    let (complete, _) = work(&disk);
+    let steps = disk.steps();
+    println!("{steps} steps");
+    assert!(steps > 150 && complete.0.len() > 10, "{steps}");
+
+    let try_fault = |fault: Fault| -> [usize; 5] {
+        let disk = FakeDisk::new(1);
+        disk.plan(fault);
+        let (sure, maybe) = work(&disk);
+        assert_eq!(disk.power_is_off(), matches!(fault, Fault::PowerCut(_)));
+        let mut outcomes = [0; 5];
+        for seed in 0..10 {
+            let disk = disk.after_power_cut(seed);
+            let (mut store, _) = open(&disk, SMALL)
+                .unwrap_or_else(|error| panic!("{fault:?}, seed {seed}: {error}"));
+            let found = owned(&store);
+            assert!(found == sure || found == maybe, "{fault:?}, seed {seed}");
+            check_slots(&store);
+            check_ranges(&store);
+            let territory = store.shared().territory();
+            let listed = store.shared().listed_now().1.territory;
+            outcomes[0] += usize::from(found != sure);
+            outcomes[1] += usize::from(!territory.given.is_empty() && listed.given.is_empty());
+            outcomes[2] += usize::from(!listed.given.is_empty());
+
+            // It has to work normally from here on, and all dead data goes away.
+            save_all(&mut store).unwrap();
+            check_ranges(&store);
+            merge_all(&store, false);
+            check_ranges(&store);
+            check_slots(&store);
+            assert_eq!(store.shared().territory().given, []);
+            assert!(store.shared().is_idle());
+            assert_eq!(owned(&store), found);
+            let mut expected = found;
+            let is_given = !expected.1.contains(HALF.first);
+            outcomes[3 + usize::from(is_given)] += 1;
+            if is_given {
+                // Old values do not come back together with the range.
+                let keys = (0..).map(|number| format!("new{number}"));
+                let is_inside = |key: &String| HALF.contains(store.shared().hasher.hash(key));
+                let object = Object {
+                    data_type: DataType::Block,
+                    bytes: b"1"[..].into(),
+                };
+                let new = Objects::from([(keys.into_iter().find(is_inside).unwrap(), object)]);
+                take(&mut store, HALF, &new)
+                    .unwrap_or_else(|error| panic!("{fault:?}, seed {seed}: {error}"));
+                expected.0.extend(new);
+                expected.1.add(HALF);
+            }
+            assert_eq!(owned(&store), expected);
+            let (again, _) = open(&disk.after_power_cut(seed), SMALL).unwrap();
+            assert_eq!(owned(&again), expected, "{fault:?}, seed {seed}");
+            assert_eq!(infos(&again), infos(&store));
+        }
+        outcomes
+    };
+    let faults = [Fault::Fail, Fault::Forget, Fault::Broken, Fault::PowerCut];
+    let outcomes = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..16)
+            .map(|thread| {
+                let steps = (1 + thread..=steps).step_by(16);
+                let faults = steps.flat_map(|step| faults.map(|fault| fault(step)));
+                scope.spawn(|| faults.map(try_fault).collect::<Vec<_>>())
+            })
+            .collect();
+        let outcomes = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap());
+        outcomes.fold([0; 5], |a, b| std::array::from_fn(|at| a[at] + b[at]))
+    });
+    println!("not certain, given in memory, listed, kept, given: {outcomes:?}");
+    assert!(outcomes.iter().all(|&count| count > 20), "{outcomes:?}");
+}
+
+/// One of four ranges that have all keys together.
+fn quarter(number: u64) -> HashRange {
+    HashRange {
+        first: KeyHash(number << 62),
+        last: KeyHash((number << 62) + ((1 << 62) - 1)),
+    }
+}
+
+/// A range that is forgotten can have a neighbour that the manifest does not know yet. For
+/// readers, both are one range until then.
+#[test]
+fn ranges_are_forgotten_one_after_another() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    for number in 0..RANDOM_KEYS {
+        commit(&mut store, &[set(&random_key(number), &[1; 900])]).unwrap();
+        merge_all(&store, false);
+    }
+    let all = objects(&store);
+    let given = |store: &Store| {
+        let territory = store.shared().territory();
+        let given = territory.given.iter().map(|(range, _)| *range);
+        given.collect::<Vec<_>>()
+    };
+    hand_over(&mut store, Handover::Give(quarter(0))).unwrap();
+    save_all(&mut store).unwrap();
+    // This one is in a full memory table, and the last one in the newest.
+    hand_over(&mut store, Handover::Give(quarter(1))).unwrap();
+    store.save_early().unwrap();
+    hand_over(&mut store, Handover::Give(quarter(3))).unwrap();
+    let both = HashRange {
+        first: quarter(0).first,
+        last: quarter(1).last,
+    };
+    assert_eq!(given(&store), [both, quarter(3)]);
+
+    merge_all(&store, false);
+    assert_eq!(given(&store), [quarter(1), quarter(3)]);
+    check_ranges(&store);
+    let left: Ranges = [quarter(2)].into_iter().collect();
+    assert_eq!(owned(&store).1, left);
+    // When there is nothing more to do, nothing is written either.
+    merge_all(&store, true);
+    let steps = disk.steps();
+    assert!(!merge(&store, false).unwrap() && !merge(&store, true).unwrap());
+    assert_eq!(disk.steps(), steps);
+    // It can come back while the others cannot.
+    let territory = store.shared().territory();
+    let can_take = [0, 1, 3].map(|number| territory.can_take(quarter(number)).is_ok());
+    assert_eq!(can_take, [true, false, false]);
+
+    // Opening the store again leads to the same, before and after the others are saved.
+    let disk = disk.after_power_cut(1);
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    assert_eq!(given(&store), [quarter(1), quarter(3)]);
+    save_all(&mut store).unwrap();
+    let (store, _) = open(&disk.after_power_cut(1), SMALL).unwrap();
+    assert_eq!(given(&store), [quarter(1), quarter(3)]);
+    assert!(!store.shared().is_idle());
+    merge_all(&store, false);
+    assert_eq!(given(&store), []);
+    assert!(store.shared().is_idle());
+    let mut expected = all;
+    expected.retain(|key, _| quarter(2).contains(store.shared().hasher.hash(key)));
+    assert_eq!(owned(&store), (expected, left));
+}
+
+/// A move can put off that tables are written again.
+#[test]
+fn cleaning_waits_until_it_is_switched_on() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    for number in 0..RANDOM_KEYS {
+        commit(&mut store, &[set(&random_key(number), &[1; 900])]).unwrap();
+        merge_all(&store, false);
+    }
+    save_all(&mut store).unwrap();
+    merge_all(&store, true);
+    store.shared().set_cleaning(false);
+    // This makes a new table that is partly dead.
+    commit(&mut store, &[set("a", b"1"), set("b", b"2")]).unwrap();
+    hand_over(&mut store, Handover::Give(quarter(1))).unwrap();
+    save_all(&mut store).unwrap();
+    merge_all(&store, false);
+    let steps = disk.steps();
+    assert!(store.shared().is_idle() && !merge(&store, false).unwrap());
+    assert_eq!(disk.steps(), steps);
+    assert_eq!(store.shared().territory().given.len(), 1);
+    assert_eq!(store.shared().new_tables(), 1);
+
+    store.shared().set_cleaning(true);
+    assert!(!store.shared().is_idle());
+    merge_all(&store, false);
+    assert_eq!(store.shared().territory().given, []);
+    assert_eq!(store.shared().new_tables(), 0);
+    check_ranges(&store);
+    check_slots(&store);
+}
+
+/// With its threads, a store forgets a range by itself once its memory is saved.
+#[tokio::test]
+async fn a_running_store_forgets_ranges_by_itself() {
+    let disk = FakeDisk::new(1);
+    let (mut store, recovery) = open(&disk, SMALL).unwrap();
+    for number in 0..RANDOM_KEYS {
+        commit(&mut store, &[set(&random_key(number), &[1; 900])]).unwrap();
+    }
+    hand_over(&mut store, Handover::Give(quarter(1))).unwrap();
+    assert_eq!(store.shared().territory().given.len(), 1);
+    let store = crate::worker::Store::start(store, recovery).unwrap();
+    store.save_memory();
+    for _ in 0..1000 {
+        if store.shared().territory().given.is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the range is still listed");
+}
+
+/// Ranges go away and come back again and again, while other threads save and merge tables.
+/// What has just come must never look like something that was given away.
+#[test]
+fn ranges_move_while_tables_are_saved_and_merged() {
+    let disk = FakeDisk::new(1);
+    let settings = Settings {
+        memory_table: 100_000,
+        merging: Limits {
+            new_tables: 1,
+            ..SMALL.merging
+        },
+        ..SMALL
+    };
+    let (mut store, _) = open(&disk, settings).unwrap();
+    let shared = Arc::clone(store.shared());
+    let keys: Vec<_> = (0..40).map(|number| format!("key{number}")).collect();
+    let values = |range: HashRange, number: u32| -> Objects {
+        let inside = |key: &&String| range.contains(shared.hasher.hash(key));
+        let object = Object {
+            data_type: DataType::Block,
+            bytes: number.to_le_bytes()[..].into(),
+        };
+        let inside = keys.iter().filter(inside);
+        inside.map(|key| (key.clone(), object.clone())).collect()
+    };
+    let commit_all = |store: &mut Store, objects: &Objects| {
+        let mut changes = Changes::new();
+        for (key, object) in objects {
+            let (bytes, data_type) = (Arc::clone(&object.bytes), object.data_type.clone());
+            changes.set(key, bytes, data_type).unwrap();
+        }
+        store.commit(&[changes]).unwrap();
+    };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _end = SetOnDrop(&done);
+        scope.spawn(|| save_tables_until(&done, &shared));
+        scope.spawn(|| merge_tables_until(&done, &shared));
+        let mut random = Random(1);
+        let mut file = shared.open_file().unwrap();
+        let mut expected = values(HashRange::ALL, 0);
+        commit_all(&mut store, &expected);
+        let mut taken = 0;
+        for number in 1.. {
+            while store.must_wait() {
+                std::thread::yield_now();
+            }
+            let range = quarter(random.below(4) as u64);
+            let territory = shared.territory();
+            if territory.own.covers(range) {
+                let new = values(range, number);
+                commit_all(&mut store, &new);
+                expected.extend(new);
+                if random.chance(50) {
+                    // Some of it is still in the same memory table.
+                    hand_over(&mut store, Handover::Give(range)).unwrap();
+                    expected.retain(|key, _| !range.contains(shared.hasher.hash(key)));
+                }
+            } else if territory.can_take(range).is_ok() {
+                // Not every key comes back.
+                let mut new = values(range, number);
+                new.retain(|_, _| random.chance(50));
+                if !new.is_empty() {
+                    take(&mut store, range, &new).unwrap();
+                    expected.extend(new);
+                    taken += 1;
+                }
+            }
+            if !shared.has_full_table() && random.chance(70) {
+                store.save_early().unwrap();
+            }
+            let (layers, borders) = shared.listed_now();
+            let territory = layers.territory_after(&borders.territory);
+            assert_eq!(*layers.territory, territory, "round {number}");
+            for key in &keys {
+                let found = match shared.get(key).unwrap() {
+                    Answer::Known(found) => found,
+                    Answer::OnDisk(search) => shared.search(&search, &mut file).unwrap(),
+                };
+                let is_here = territory.own.contains(shared.hasher.hash(key));
+                assert_eq!(matches!(found, Found::Here(_)), is_here);
+                if is_here {
+                    let object = here(found).map(|value| read(value, &mut file));
+                    assert_eq!(object.as_ref(), expected.get(key), "{key}, round {number}");
+                }
+            }
+            if taken == 1000 {
+                break;
+            }
+        }
+    });
+    save_all(&mut store).unwrap();
+    merge_all(&store, false);
+    check_ranges(&store);
+    check_slots(&store);
+    assert_eq!(store.shared().territory().given, []);
 }

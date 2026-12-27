@@ -4,6 +4,9 @@
 //! deeper level, together with the tables that are in that range already. What was moved
 //! no longer counts in the table it came from, and the table is gone once it was moved
 //! completely. So a step never needs much free space, however large the store is.
+//!
+//! What a store has outside of its own ranges is dead: another store has it now. Tables with
+//! nothing else are dropped, and merging leaves dead objects out.
 
 #[cfg(test)]
 mod tests;
@@ -19,10 +22,11 @@ use std::thread::{self, ScopedJoinHandle};
 
 use crate::disk::WriteError;
 use crate::error::Error;
-use crate::levels::{Part, Tables};
+use crate::levels::{Part, Tables, with_ends};
 use crate::manifest::Change;
 use crate::object::CommitNo;
 use crate::pages::{PageFile, Pages, SLOT_BLOCKS};
+use crate::ranges::{Ranges, Territory};
 use crate::shard::{Bound, KeyHash, KeyHasher};
 use crate::table::{Builder, Cursor, Kind, Unflushed};
 
@@ -70,8 +74,41 @@ pub(crate) enum Goal {
     Normal,
     /// The store is full, so even a little old data is worth merging.
     FreeSpace,
-    /// Bring everything up to this commit to the deepest level.
+    /// Bring everything up to this commit to the deepest level, and leave nothing dead there.
     Everything(CommitNo),
+}
+
+/// Which data of the sorted tables still counts. It has to be from the same moment as the
+/// tables. Otherwise, what the store has just taken over would look dead.
+pub(crate) struct Borders {
+    /// What the manifest says.
+    pub territory: Arc<Territory>,
+    /// The last commit that was in sorted tables then.
+    pub last_commit: CommitNo,
+    /// Whether tables are written again only to get rid of dead data.
+    pub is_cleaning: bool,
+}
+
+impl Borders {
+    /// Whether nothing in this table counts any more.
+    fn is_dead(&self, part: &Part, end: Option<&Bound>) -> bool {
+        !self.territory.own.overlaps(part.hashes(end))
+    }
+
+    /// Whether this table should be written again, because it can have some dead data.
+    fn is_dirty(&self, part: &Part, end: Option<&Bound>, goal: Goal) -> bool {
+        let is_wanted = match goal {
+            Goal::Normal => self.is_cleaning,
+            Goal::FreeSpace => true,
+            // Afterwards it is clean up to a later commit. So this ends, even if more and more
+            // ranges are given away meanwhile.
+            Goal::Everything(last) => part.clean < last,
+        };
+        let mut given = self.territory.given.iter();
+        is_wanted
+            && !part.table.is_damaged()
+            && given.any(|&(range, commit)| part.may_have(end, range, commit))
+    }
 }
 
 /// In a full store, this share of the deepest level is worth merging everything for: 2%.
@@ -89,6 +126,8 @@ pub(crate) struct Step {
     end: Option<Bound>,
     /// Nothing in `from` is after this.
     from_end: Option<Bound>,
+    /// Nothing in `from` counts any more, so it is only dropped.
+    is_dead: bool,
 }
 
 /// What a step has done.
@@ -145,11 +184,20 @@ fn size_and_objects<'a>(parts: impl Iterator<Item = &'a Part>) -> (f64, f64) {
 }
 
 /// Decides what to merge next, or gives `None` if everything is good as it is.
-pub(crate) fn pick(tables: &Tables, limits: &Limits, goal: Goal) -> Option<Step> {
+pub(crate) fn pick(
+    tables: &Tables,
+    limits: &Limits,
+    goal: Goal,
+    borders: &Borders,
+) -> Option<Step> {
+    let dead = step_for_dead(tables, borders);
+    if dead.is_some() {
+        return dead;
+    }
     let sizes = Sizes::new(tables, limits);
     let mut choices = Vec::new();
     if !tables.new.is_empty() {
-        choices.push((sizes.need_of_new(goal), None));
+        choices.push((sizes.need_of_new(goal, borders), None));
     }
     // If several need it just as much, the highest level comes first. Then what comes down
     // from there is merged into the deeper levels only once.
@@ -160,9 +208,59 @@ pub(crate) fn pick(tables: &Tables, limits: &Limits, goal: Goal) -> Option<Step>
     }
     choices.retain(|&(need, _)| need >= 1.0);
     choices.sort_by(|(a, _), (b, _)| b.total_cmp(a));
-    choices.into_iter().find_map(|(_, level)| match level {
+    let step = choices.into_iter().find_map(|(_, level)| match level {
         None => step_from_new(tables, limits, &sizes, goal),
         Some(level) => step_from_level(tables, limits, level, &sizes, goal),
+    });
+    // What is merged anyway does not have to be cleaned before.
+    step.or_else(|| step_for_dirty(tables, goal, borders))
+}
+
+/// Drops all tables of which nothing counts any more. They do not even have to be read, so it
+/// does not matter if they are damaged.
+fn step_for_dead(tables: &Tables, borders: &Borders) -> Option<Step> {
+    let new = tables.new.iter();
+    let new = new.filter(|part| borders.is_dead(part, None));
+    let mut from: Vec<_> = new.cloned().collect();
+    for level in &tables.levels {
+        let mut is_after_damage = false;
+        for (part, end) in with_ends(level) {
+            // The one after a damaged one has to stay. See `step_from_level`.
+            if borders.is_dead(part, end) && !is_after_damage {
+                from.push(part.clone());
+            } else {
+                is_after_damage = part.table.is_damaged();
+            }
+        }
+    }
+    (!from.is_empty()).then(|| Step {
+        from,
+        into: Vec::new(),
+        level: 0,
+        end: None,
+        from_end: None,
+        is_dead: true,
+    })
+}
+
+/// Writes a table that is partly dead again, in the same place. The deeper it is, the more
+/// that can free.
+fn step_for_dirty(tables: &Tables, goal: Goal, borders: &Borders) -> Option<Step> {
+    let levels = tables.levels.iter().enumerate();
+    let mut all = levels.flat_map(|(level, parts)| {
+        let parts = with_ends(parts);
+        parts.map(move |(part, end)| (level, part, end))
+    });
+    // One that is dead, but has to stay, would be gone afterwards.
+    let (level, part, end) = all
+        .find(|&(_, part, end)| borders.is_dirty(part, end, goal) && !borders.is_dead(part, end))?;
+    Some(Step {
+        from: vec![part.clone()],
+        into: Vec::new(),
+        level,
+        end: None,
+        from_end: end.cloned(),
+        is_dead: false,
     })
 }
 
@@ -230,7 +328,7 @@ impl<'a> Sizes<'a> {
 
     /// How much new tables need to be merged. Nothing is done below 1.
     #[expect(clippy::cast_precision_loss, reason = "there are only a few tables")]
-    fn need_of_new(&self, goal: Goal) -> f64 {
+    fn need_of_new(&self, goal: Goal, borders: &Borders) -> f64 {
         let new = &self.tables.new;
         let is_started = new.first().is_some_and(|part| part.start != Bound::START);
         if matches!(goal, Goal::Everything(_)) {
@@ -242,7 +340,10 @@ impl<'a> Sizes<'a> {
         }
         let count = new.len() as f64 / self.limits.new_tables as f64;
         let freed: f64 = new.iter().map(|part| self.freed(part)).sum();
-        let need = count.max(freed / f64::from(self.limits.smallest_level));
+        let mut need = count.max(freed / f64::from(self.limits.smallest_level));
+        if new.iter().any(|part| borders.is_dirty(part, None, goal)) {
+            need = need.max(1.0);
+        }
         match goal {
             Goal::FreeSpace => need.max(self.need_in_full_store(new)),
             _ => need,
@@ -291,6 +392,7 @@ fn step_from_new(tables: &Tables, limits: &Limits, sizes: &Sizes<'_>, goal: Goal
             level: sizes.first_empty,
             end: None,
             from_end: None,
+            is_dead: false,
         });
     }
     let mut size = 0;
@@ -377,6 +479,7 @@ fn make_step(
         into: into.to_vec(),
         level,
         from_end: from_end.cloned(),
+        is_dead: false,
     })
 }
 
@@ -391,16 +494,24 @@ fn overlap(level: &[Part], start: &Bound, end: Option<&Bound>) -> Range<usize> {
 }
 
 impl Step {
-    /// Merges the tables. It uses one thread for each open file, as far as there is enough
-    /// to do.
+    /// Merges the tables, except for what is dead. It uses one thread for each open file, as
+    /// far as there is enough to do. The borders are those that it was picked with.
     pub fn run(
         &self,
+        borders: &Borders,
         pages: &Pages,
         hasher: &KeyHasher,
         files: &mut [PageFile],
         table_blocks: u32,
         is_closing: &AtomicBool,
     ) -> Result<Merged, Failure> {
+        if self.is_dead {
+            return Ok(Merged {
+                finished: Vec::new(),
+                replaced: Vec::new(),
+                rest: None,
+            });
+        }
         if has_damage(&self.from) {
             // It only gets another place.
             return Ok(Merged {
@@ -445,7 +556,8 @@ impl Step {
                 building: None,
                 finished: Vec::new(),
             };
-            self.merge(slice, output, hasher, file, is_closing)
+            let own = &borders.territory.own;
+            self.merge(slice, output, own, hasher, file, is_closing)
         };
         let mut finished = Vec::new();
         // There can be more slices than threads, if only some of the tables are needed.
@@ -458,7 +570,7 @@ impl Step {
         let parts = starts.into_iter().zip(tables).map(|(start, table)| Part {
             table: Arc::new(table),
             start,
-            clean: CommitNo(0),
+            clean: borders.last_commit,
         });
         Ok(Merged {
             finished: parts.collect(),
@@ -540,6 +652,7 @@ impl Step {
         &self,
         slice: &Slice,
         mut output: Output<'_>,
+        own: &Ranges,
         hasher: &KeyHasher,
         file: &mut PageFile,
         is_closing: &AtomicBool,
@@ -559,7 +672,8 @@ impl Step {
                 break;
             }
             // Nothing is below the deepest level, so a deleted key can be forgotten.
-            if cursor.entry().kind != Kind::Delete || !is_deepest {
+            let is_needed = cursor.entry().kind != Kind::Delete || !is_deepest;
+            if is_needed && own.contains(key.hash) {
                 output.add(cursor)?;
             }
             // Older changes to the same key are gone from now on.
@@ -610,8 +724,7 @@ impl Step {
             }
         });
         let finished = merged.finished.iter();
-        let added =
-            finished.map(|part| Change::AddTable(part.table.info(level, part.start.clone())));
+        let added = finished.map(|part| Change::AddTable(part.info(level)));
         // The new tables can start where the old ones did, so those have to go first.
         replaced
             .map(Change::RemoveTable)

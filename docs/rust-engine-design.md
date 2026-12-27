@@ -141,9 +141,11 @@ All keys of a group have the same hash and have to move in one step. Writes to a
 therefore wait longer.
 
 **Cleaning up.** Whatever a store has outside its own ranges is dead data. Sorted tables that are
-completely outside are dropped at once, and the others are written again without it once the move is
-over. The manifest lists the ranges that were given away until none of their data is left. A store
-does not take a range again before that, so old values can never come back.
+completely outside are dropped at once, and merging leaves dead data out. Other tables that can have
+some are written again without it once the move is over, or earlier if the store is full. The
+manifest lists the ranges that were given away until none of their data is left. A store does not
+take a range again before that, so old values can never come back. A damaged table stays as it is,
+unless it is completely outside. The ranges that it can have data from then stay on the list.
 
 **When data moves.** The fill level of a store is the space it uses, as a share of its limit. If the
 levels of two SSDs are more than 10 points apart, data moves from the fuller to the emptier one until
@@ -1301,6 +1303,8 @@ the disk that the folder is on.
 - **Deciding.** Try all combinations of what a few stores can have saved, against a simple model.
 - **Crash during a move.** Stop at every step. Each key must still have exactly one owner and its
   latest value, and data that was left behind must never come back.
+- **Cleaning up.** Give ranges away and take them back at random points while tables are merged. Once
+  a range is off the list, nothing of it may be left, and every other key must keep its newest value.
 - **Missing SSD.** Leave a folder out. Its keys must give "unavailable", and all others must
   still work.
 - **Adding and removing.** Stop at every step. The database must open again with all of its data.
@@ -1314,6 +1318,22 @@ the disk that the folder is on.
 - **Simulated cluster.** Run many machines in one test process, with a fake network, disk
   and clock. Drop messages, cut connections and crash machines at random. A write that was
   reported as saved must never disappear.
+
+### Still to test
+
+Step 6 works and has tests for all of its parts, but these checks were put off until the code is
+split into several crates:
+
+- **Long crash runs with moves.** Commits over several stores survived 14,000 random runs with five
+  lives each before data could move. With moves and cleaning up, only short runs were done.
+- **Power cuts at every step** of a move, of emptying a store and of taking it off the list.
+- **Deliberate breaks.** Break each safety rule of joint commits, moves and cleaning up, one at a
+  time. A test has to notice every one.
+- **Reviews** of joint commits, moves and opening by somebody who did not write them.
+- **Speed.** Commits over several stores, the wait for keys that are moving, and whether anything
+  got slower for a single store. Two real SSDs are needed to see whether they are faster than one.
+- **A full store** that gives data away, and one that runs full while it takes some.
+- **Other systems.** Nothing was tried on Linux yet.
 
 ## Building on Windows
 

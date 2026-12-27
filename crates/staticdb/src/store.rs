@@ -25,7 +25,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use crate::compaction::{self, Failure, Goal, Limits};
+use crate::compaction::{self, Borders, Failure, Goal, Limits, Step};
 use crate::disk::{Disk, Lock, WriteError};
 use crate::error::Error;
 use crate::format::StoreFile;
@@ -118,6 +118,8 @@ pub(crate) struct Shared {
     /// The same for merging tables.
     merging: Mutex<()>,
     limits: Limits,
+    /// Whether tables that are partly dead are written again without the dead data.
+    cleaning: AtomicBool,
     /// A flush of the page file or manifest failed, so nothing more may be written.
     stopped: AtomicBool,
     /// The store is being closed, so nothing long may start.
@@ -138,6 +140,21 @@ struct Layers {
     territory: Arc<Territory>,
     /// What only a missing store could tell.
     doubt: Arc<Doubt>,
+}
+
+impl Layers {
+    /// Which keys the store has if the manifest says this, but does not know yet what is in
+    /// the memory tables.
+    fn territory_after(&self, listed: &Territory) -> Territory {
+        let mut territory = listed.clone();
+        let full = self.full.iter().map(|full| &full.recent);
+        for recent in full.chain([&self.recent]) {
+            for step in &lock(&recent.extra).moves {
+                step.apply(&mut territory);
+            }
+        }
+        territory
+    }
 }
 
 /// The commits of one WAL file: a memory table, and what else the manifest has to know
@@ -289,6 +306,20 @@ impl Shared {
         // last visible one are in the layers that are taken here.
         let layers = self.layers.read().unwrap_or_else(PoisonError::into_inner);
         (Arc::clone(&layers), self.last_commit())
+    }
+
+    /// The layers, and what the manifest says about ranges. Both change together when a memory
+    /// table is saved. If they were read one after the other, a table that has just come from
+    /// another store could be here without its range, and all of it would look dead.
+    fn listed_now(&self) -> (Arc<Layers>, Borders) {
+        let layers = self.layers.read().unwrap_or_else(PoisonError::into_inner);
+        let listed = lock(&self.listed);
+        let borders = Borders {
+            territory: Arc::clone(&listed.territory),
+            last_commit: listed.last_commit,
+            is_cleaning: self.cleaning.load(Ordering::Relaxed),
+        };
+        (Arc::clone(&layers), borders)
     }
 
     fn change_layers(&self, change: impl FnOnce(&mut Layers)) {
@@ -516,10 +547,6 @@ impl Shared {
         tables.new.len() + tables.taken.len()
     }
 
-    /// Whether merging also writes tables again only to get rid of what was given away. That
-    /// would be too early while more is being moved.
-    pub fn set_cleaning(&self, _is_wanted: bool) {}
-
     /// How many keys have a large value.
     pub fn large_values(&self) -> usize {
         let values = self.large.read();
@@ -612,9 +639,10 @@ impl Shared {
     /// Whether the background threads have nothing left to do.
     #[cfg(test)]
     pub fn is_idle(&self) -> bool {
-        let tables = &self.now().0.tables;
+        let (layers, borders) = self.listed_now();
         !self.has_full_table()
-            && compaction::pick(tables, &self.limits, self.goal()).is_none()
+            && self.pick(&layers.tables, &borders, self.goal()).is_none()
+            && !forget(&mut borders.territory.as_ref().clone(), &layers.tables)
             && !self.should_save_early()
     }
 
@@ -715,6 +743,9 @@ impl Shared {
             clean: last_saved,
         });
 
+        // From here on, nobody else can change what is listed. It has to be locked before the
+        // other one, as in `forget_given`.
+        let manifest = lock(&self.manifest);
         let extra = lock(&full.recent.extra);
         let mut territory = lock(&self.listed).territory.as_ref().clone();
         // The tables from other stores are older than any change to their keys here.
@@ -746,7 +777,7 @@ impl Shared {
             changes.push(Change::Territory(territory.clone()));
         }
 
-        self.record(&changes, |layers, listed| {
+        self.record_in(manifest, &changes, |layers, listed| {
             layers.full.remove(0);
             let is_listed_now = |part: &Part| {
                 let mut taken = extra.taken.iter();
@@ -796,8 +827,17 @@ impl Shared {
         changes: &[Change],
         change: impl FnOnce(&mut Layers, &mut Listed),
     ) -> io::Result<()> {
-        // It is held until the end, so both change in the same order.
-        let mut manifest = lock(&self.manifest);
+        self.record_in(lock(&self.manifest), changes, change)
+    }
+
+    /// The same with a manifest that is locked already. It is held until the end, so both
+    /// change in the same order.
+    fn record_in(
+        &self,
+        mut manifest: MutexGuard<'_, Manifest>,
+        changes: &[Change],
+        change: impl FnOnce(&mut Layers, &mut Listed),
+    ) -> io::Result<()> {
         let result = manifest.change(changes);
         self.space.set_manifest(manifest.size());
         if manifest.is_stopped() {
@@ -813,6 +853,34 @@ impl Shared {
         Ok(())
     }
 
+    /// Takes ranges that were given away off the list once no table in the manifest can have
+    /// old data from them. After that, the store can take them again. Memory tables only have
+    /// newer commits, so they do not matter.
+    fn forget_given(&self) -> io::Result<()> {
+        if lock(&self.listed).territory.given.is_empty() {
+            return Ok(());
+        }
+        let manifest = lock(&self.manifest);
+        let (layers, borders) = self.listed_now();
+        let mut territory = borders.territory.as_ref().clone();
+        if !forget(&mut territory, &layers.tables) {
+            return Ok(());
+        }
+        self.check_running()?;
+        let change = Change::Territory(territory.clone());
+        self.record_in(manifest, &[change], |layers, listed| {
+            layers.territory = Arc::new(layers.territory_after(&territory));
+            listed.territory = Arc::new(territory);
+        })
+    }
+
+    /// Whether tables that are partly dead are written again without the dead data. It is
+    /// better to wait with that while more and more is given away. A full store does it in any
+    /// case. Whoever switches it on has to wake the merger.
+    pub fn set_cleaning(&self, is_wanted: bool) {
+        self.cleaning.store(is_wanted, Ordering::Relaxed);
+    }
+
     /// Does the next step of merging sorted tables, and gives `false` if there is nothing
     /// to do. If it fails, everything can still be read, and nothing is lost.
     ///
@@ -824,13 +892,16 @@ impl Shared {
         everything: Option<CommitNo>,
     ) -> io::Result<bool> {
         let _one_at_a_time = lock(&self.merging);
-        let layers = self.now().0;
+        let (layers, borders) = self.listed_now();
         let goal = everything.map_or_else(|| self.goal(), Goal::Everything);
-        let Some(step) = compaction::pick(&layers.tables, &self.limits, goal) else {
+        let Some(step) = self.pick(&layers.tables, &borders, goal) else {
+            // A memory table can have been saved since, or the store was just opened.
+            self.forget_given()?;
             return Ok(false);
         };
         self.check_running()?;
         let result = step.run(
+            &borders,
             &self.pages,
             &self.hasher,
             files,
@@ -861,7 +932,13 @@ impl Shared {
             step.apply(&mut layers.tables, merged);
         })?;
         self.check_disk();
+        // The step is done, whatever becomes of this. If it fails, the last round tries again.
+        let _ = self.forget_given();
         Ok(true)
+    }
+
+    fn pick(&self, tables: &Tables, borders: &Borders, goal: Goal) -> Option<Step> {
+        compaction::pick(tables, &self.limits, goal, borders)
     }
 
     /// A full store has to find free space sooner.
@@ -884,7 +961,7 @@ impl Shared {
 
     /// Whether another memory table can be saved. If not, merging makes room for it.
     pub fn has_room_for_table(&self) -> bool {
-        let layers = self.now().0;
+        let (layers, borders) = self.listed_now();
         // Merging needs some room itself. If tables took the last of it, nothing could ever be
         // freed again.
         let table = layers
@@ -895,7 +972,7 @@ impl Shared {
         let has_room = u64::from(self.pages.room()) >= needed;
         // If damage keeps the tables from being merged, more of them are the lesser evil.
         (has_room && layers.tables.new.len() < MOST_NEW_TABLES)
-            || compaction::pick(&layers.tables, &self.limits, self.goal()).is_none()
+            || self.pick(&layers.tables, &borders, self.goal()).is_none()
     }
 
     /// How many tables came from memory and are not merged yet.
@@ -907,6 +984,12 @@ impl Shared {
     pub fn backlog(&self) -> usize {
         self.new_tables().saturating_sub(MANY_NEW_TABLES)
     }
+}
+
+/// Takes ranges off the list if no table can have old data from them, and gives whether there
+/// were any.
+fn forget(territory: &mut Territory, tables: &Tables) -> bool {
+    territory.forget(|range, commit| tables.may_have(range, commit))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
