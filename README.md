@@ -1,4 +1,15 @@
 # StaticDB
+A key-value store for any kind of data.
+
+**StaticDB is being rewritten in Rust.** The engine saves and reads data safely, and the data
+can be larger than memory. Space from replaced and deleted data is not reused yet, and there is
+no shell or server.
+See the [design and plan](./docs/rust-engine-design.md).
+
+- `crates/`: the new Rust workspace.
+- `legacy/`: the original C++ version, described below.
+
+# C++ version
 A Json DataStore Engine written in C++.
 
 1. `Only Header` Import Library.

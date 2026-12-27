@@ -1,0 +1,21 @@
+[package]
+name = "staticdb-cli"
+description = "Command-line shell for StaticDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "staticdb"
+path = "src/main.rs"
+# The library has the same name, and their docs would overwrite each other.
+doc = false
+
+[dependencies]
+staticdb.workspace = true
+
+[lints]
+workspace = true

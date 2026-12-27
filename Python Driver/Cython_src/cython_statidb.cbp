@@ -21,7 +21,7 @@
 					<Add option="-DBUILD_DLL" />
 					<Add directory="../include" />
 					<Add directory="C:/Python27/include" />
-					<Add directory="../../src" />
+					<Add directory="../../legacy/src" />
 				</Compiler>
 				<Linker>
 					<Add option="-s" />

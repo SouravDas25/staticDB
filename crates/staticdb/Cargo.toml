@@ -1,0 +1,21 @@
+[package]
+name = "staticdb"
+description = "A key-value store that never loses a confirmed commit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast = "1.5.6"
+getrandom = "0.4.4"
+siphasher = "1.0.6"
+tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }
