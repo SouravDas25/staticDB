@@ -134,7 +134,7 @@ impl Bitmap {
         self.free -= self.total - total;
         self.total = total;
         self.words.truncate(words_for(total));
-        self.lowest = self.lowest.min(total);
+        // `lowest` cannot be higher than the total now, because that number was free.
         true
     }
 
