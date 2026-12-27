@@ -1,10 +1,10 @@
-//! Measures the engine on a real disk. It takes about a minute and 4 GB.
+//! Measures the database on a real disk. It takes about a minute and 4 GB.
 //!
 //! ```text
-//! cargo run --release --example speed -- <new folder>
+//! cargo run --release --example speed -- <new folder> [<another one> ...]
 //! ```
 //!
-//! The folder decides which disk is measured. It must not exist yet, and is deleted
+//! The folders decide which disks are measured. They must not exist yet, and are deleted
 //! at the end. The operating system keeps recently used data in memory, so most of the
 //! reads here do not reach the disk itself.
 
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use staticdb::{Changes, DataType, Error, Store};
+use staticdb::{Changes, DataType, Database, Error, Folder, Options};
 use tokio::io::AsyncReadExt;
 
 const RUN: Duration = Duration::from_secs(2);
@@ -35,17 +35,23 @@ fn key(number: u64) -> String {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let folder = std::env::args().nth(1).ok_or("which new folder?")?;
-    if Path::new(&folder).exists() {
-        return Err("the folder already exists".into());
+    let folders: Vec<_> = std::env::args().skip(1).collect();
+    if folders.is_empty() {
+        return Err("which new folder?".into());
     }
-    let result = measure(&folder).await;
-    std::fs::remove_dir_all(&folder)?;
+    if folders.iter().any(|folder| Path::new(folder).exists()) {
+        return Err("a folder already exists".into());
+    }
+    let result = measure(&folders).await;
+    for folder in &folders {
+        std::fs::remove_dir_all(folder)?;
+    }
     Ok(result?)
 }
 
-async fn measure(folder: &str) -> Result<(), Error> {
-    let store = Arc::new(Store::open(folder).await?);
+async fn measure(folders: &[String]) -> Result<(), Error> {
+    let open = || Database::open_with(folders.iter().map(Folder::new), Options::default());
+    let database = Arc::new(open().await?);
     println!("objects of 100 bytes with keys of 20 bytes\n");
     println!("callers  objects per commit  commits/s  objects/s  average wait");
     // Each commit takes the next free numbers. The ones up to FILLED come later.
@@ -53,12 +59,12 @@ async fn measure(folder: &str) -> Result<(), Error> {
     for (callers, size) in [(1, 1), (16, 1), (256, 1), (4096, 1), (1, 1000), (16, 1000)] {
         let start = Instant::now();
         let commits = run(callers, || {
-            let (store, next) = (Arc::clone(&store), Arc::clone(&next));
+            let (database, next) = (Arc::clone(&database), Arc::clone(&next));
             async move {
                 let mut commits = 0;
                 while start.elapsed() < RUN {
                     let from = next.fetch_add(size, Ordering::Relaxed);
-                    store.commit(objects(from, size)?).await?;
+                    database.commit(objects(from, size)?).await?;
                     commits += 1;
                 }
                 Ok(commits)
@@ -70,7 +76,7 @@ async fn measure(folder: &str) -> Result<(), Error> {
     let start = Instant::now();
     let next = Arc::new(AtomicU64::new(0));
     let filled = run(16, || {
-        let (store, next) = (Arc::clone(&store), Arc::clone(&next));
+        let (database, next) = (Arc::clone(&database), Arc::clone(&next));
         async move {
             let mut count = 0;
             loop {
@@ -78,7 +84,7 @@ async fn measure(folder: &str) -> Result<(), Error> {
                 if from >= FILLED {
                     return Ok(count);
                 }
-                store.commit(objects(from, 1000)?).await?;
+                database.commit(objects(from, 1000)?).await?;
                 count += 1000;
             }
         }
@@ -93,14 +99,14 @@ async fn measure(folder: &str) -> Result<(), Error> {
             let start = Instant::now();
             let seed = AtomicU64::new(0);
             let reads = run(callers, || {
-                let store = Arc::clone(&store);
+                let database = Arc::clone(&database);
                 let mut random = seed.fetch_add(1 << 32, Ordering::Relaxed);
                 async move {
                     let mut reads = 0;
                     while start.elapsed() < RUN {
                         random = random.wrapping_add(1);
                         let number = random.wrapping_mul(0x9E37_79B9_7F4A_7C15) % FILLED;
-                        let object = store.get(&key(first + number)).await?;
+                        let object = database.get(&key(first + number)).await?;
                         assert_eq!(object.is_some(), first == 0);
                         reads += 1;
                     }
@@ -112,25 +118,25 @@ async fn measure(folder: &str) -> Result<(), Error> {
         println!("{callers:>7}  {:>25.0}  {:>15.0}", rates[0], rates[1]);
     }
 
-    measure_large_values(&store).await?;
+    measure_large_values(&database).await?;
 
-    Arc::into_inner(store)
+    Arc::into_inner(database)
         .expect("every task has finished")
         .close()
         .await;
     let start = Instant::now();
-    let store = Store::open(folder).await?;
+    let database = open().await?;
     println!(
         "\nopening again: {} commits read back in {:.2} s",
-        store.recovery().commits,
+        database.recovery().commits,
         start.elapsed().as_secs_f64()
     );
-    store.close().await;
+    database.close().await;
     Ok(())
 }
 
 /// Uploads and downloads values that have slots of their own.
-async fn measure_large_values(store: &Arc<Store>) -> Result<(), Error> {
+async fn measure_large_values(database: &Arc<Database>) -> Result<(), Error> {
     println!("\ncallers  size of each value  uploads/s  downloads/s");
     for (callers, size, each) in [(1, 1 << 30, 1), (1, 300_000, 200), (16, 300_000, 100)] {
         let mut rates = [0.0; 2];
@@ -138,19 +144,19 @@ async fn measure_large_values(store: &Arc<Store>) -> Result<(), Error> {
             let start = Instant::now();
             let number = AtomicU64::new(0);
             let count = run(callers, || {
-                let store = Arc::clone(store);
+                let database = Arc::clone(database);
                 let caller = number.fetch_add(1, Ordering::Relaxed);
                 async move {
                     for value in 0..each {
                         let key = format!("large {size} {caller} {value}");
                         if is_upload {
                             let input = tokio::io::repeat(7).take(size);
-                            let value = store.upload(input, Some(size)).await?;
+                            let value = database.upload(&key, input, Some(size)).await?;
                             let mut changes = Changes::new();
                             changes.set_uploaded(&key, value, DataType::Block)?;
-                            store.commit(changes).await?;
+                            database.commit(changes).await?;
                         } else {
-                            let stream = store.get_stream(&key).await?;
+                            let stream = database.get_stream(&key).await?;
                             let mut stream = stream.expect("it was just uploaded");
                             let mut sink = tokio::io::sink();
                             let copied = tokio::io::copy(&mut stream, &mut sink).await;

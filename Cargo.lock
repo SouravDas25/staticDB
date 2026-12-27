@@ -116,9 +116,9 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.109"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]
@@ -173,11 +173,7 @@ checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 name = "staticdb"
 version = "0.1.0"
 dependencies = [
- "crc32fast",
- "fs4",
- "getrandom",
- "mimalloc",
- "siphasher",
+ "staticdb-store",
  "tokio",
 ]
 
@@ -186,6 +182,55 @@ name = "staticdb-cli"
 version = "0.1.0"
 dependencies = [
  "staticdb",
+]
+
+[[package]]
+name = "staticdb-disk"
+version = "0.1.0"
+dependencies = [
+ "mimalloc",
+ "staticdb-files",
+ "staticdb-joint",
+ "staticdb-types",
+ "tokio",
+]
+
+[[package]]
+name = "staticdb-files"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "fs4",
+ "getrandom",
+ "staticdb-types",
+]
+
+[[package]]
+name = "staticdb-joint"
+version = "0.1.0"
+dependencies = [
+ "staticdb-types",
+ "tokio",
+]
+
+[[package]]
+name = "staticdb-store"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "mimalloc",
+ "staticdb-disk",
+ "staticdb-files",
+ "staticdb-joint",
+ "staticdb-types",
+ "tokio",
+]
+
+[[package]]
+name = "staticdb-types"
+version = "0.1.0"
+dependencies = [
+ "siphasher",
 ]
 
 [[package]]

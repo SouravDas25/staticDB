@@ -1,0 +1,102 @@
+//! The one error type of StaticDB.
+
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+
+/// Everything that can go wrong.
+///
+/// It can be cloned, because one failed flush is reported to every commit that
+/// was waiting for it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Error {
+    /// Something that was given is not allowed, such as a key, data type, size or limit.
+    Invalid(&'static str),
+    /// The key, value or commit is over its limit.
+    TooLarge(&'static str),
+    /// The stream that a value should come from could not be read. Nothing changed.
+    Input(Arc<io::Error>),
+    /// Writing failed and nothing changed. It is safe to try again.
+    NotSaved(Arc<io::Error>),
+    /// The commit may or may not have been saved. The stores that it is for refuse new commits
+    /// until the database is opened again, which settles the question.
+    ResultUnknown(Arc<io::Error>),
+    /// A store that is needed for this is missing, or has stopped accepting commits. Nothing
+    /// changed.
+    Unavailable,
+    /// The store with this number has no room for more values. Nothing changed. Deleting makes
+    /// room.
+    StoreFull(u32),
+    /// The store with this number belongs to the database, but was not given.
+    Missing(u32),
+    /// Another program, or another part of this one, has the store open.
+    Locked,
+    /// A file does not contain what was written to it.
+    Damaged {
+        /// The file, relative to the store's folder.
+        file: String,
+        /// Where in the file the problem starts.
+        position: u64,
+        /// What is wrong.
+        problem: &'static str,
+    },
+    /// Opening, reading or compacting failed because of the operating system or the disk.
+    Io(Arc<io::Error>),
+}
+
+impl Error {
+    /// Something in this file is wrong.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn damaged(file: &str, position: u64, problem: &'static str) -> Self {
+        Self::Damaged {
+            file: file.to_owned(),
+            position,
+            problem,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(Arc::new(error))
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(problem) | Self::TooLarge(problem) => f.write_str(problem),
+            Self::Input(error) => write!(f, "the value could not be read: {error}"),
+            Self::NotSaved(error) => write!(f, "nothing was saved: {error}"),
+            Self::ResultUnknown(error) => {
+                write!(f, "the commit may or may not have been saved: {error}")
+            }
+            Self::Unavailable => f.write_str(
+                "a store is missing or has stopped, and the database must be opened again",
+            ),
+            Self::StoreFull(store) => write!(f, "store {store} is full"),
+            Self::Missing(store) => write!(f, "store {store} is missing"),
+            Self::Locked => f.write_str("the store is already open"),
+            Self::Damaged {
+                file,
+                position,
+                problem,
+            } => write!(f, "{file} is damaged at byte {position}: {problem}"),
+            Self::Io(error) => write!(f, "the disk could not be used: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Input(error)
+            | Self::NotSaved(error)
+            | Self::ResultUnknown(error)
+            | Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
