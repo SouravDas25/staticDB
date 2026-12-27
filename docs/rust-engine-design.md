@@ -303,6 +303,33 @@ hash. Because the hash can be calculated again, it is not saved. Collections hav
 their names are not repeated in every key. The list of collections is in the `STORE` file of every
 SSD, next to the list of SSDs, and the highest version of it wins in the same way.
 
+### Deleting a collection
+
+A deleted collection is gone at once, and its space is freed later:
+
+```rust
+db.delete_collection("orders").await?;   // takes no longer with ten million objects than with ten
+```
+
+1. The store accepts nothing new for the collection and waits for the commits to it that have already
+   begun.
+2. It marks the collection as deleted in the list of collections, on every SSD, with a flush. Then the
+   call returns. From here on, there is no such collection, for reads and for writes.
+3. In the background, each disk writes its tables again without the dead objects, one table at a time
+   and with pauses. A table that is merged anyway is clean after that. Files in slots of their own are
+   freed too.
+4. Once no table on any SSD can have dead objects, the entry is taken off the list.
+
+- **After a crash** in step 2, the list with the highest version wins, so the collection is there
+  completely or not at all. Step 3 just goes on.
+- **Its number is never used again.** A new collection called `orders` gets a new number and starts
+  empty, even while the old objects are still being removed.
+- **The disk still does not know collections.** The store gives it a function that says for a key
+  whether its object is still needed, and the disk asks it while it merges.
+- Streams that are being read at that moment can finish.
+- This is not possible while an SSD is missing, because its list could not be changed.
+- It cannot be undone. The space is not free right away, and until then it counts as used.
+
 ### Buffers for streams
 
 Each stream has two buffers, as today: one is filled while the other one is written, then they swap.
@@ -368,7 +395,7 @@ Files get a new format version, and older stores cannot be opened.
 ### Order of work
 
 1. The crates get their new names and borders. Nothing else changes in this step.
-2. Collections and addresses of three parts.
+2. Collections and addresses of three parts, and deleting a collection.
 3. The table of partitions instead of ranges, and one partition key for each commit. A commit can then
    also check versions.
 4. Moving partitions, and then joint commits are removed.
