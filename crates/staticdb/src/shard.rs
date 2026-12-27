@@ -31,10 +31,39 @@ impl KeyHasher {
     }
 
     pub fn hash(&self, key: &str) -> KeyHash {
-        let mut hasher = SipHasher24::new_with_key(&self.secret);
-        hasher.write(hashed_part(key).as_bytes());
-        KeyHash(hasher.finish())
+        KeyHash(self.hash_text(hashed_part(key)))
     }
+
+    pub fn with_hashes<'a>(&self, key: &'a str) -> HashedKey<'a> {
+        let part = hashed_part(key);
+        let hash = self.hash_text(part);
+        HashedKey {
+            key,
+            hash: KeyHash(hash),
+            whole: if part.len() == key.len() {
+                hash
+            } else {
+                self.hash_text(key)
+            },
+        }
+    }
+
+    fn hash_text(&self, text: &str) -> u64 {
+        let mut hasher = SipHasher24::new_with_key(&self.secret);
+        hasher.write(text.as_bytes());
+        hasher.finish()
+    }
+}
+
+/// A key and its hashes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HashedKey<'a> {
+    pub key: &'a str,
+    /// Decides the shard and the place in the sort order. It is the same for all keys of
+    /// a group.
+    pub hash: KeyHash,
+    /// The hash of the whole key, for filters.
+    pub whole: u64,
 }
 
 /// The part of a key that decides its shard: the text in the first pair of braces,
@@ -76,5 +105,11 @@ mod tests {
         let input: String = (0..15_u8).map(char::from).collect();
         assert_eq!(hasher.hash(&input), KeyHash(0xa129_ca61_49be_45e5));
         assert_eq!(hasher.hash(""), KeyHash(0x726f_db47_dd0e_0e31));
+
+        let key = hasher.with_hashes("{user1}a");
+        assert_eq!(key.hash, hasher.hash("user1"));
+        assert_ne!(key.whole, hasher.with_hashes("{user1}b").whole);
+        let key = hasher.with_hashes("user1");
+        assert_eq!(key.hash, KeyHash(key.whole));
     }
 }

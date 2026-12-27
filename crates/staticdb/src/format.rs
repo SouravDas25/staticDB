@@ -28,15 +28,17 @@ const PUT: u8 = 1;
 const DELETE: u8 = 2;
 
 /// What is wrong with the bytes.
-type Problem = &'static str;
+pub(crate) type Problem = &'static str;
 
-/// Random bytes in the header of a WAL file that start each of its groups. They
-/// keep data inside a value from being taken for a group.
+/// Random bytes in the header of a WAL or manifest file that start each of its groups.
+/// They keep data inside a value from being taken for a group.
 pub(crate) type Marker = [u8; 8];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileKind {
     Wal = 1,
+    Manifest = 2,
+    Pages = 3,
     Store = 4,
 }
 
@@ -137,17 +139,29 @@ impl StoreFile {
     }
 }
 
-/// Writes one group, with one entry for each commit, to the end of `out`.
-pub(crate) fn write_group<'a>(
+/// Writes one group to the end of `out`. `write` adds its entries.
+pub(crate) fn write_group(
     out: &mut Vec<u8>,
     marker: Marker,
     group_no: u64,
-    commits: impl IntoIterator<Item = (ShardId, CommitNo, &'a Changes)>,
+    write: impl FnOnce(&mut Vec<u8>),
 ) {
     let start = out.len();
     out.extend_from_slice(&marker);
     out.extend_from_slice(&[0; 8]); // The checksum and length are filled in below.
     out.extend_from_slice(&group_no.to_le_bytes());
+    write(out);
+    let entries = length(out.len() - start - GROUP_HEAD);
+    out[start + 12..start + 16].copy_from_slice(&entries);
+    let checksum = crc32fast::hash(&out[start + 12..]);
+    out[start + 8..start + 12].copy_from_slice(&checksum.to_le_bytes());
+}
+
+/// Writes one entry for each commit.
+pub(crate) fn write_commits<'a>(
+    out: &mut Vec<u8>,
+    commits: impl IntoIterator<Item = (ShardId, CommitNo, &'a Changes)>,
+) {
     for (shard, commit_no, changes) in commits {
         out.extend_from_slice(&shard.0.to_le_bytes());
         out.extend_from_slice(&commit_no.0.to_le_bytes());
@@ -157,10 +171,6 @@ pub(crate) fn write_group<'a>(
             write_change(out, key, object);
         }
     }
-    let entries = length(out.len() - start - GROUP_HEAD);
-    out[start + 12..start + 16].copy_from_slice(&entries);
-    let checksum = crc32fast::hash(&out[start + 12..]);
-    out[start + 8..start + 12].copy_from_slice(&checksum.to_le_bytes());
 }
 
 fn write_change(out: &mut Vec<u8>, key: &str, object: Option<&Object>) {
@@ -186,7 +196,7 @@ fn write_change(out: &mut Vec<u8>, key: &str, object: Option<&Object>) {
 
 fn length(length: usize) -> [u8; 4] {
     u32::try_from(length)
-        .expect("a group is at most 64 MiB")
+        .expect("a group is far below 4 GiB")
         .to_le_bytes()
 }
 
@@ -208,9 +218,6 @@ impl<'a> Group<'a> {
         let checked = input.0;
         let entries = input.u32()? as usize;
         let number = input.u64()?;
-        if entries > MAX_ENTRIES {
-            return None;
-        }
         let entries = input.take(entries)?;
         let checked = &checked[..GROUP_HEAD - 12 + entries.len()];
         (crc32fast::hash(checked) == checksum).then_some(Self { number, entries })
@@ -308,26 +315,54 @@ fn read_change(input: &mut Input<'_>) -> Result<(String, Option<Object>), Proble
     Ok((key.to_owned(), object))
 }
 
+/// Writes a number in as few bytes as it needs: 7 bits in each, lowest first, and the
+/// top bit set in all but the last.
+pub(crate) fn write_short(out: &mut Vec<u8>, mut number: u64) {
+    while number >= 0x80 {
+        out.push(number.to_le_bytes()[0] | 0x80);
+        number >>= 7;
+    }
+    out.push(number.to_le_bytes()[0]);
+}
+
 /// Bytes that are read from the front.
-struct Input<'a>(&'a [u8]);
+#[derive(Debug, Clone)]
+pub(crate) struct Input<'a>(pub &'a [u8]);
 
 impl<'a> Input<'a> {
-    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+    pub fn take(&mut self, count: usize) -> Option<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(count)?;
         self.0 = rest;
         Some(taken)
     }
 
-    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+    pub fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
         self.take(N)?.try_into().ok()
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    pub fn u32(&mut self) -> Option<u32> {
         self.array().map(u32::from_le_bytes)
     }
 
-    fn u64(&mut self) -> Option<u64> {
+    pub fn u64(&mut self) -> Option<u64> {
         self.array().map(u64::from_le_bytes)
+    }
+
+    /// A number from [`write_short`].
+    pub fn short(&mut self) -> Option<u64> {
+        let mut number = 0;
+        for shift in (0..64).step_by(7) {
+            let [byte] = self.array()?;
+            let bits = u64::from(byte & 0x7F);
+            if bits << shift >> shift != bits {
+                return None;
+            }
+            number |= bits << shift;
+            if byte < 0x80 {
+                return Some(number);
+            }
+        }
+        None
     }
 }
 
@@ -346,13 +381,44 @@ mod tests {
         changes
     }
 
+    fn write_commit_group<'a>(
+        out: &mut Vec<u8>,
+        group_no: u64,
+        commits: impl IntoIterator<Item = (ShardId, CommitNo, &'a Changes)>,
+    ) {
+        write_group(out, MARKER, group_no, |out| write_commits(out, commits));
+    }
+
+    #[test]
+    fn short_numbers_come_back() {
+        let mut numbers = vec![0, 1, 0x7F, 0x80, 300, u64::from(u32::MAX), u64::MAX];
+        numbers.extend((0..64).map(|bit| 1 << bit));
+        for number in numbers {
+            let mut out = Vec::new();
+            write_short(&mut out, number);
+            let bits = 64 - (number | 1).leading_zeros() as usize;
+            assert_eq!(out.len(), bits.div_ceil(7), "{number}");
+            for cut in 0..out.len() {
+                assert_eq!(Input(&out[..cut]).short(), None);
+            }
+            out.push(9);
+            let mut input = Input(&out);
+            assert_eq!(input.short(), Some(number));
+            assert_eq!(input.0, [9]);
+        }
+        // These would need more than 64 bits.
+        assert_eq!(Input(&[0xFF; 20]).short(), None);
+        let too_large = [&[0xFF; 9][..], &[2]].concat();
+        assert_eq!(Input(&too_large).short(), None);
+    }
+
     #[test]
     fn the_layout_matches_the_design() {
         let mut changes = Changes::new();
         let text = DataType::label("text").unwrap();
         changes.set("ab", *b"xyz", text).unwrap();
         let mut out = Vec::new();
-        write_group(&mut out, MARKER, 7, [(ShardId(1), CommitNo(9), &changes)]);
+        write_commit_group(&mut out, 7, [(ShardId(1), CommitNo(9), &changes)]);
 
         assert_eq!(out.len(), 24 + 24 + 8 + 2 + 4 + 3);
         assert_eq!(out[0..8], MARKER);
@@ -377,7 +443,7 @@ mod tests {
             (ShardId(1), CommitNo(5), &changes),
             (ShardId(1), CommitNo(6), &Changes::new()),
         ];
-        write_group(&mut out, MARKER, 3, commits);
+        write_commit_group(&mut out, 3, commits);
         out.extend_from_slice(b"after");
 
         let group = Group::read(&out[6..], MARKER).unwrap();
@@ -397,7 +463,7 @@ mod tests {
     fn a_changed_or_cut_group_is_never_accepted() {
         let changes = sample();
         let mut out = Vec::new();
-        write_group(&mut out, MARKER, 1, [(ShardId(1), CommitNo(1), &changes)]);
+        write_commit_group(&mut out, 1, [(ShardId(1), CommitNo(1), &changes)]);
         for cut in 0..out.len() {
             assert!(Group::read(&out[..cut], MARKER).is_none());
         }
@@ -415,7 +481,7 @@ mod tests {
     fn nonsense_inside_a_group_is_an_error() {
         let changes = sample();
         let mut out = Vec::new();
-        write_group(&mut out, MARKER, 1, [(ShardId(1), CommitNo(1), &changes)]);
+        write_commit_group(&mut out, 1, [(ShardId(1), CommitNo(1), &changes)]);
         let entries = &out[GROUP_HEAD..];
         for cut in 1..entries.len() {
             let entries = &entries[..cut];
@@ -439,7 +505,7 @@ mod tests {
     fn later_groups_are_found_anywhere() {
         let changes = sample();
         let mut out = vec![0xFF; 100];
-        write_group(&mut out, MARKER, 4, [(ShardId(1), CommitNo(1), &changes)]);
+        write_commit_group(&mut out, 4, [(ShardId(1), CommitNo(1), &changes)]);
         let end = out.len();
         out.extend_from_slice(&MARKER);
         assert_eq!(find_later_group(&out, MARKER, 3), Some(100..end));

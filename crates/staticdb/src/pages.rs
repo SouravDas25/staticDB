@@ -1,0 +1,373 @@
+//! The page file: all data that is not in the WAL, in blocks of 4 KiB.
+//!
+//! Every block says whose it is and which one it is, and has a checksum. A block that
+//! is damaged, in the wrong place or left over from an earlier owner is always noticed.
+
+use std::io;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::disk::{Disk, DiskFile, WriteError, create_complete};
+use crate::error::Error;
+use crate::format::{FileHeader, FileKind};
+use crate::slots::{SlotMap, SlotRange, Slots};
+
+pub(crate) const PAGES: &str = "pages.dat";
+pub(crate) const BLOCK: usize = 4096;
+const BLOCK_HEAD: usize = 16;
+/// How much data fits in a block.
+pub(crate) const BLOCK_DATA: usize = BLOCK - BLOCK_HEAD;
+pub(crate) const SLOT_BLOCKS: u32 = 16;
+const SLOT: usize = BLOCK * SLOT_BLOCKS as usize;
+/// The most slots that the file grows by at once: 1 GiB.
+const MOST_GROWTH: u32 = 1 << 14;
+/// The most that is read at once.
+const PIECE_BLOCKS: u32 = 4 * SLOT_BLOCKS;
+
+/// The number of a sorted table. It is random, so none is ever used twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnerId(pub u64);
+
+pub(crate) struct Pages {
+    /// The file for everything that changes it.
+    file: Mutex<Box<dyn DiskFile>>,
+    slots: SlotMap,
+    /// The first slot. It never becomes free.
+    _header: Slots,
+    /// The fewest slots that the file grows by at once.
+    growth: u32,
+}
+
+impl Pages {
+    /// Makes an empty page file. The first slot holds only the header.
+    pub fn create(disk: &dyn Disk, store_no: u32) -> io::Result<()> {
+        let mut first_slot = header(store_no).encode().to_vec();
+        first_slot.resize(SLOT, 0);
+        create_complete(disk, PAGES, &first_slot)?;
+        Ok(())
+    }
+
+    /// Opens the page file. All slots count as free until they are claimed.
+    pub fn open(disk: &dyn Disk, store_no: u32, growth: u32) -> Result<Self, Error> {
+        let file = disk.open(PAGES).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => Error::damaged(PAGES, 0, "the file is missing"),
+            _ => error.into(),
+        })?;
+        let mut first_slot = vec![0; SLOT];
+        read_exact(&*file, &mut first_slot, 0)?;
+        FileHeader::read(&first_slot, FileKind::Pages, 0, store_no)
+            .map_err(|problem| Error::damaged(PAGES, 0, problem))?;
+
+        // A crash while the file was growing can leave part of a slot at the end.
+        let total = u32::try_from(file.size()? / SLOT as u64)
+            .map_err(|_| Error::damaged(PAGES, 0, "the file is too large"))?;
+        let slots = SlotMap::new(total);
+        Ok(Self {
+            file: Mutex::new(file),
+            _header: slots.take(1).expect("the first slot was just read"),
+            slots,
+            growth,
+        })
+    }
+
+    fn file(&self) -> MutexGuard<'_, Box<dyn DiskFile>> {
+        self.file.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Which slots are free.
+    pub const fn slots(&self) -> &SlotMap {
+        &self.slots
+    }
+
+    /// Takes free slots, and makes the file longer if there are too few.
+    pub fn take(&self, count: u32) -> io::Result<Slots> {
+        loop {
+            if let Some(slots) = self.slots.take(count) {
+                return Ok(slots);
+            }
+            let file = self.file();
+            let total = self.slots.total();
+            // It doubles at first, so that small stores stay small.
+            let growth = total.clamp(self.growth, MOST_GROWTH).max(count);
+            let total = total
+                .checked_add(growth)
+                .ok_or_else(|| io::Error::other("the page file cannot grow any more"))?;
+            file.set_size(u64::from(total) * SLOT as u64)?;
+            self.slots.grow(total);
+        }
+    }
+
+    /// Writes finished blocks. The first one is block `first` of the owner.
+    pub fn write(&self, slots: &Slots, mut first: u32, mut blocks: &[u8]) -> io::Result<()> {
+        let file = self.file();
+        while !blocks.is_empty() {
+            let (position, row) = locate(slots.ranges(), first).expect("there are enough slots");
+            let (now, later) = blocks.split_at(blocks.len().min(row as usize * BLOCK));
+            file.write_all_at(now, position)?;
+            blocks = later;
+            first += row;
+        }
+        Ok(())
+    }
+
+    /// Makes everything written so far survive a power cut.
+    pub fn flush(&self) -> Result<(), WriteError> {
+        self.file().flush().map_err(WriteError::Flush)
+    }
+}
+
+const fn header(store_no: u32) -> FileHeader {
+    FileHeader {
+        kind: FileKind::Pages,
+        file_no: 0,
+        marker: [0; 8],
+        store_no,
+    }
+}
+
+/// Where a block is in the file, and how many blocks follow it there without a gap,
+/// itself included.
+fn locate(ranges: &[SlotRange], block: u32) -> Option<(u64, u32)> {
+    let mut slot = block / SLOT_BLOCKS;
+    for range in ranges {
+        if slot < range.count {
+            let block = block % SLOT_BLOCKS;
+            let position = u64::from(range.first + slot) * SLOT as u64;
+            return Some((
+                position + u64::from(block) * BLOCK as u64,
+                (range.count - slot).saturating_mul(SLOT_BLOCKS) - block,
+            ));
+        }
+        slot -= range.count;
+    }
+    None
+}
+
+/// Where a block is in the file, for error messages.
+pub(crate) fn position(ranges: &[SlotRange], block: u32) -> u64 {
+    locate(ranges, block).map_or(0, |(position, _)| position)
+}
+
+/// Adds one finished block to `out`. If there is too little data, it is filled up with
+/// zeros.
+pub(crate) fn write_block(out: &mut Vec<u8>, owner: OwnerId, number: u32, data: &[u8]) {
+    assert!(data.len() <= BLOCK_DATA);
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]); // The checksum is filled in below.
+    out.extend_from_slice(&number.to_le_bytes());
+    out.extend_from_slice(&owner.0.to_le_bytes());
+    out.extend_from_slice(data);
+    out.resize(start + BLOCK, 0);
+    let checksum = crc32fast::hash(&out[start + 4..]);
+    out[start..start + 4].copy_from_slice(&checksum.to_le_bytes());
+}
+
+/// Reads the page file. Each thread that reads has its own, because Windows does only
+/// one read at a time through each open file.
+pub(crate) struct Reader {
+    file: Box<dyn DiskFile>,
+    buffer: Vec<u8>,
+}
+
+impl Reader {
+    pub fn open(disk: &dyn Disk) -> io::Result<Self> {
+        Ok(Self {
+            file: disk.open(PAGES)?,
+            buffer: Vec::new(),
+        })
+    }
+
+    /// Reads `count` blocks of an owner, from block `first` on, and passes on the data
+    /// of each.
+    pub fn read(
+        &mut self,
+        owner: OwnerId,
+        ranges: &[SlotRange],
+        mut first: u32,
+        mut count: u32,
+        mut use_data: impl FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        while count > 0 {
+            let (position, row) = locate(ranges, first).expect("the table has enough slots");
+            let now = count.min(row).min(PIECE_BLOCKS);
+            self.buffer.resize(now as usize * BLOCK, 0);
+            read_exact(&*self.file, &mut self.buffer, position)?;
+            for (at, block) in (0..).zip(self.buffer.as_chunks::<BLOCK>().0) {
+                let data = check_block(block, owner, first + at).map_err(|problem| {
+                    Error::damaged(PAGES, position + u64::from(at) * BLOCK as u64, problem)
+                })?;
+                use_data(data);
+            }
+            first += now;
+            count -= now;
+        }
+        Ok(())
+    }
+}
+
+fn check_block(block: &[u8], owner: OwnerId, number: u32) -> Result<&[u8], &'static str> {
+    let (head, data) = block.split_at(BLOCK_HEAD);
+    if head[..4] != crc32fast::hash(&block[4..]).to_le_bytes() {
+        return Err("a block's checksum is wrong");
+    }
+    if head[4..8] != number.to_le_bytes() || head[8..] != owner.0.to_le_bytes() {
+        return Err("a block is not the one that belongs here");
+    }
+    Ok(data)
+}
+
+fn read_exact(file: &dyn DiskFile, buffer: &mut [u8], position: u64) -> Result<(), Error> {
+    file.read_exact_at(buffer, position)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => {
+                Error::damaged(PAGES, position, "the file ends too early")
+            }
+            _ => error.into(),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::fake::{FakeDisk, Fault};
+
+    const OWNER: OwnerId = OwnerId(77);
+
+    fn blocks(owner: OwnerId, first: u32, count: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        for number in first..first + count {
+            write_block(&mut out, owner, number, &number.to_le_bytes());
+        }
+        out
+    }
+
+    fn open(disk: &FakeDisk) -> Result<Pages, Error> {
+        Pages::open(disk, 1, 2)
+    }
+
+    #[test]
+    fn the_layout_matches_the_design() {
+        let mut out = b"before".to_vec();
+        write_block(&mut out, OWNER, 5, b"data");
+        let block = &out[6..];
+        assert_eq!(block.len(), 4096);
+        assert_eq!(block[..4], crc32fast::hash(&block[4..]).to_le_bytes());
+        assert_eq!(block[4..8], 5_u32.to_le_bytes());
+        assert_eq!(block[8..16], 77_u64.to_le_bytes());
+        assert_eq!(block[16..20], *b"data");
+        assert!(block[20..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn blocks_come_back_from_scattered_slots() {
+        let disk = FakeDisk::new(1);
+        Pages::create(&disk, 1).unwrap();
+        let pages = open(&disk).unwrap();
+        // Leave holes of one slot between other owners.
+        let mut others = Vec::new();
+        let mut slots = pages.take(1).unwrap();
+        for _ in 0..3 {
+            others.push(pages.take(1).unwrap());
+            slots.extend(pages.take(1).unwrap());
+        }
+        slots.extend(pages.take(3).unwrap());
+        assert_eq!(slots.ranges().len(), 4);
+        let count = 7 * SLOT_BLOCKS - 3;
+        let bytes = blocks(OWNER, 0, count);
+        let (start, rest) = bytes.split_at(20 * BLOCK);
+        pages.write(&slots, 0, start).unwrap();
+        pages.write(&slots, 20, rest).unwrap();
+
+        let mut reader = Reader::open(&disk).unwrap();
+        for (first, wanted) in [(0, count), (0, 1), (15, 2), (16, 1), (40, 60), (count, 0)] {
+            let mut next = first;
+            let check = |data: &[u8]| {
+                assert_eq!(data.len(), BLOCK_DATA);
+                assert_eq!(data[..4], next.to_le_bytes());
+                next += 1;
+            };
+            reader
+                .read(OWNER, slots.ranges(), first, wanted, check)
+                .unwrap();
+            assert_eq!(next, first + wanted);
+        }
+        // This block was never written.
+        let result = reader.read(OWNER, slots.ranges(), count, 1, |_| panic!());
+        assert!(matches!(result, Err(Error::Damaged { .. })));
+    }
+
+    #[test]
+    fn wrong_blocks_are_noticed() {
+        let disk = FakeDisk::new(1);
+        Pages::create(&disk, 1).unwrap();
+        let pages = open(&disk).unwrap();
+        let slots = pages.take(1).unwrap();
+        let good = blocks(OWNER, 0, 2);
+        let read = |bytes: &[u8]| {
+            pages.write(&slots, 0, bytes).unwrap();
+            let mut reader = Reader::open(&disk).unwrap();
+            reader.read(OWNER, slots.ranges(), 0, 2, |_| ())
+        };
+        assert!(read(&good).is_ok());
+        let start = u64::from(slots.ranges()[0].first) * SLOT as u64;
+        let expect_damage = |bytes: &[u8], block: u64| match read(bytes) {
+            Err(Error::Damaged { file, position, .. }) => {
+                assert_eq!((&*file, position), (PAGES, start + block * BLOCK as u64));
+            }
+            result => panic!("{result:?}"),
+        };
+        for at in (0..good.len()).step_by(7) {
+            let mut bad = good.clone();
+            bad[at] ^= 4;
+            expect_damage(&bad, (at / BLOCK) as u64);
+        }
+        // Undamaged blocks, but in the wrong place or from someone else.
+        let swapped = [&good[BLOCK..], &good[..BLOCK]].concat();
+        expect_damage(&swapped, 0);
+        expect_damage(&blocks(OwnerId(78), 0, 2), 0);
+    }
+
+    #[test]
+    fn the_file_grows_only_when_it_has_to() {
+        let disk = FakeDisk::new(1);
+        Pages::create(&disk, 1).unwrap();
+        let pages = open(&disk).unwrap();
+        let sizes = |pages: &Pages| (pages.slots().total(), pages.slots().free());
+        assert_eq!(sizes(&pages), (1, 0));
+        let one = pages.take(1).unwrap();
+        assert_eq!(sizes(&pages), (3, 1));
+        let ten = pages.take(10).unwrap();
+        assert_eq!(sizes(&pages), (13, 1));
+        drop(one);
+        // It is long enough already.
+        let two = pages.take(2).unwrap();
+        assert_eq!(sizes(&pages), (13, 0));
+        let _more = pages.take(1).unwrap();
+        assert_eq!(sizes(&pages), (26, 12));
+        drop((ten, two));
+
+        // A failure changes nothing, and it can be tried again.
+        disk.plan(Fault::Fail(1));
+        assert!(pages.take(100).is_err());
+        assert_eq!(sizes(&pages), (26, 24));
+        assert_eq!(pages.take(100).unwrap().count(), 100);
+        let size = disk.read(PAGES).len();
+        assert_eq!(size, pages.slots().total() as usize * SLOT);
+    }
+
+    #[test]
+    fn the_header_is_checked() {
+        let disk = FakeDisk::new(1);
+        assert!(matches!(open(&disk), Err(Error::Damaged { .. })));
+        Pages::create(&disk, 1).unwrap();
+        let bytes = disk.read(PAGES);
+        assert_eq!(bytes.len(), SLOT);
+        assert!(open(&disk).is_ok());
+        for bad in [&bytes[..100], &bytes[..0], &[7; SLOT]] {
+            disk.overwrite(PAGES, bad);
+            assert!(matches!(open(&disk), Err(Error::Damaged { .. })));
+        }
+        // Half a slot at the end is not used.
+        disk.overwrite(PAGES, &[&bytes[..], &[1; 100]].concat());
+        assert_eq!(open(&disk).unwrap().slots().total(), 1);
+    }
+}

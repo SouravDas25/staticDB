@@ -25,6 +25,8 @@ pub(crate) trait Disk: Send + Sync + 'static {
     fn open(&self, name: &str) -> io::Result<Box<dyn DiskFile>>;
     /// Renames a file, replacing one that already has the new name.
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    /// Deletes a file. It is not an error if there is none.
+    fn remove(&self, name: &str) -> io::Result<()>;
     /// Makes new and changed names in a folder survive a power cut.
     fn flush_names(&self, folder: &str) -> io::Result<()>;
     /// Locks the store, or gives `None` if it is locked already.
@@ -41,18 +43,25 @@ pub(crate) trait DiskFile: Send {
     /// Makes everything written so far survive a power cut.
     fn flush(&self) -> io::Result<()>;
 
-    fn read_all(&self) -> io::Result<Vec<u8>> {
-        let size = usize::try_from(self.size()?).map_err(io::Error::other)?;
-        let mut bytes = vec![0; size];
-        let mut done = 0;
-        while done < size {
-            match self.read_at(&mut bytes[done..], done as u64) {
+    fn read_exact_at(&self, mut buffer: &mut [u8], mut position: u64) -> io::Result<()> {
+        while !buffer.is_empty() {
+            match self.read_at(buffer, position) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(count) => done += count,
+                Ok(count) => {
+                    buffer = &mut buffer[count..];
+                    position += count as u64;
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }
         }
+        Ok(())
+    }
+
+    fn read_all(&self) -> io::Result<Vec<u8>> {
+        let size = usize::try_from(self.size()?).map_err(io::Error::other)?;
+        let mut bytes = vec![0; size];
+        self.read_exact_at(&mut bytes, 0)?;
         Ok(bytes)
     }
 
@@ -70,6 +79,61 @@ pub(crate) trait DiskFile: Send {
         }
         Ok(())
     }
+}
+
+/// Why something new could not be written.
+#[derive(Debug)]
+pub(crate) enum WriteError {
+    /// Nothing that was there before has changed. It is safe to try again.
+    Write(io::Error),
+    /// A flush failed, so nobody knows what is on the disk.
+    Flush(io::Error),
+}
+
+impl From<WriteError> for io::Error {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Write(error) | WriteError::Flush(error) => error,
+        }
+    }
+}
+
+/// Makes a file with these contents. It gets its name once it is complete, and replaces
+/// a file that already has it.
+pub(crate) fn create_complete(
+    disk: &dyn Disk,
+    name: &str,
+    contents: &[u8],
+) -> Result<Box<dyn DiskFile>, WriteError> {
+    let folder = name.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let temporary = format!("{name}{UNFINISHED}");
+    let file = disk.create(&temporary).map_err(WriteError::Write)?;
+    file.write_all_at(contents, 0).map_err(WriteError::Write)?;
+    file.flush().map_err(WriteError::Flush)?;
+    disk.rename(&temporary, name).map_err(WriteError::Write)?;
+    disk.flush_names(folder).map_err(WriteError::Flush)?;
+    Ok(file)
+}
+
+/// Random bytes from the operating system.
+pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(bytes)
+}
+
+/// The end of a file's name until the file is complete.
+const UNFINISHED: &str = ".tmp";
+
+/// Deletes the files that [`create_complete`] left behind when a crash interrupted it.
+pub(crate) fn delete_unfinished(disk: &dyn Disk, folder: &str) -> io::Result<()> {
+    for name in disk.list(folder)? {
+        if name.ends_with(UNFINISHED) {
+            let separator = if folder.is_empty() { "" } else { "/" };
+            disk.remove(&format!("{folder}{separator}{name}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// A folder on a real disk.
@@ -131,6 +195,14 @@ impl Disk for RealDisk {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let path = self.path(to);
         name_file(&path, fs::rename(self.path(from), &path))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        let path = self.path(name);
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => name_file(&path, result),
+        }
     }
 
     fn flush_names(&self, folder: &str) -> io::Result<()> {

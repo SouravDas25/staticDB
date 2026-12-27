@@ -33,15 +33,15 @@ pub enum Error {
         /// What is wrong.
         problem: &'static str,
     },
-    /// Opening the store failed because of the operating system or the disk.
+    /// Opening or reading failed because of the operating system or the disk.
     Io(Arc<io::Error>),
 }
 
 impl Error {
-    pub(crate) fn damaged(file: &str, position: usize, problem: &'static str) -> Self {
+    pub(crate) fn damaged(file: &str, position: u64, problem: &'static str) -> Self {
         Self::Damaged {
             file: file.to_owned(),
-            position: position as u64,
+            position,
             problem,
         }
     }
@@ -70,7 +70,7 @@ impl fmt::Display for Error {
                 position,
                 problem,
             } => write!(f, "{file} is damaged at byte {position}: {problem}"),
-            Self::Io(error) => write!(f, "the store could not be opened: {error}"),
+            Self::Io(error) => write!(f, "the disk could not be used: {error}"),
         }
     }
 }

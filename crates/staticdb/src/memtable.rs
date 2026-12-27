@@ -2,13 +2,15 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use crate::object::{CommitNo, Object};
 use crate::shard::KeyHash;
 
 /// How many changes are added before readers get a turn.
 const TURN: usize = 256;
+/// About how much memory a change takes on top of its key, value and data type.
+const CHANGE_MEMORY: usize = 150;
 
 /// Where a change is sorted: by hash, then key, then newest first.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,11 +24,22 @@ struct Place {
 /// than what they are looking for.
 #[derive(Debug, Default)]
 pub(crate) struct Memtable {
+    table: RwLock<Table>,
+}
+
+#[derive(Debug, Default)]
+struct Table {
     /// `None` means that the key was deleted.
-    changes: RwLock<BTreeMap<Place, Option<Object>>>,
+    changes: BTreeMap<Place, Option<Object>>,
+    memory: usize,
 }
 
 impl Memtable {
+    fn read(&self) -> RwLockReadGuard<'_, Table> {
+        // A panic while this was locked can only have left whole changes behind.
+        self.table.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Adds the changes of one commit.
     pub fn add(
         &self,
@@ -35,15 +48,18 @@ impl Memtable {
     ) {
         let mut changes = changes.into_iter().peekable();
         while changes.peek().is_some() {
-            // A panic while this was locked can only have left whole changes behind.
-            let mut table = self.changes.write().unwrap_or_else(PoisonError::into_inner);
+            let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
             for (hash, key, object) in changes.by_ref().take(TURN) {
+                let size = object.as_ref().map_or(0, |object| {
+                    object.bytes.len() + object.data_type.as_str().len()
+                });
+                table.memory += CHANGE_MEMORY + key.len() + size;
                 let place = Place {
                     hash,
                     key,
                     commit_no: Reverse(commit_no),
                 };
-                table.insert(place, object);
+                table.changes.insert(place, object);
             }
         }
     }
@@ -56,25 +72,35 @@ impl Memtable {
             key: key.into(),
             commit_no: Reverse(limit),
         };
-        let table = self.changes.read().unwrap_or_else(PoisonError::into_inner);
-        let (place, object) = table.range(from..).next()?;
+        let table = self.read();
+        let (place, object) = table.changes.range(from..).next()?;
         (place.hash == hash && *place.key == *key).then(|| object.clone())
     }
 
-    /// Every key and its object as of `limit`.
-    #[cfg(test)]
-    pub fn objects(&self, limit: CommitNo) -> BTreeMap<String, Object> {
-        let table = self.changes.read().unwrap();
-        let mut newest = BTreeMap::new();
-        for (place, object) in table.iter() {
-            if place.commit_no.0 <= limit {
-                newest.entry(place.key.to_string()).or_insert(object);
+    /// Passes on the newest change to each key, in order.
+    pub fn each_newest<E>(
+        &self,
+        mut use_change: impl FnMut(&str, CommitNo, Option<&Object>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let table = self.read();
+        let mut last: Option<&Place> = None;
+        for (place, object) in &table.changes {
+            // Older changes to a key come after its newest one.
+            if last.is_none_or(|last| (last.hash, &last.key) != (place.hash, &place.key)) {
+                use_change(&place.key, place.commit_no.0, object.as_ref())?;
             }
+            last = Some(place);
         }
-        newest
-            .into_iter()
-            .filter_map(|(key, object)| Some((key, object.clone()?)))
-            .collect()
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read().changes.is_empty()
+    }
+
+    /// About how many bytes of memory it takes.
+    pub fn memory(&self) -> usize {
+        self.read().memory
     }
 }
 
@@ -109,6 +135,36 @@ mod tests {
         ] {
             assert_eq!(table.get(hash, "a", CommitNo(limit)), expected, "{limit}");
         }
+    }
+
+    #[test]
+    fn only_the_newest_changes_are_passed_on() {
+        let table = Memtable::default();
+        assert!(table.is_empty());
+        let (one, two) = (KeyHash(1), KeyHash(2));
+        table.add(CommitNo(1), [(two, "a".into(), object("old"))]);
+        table.add(CommitNo(2), [(one, "b".into(), object("b"))]);
+        table.add(CommitNo(3), [(two, "a".into(), None)]);
+        table.add(CommitNo(4), [(one, "a".into(), object("other"))]);
+        table.add(CommitNo(5), [(two, "ab".into(), object("ab"))]);
+
+        let mut found = Vec::new();
+        let result: Result<(), ()> = table.each_newest(|key, commit_no, object| {
+            found.push((key.to_owned(), commit_no.0, object.cloned()));
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+        let expected = [
+            ("a", 4, object("other")),
+            ("b", 2, object("b")),
+            ("a", 3, None),
+            ("ab", 5, object("ab")),
+        ];
+        assert_eq!(
+            found,
+            expected.map(|(key, no, object)| (key.to_owned(), no, object))
+        );
+        assert_eq!(table.each_newest(|_, _, _| Err(1)), Err(1));
     }
 
     #[test]

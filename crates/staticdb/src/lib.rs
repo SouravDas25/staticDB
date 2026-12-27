@@ -1,15 +1,20 @@
 //! StaticDB: a key-value store that never loses a confirmed commit.
 //!
-//! So far this is one store on one disk, and its data has to fit in memory. See
-//! `docs/rust-engine-design.md` for the design and the order of work.
+//! So far this is one store on one disk. See `docs/rust-engine-design.md` for the design
+//! and the order of work.
 
 mod disk;
 mod error;
 mod format;
+mod log;
+mod manifest;
 mod memtable;
 mod object;
+mod pages;
 mod shard;
+mod slots;
 mod store;
+mod table;
 mod wal;
 mod worker;
 

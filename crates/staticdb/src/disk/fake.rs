@@ -12,6 +12,8 @@ use super::{Disk, DiskFile, Lock};
 
 /// The smallest piece that is written completely or not at all.
 const SECTOR: usize = 512;
+/// How much of a file is copied at once when it changes.
+const CHUNK: usize = 4096;
 
 /// Repeatable random numbers (`SplitMix64`), so that a failed test can be run again.
 #[derive(Debug, Clone)]
@@ -75,10 +77,70 @@ struct State {
 
 #[derive(Clone, Default)]
 struct Contents {
-    now: Vec<u8>,
+    now: Bytes,
     /// What survives a power cut for certain.
-    saved: Vec<u8>,
+    saved: Bytes,
     changes: Vec<Change>,
+}
+
+/// The bytes of a file. Copies share what is the same in both, because a page file is
+/// large and tests copy it often.
+#[derive(Clone, Default)]
+struct Bytes {
+    /// Everything after `size` is zero.
+    chunks: Vec<Arc<[u8; CHUNK]>>,
+    size: usize,
+}
+
+impl Bytes {
+    fn new(bytes: &[u8]) -> Self {
+        let mut new = Self::default();
+        new.write(bytes, 0);
+        new
+    }
+
+    fn read(&self, buffer: &mut [u8], position: usize) -> usize {
+        let count = buffer.len().min(self.size.saturating_sub(position));
+        let mut done = 0;
+        while done < count {
+            let (chunk, at) = ((position + done) / CHUNK, (position + done) % CHUNK);
+            let part = (count - done).min(CHUNK - at);
+            buffer[done..done + part].copy_from_slice(&self.chunks[chunk][at..at + part]);
+            done += part;
+        }
+        count
+    }
+
+    fn write(&mut self, bytes: &[u8], position: usize) {
+        self.resize(self.size.max(position + bytes.len()));
+        let mut done = 0;
+        while done < bytes.len() {
+            let (chunk, at) = ((position + done) / CHUNK, (position + done) % CHUNK);
+            let part = (bytes.len() - done).min(CHUNK - at);
+            Arc::make_mut(&mut self.chunks[chunk])[at..at + part]
+                .copy_from_slice(&bytes[done..done + part]);
+            done += part;
+        }
+    }
+
+    fn resize(&mut self, size: usize) {
+        let chunks = size.div_ceil(CHUNK);
+        if chunks > self.chunks.len() {
+            self.chunks.resize(chunks, Arc::new([0; CHUNK]));
+        } else {
+            self.chunks.truncate(chunks);
+            if size < self.size && !size.is_multiple_of(CHUNK) {
+                Arc::make_mut(&mut self.chunks[chunks - 1])[size % CHUNK..].fill(0);
+            }
+        }
+        self.size = size;
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        let mut bytes = vec![0; self.size];
+        self.read(&mut bytes, 0);
+        bytes
+    }
 }
 
 #[derive(Clone)]
@@ -91,6 +153,7 @@ enum Change {
 enum NameChange {
     Add(String, usize),
     Rename(String, String),
+    Remove(String),
 }
 
 /// What a step should do.
@@ -203,16 +266,17 @@ impl FakeDisk {
     /// What is in a file now.
     pub fn read(&self, name: &str) -> Vec<u8> {
         let state = self.state();
-        state.files[state.names[name]].now.clone()
+        state.files[state.names[name]].now.to_vec()
     }
 
     /// Replaces the contents of a file, as if it had always been like this.
     pub fn overwrite(&self, name: &str, bytes: &[u8]) {
         let mut state = self.state();
         let file = state.names[name];
+        let bytes = Bytes::new(bytes);
         state.files[file] = Contents {
-            now: bytes.to_vec(),
-            saved: bytes.to_vec(),
+            now: bytes.clone(),
+            saved: bytes,
             changes: Vec::new(),
         };
     }
@@ -261,27 +325,26 @@ impl NameChange {
                 let file = names.remove(from).expect("renames follow what they rename");
                 names.insert(to.clone(), file);
             }
+            Self::Remove(name) => {
+                names.remove(name);
+            }
         }
     }
 
     fn folder(&self) -> &str {
-        let (Self::Add(name, _) | Self::Rename(_, name)) = self;
+        let (Self::Add(name, _) | Self::Rename(_, name) | Self::Remove(name)) = self;
         name.rsplit_once('/').map_or("", |(folder, _)| folder)
     }
 }
 
 impl Contents {
-    fn apply(bytes: &mut Vec<u8>, change: &Change) {
+    fn apply(bytes: &mut Bytes, change: &Change) {
         match change {
             Change::Write {
                 position,
                 bytes: new,
-            } => {
-                let end = position + new.len();
-                bytes.resize(bytes.len().max(end), 0);
-                bytes[*position..end].copy_from_slice(new);
-            }
-            Change::Size(size) => bytes.resize(*size, 0),
+            } => bytes.write(new, *position),
+            Change::Size(size) => bytes.resize(*size),
         }
     }
 
@@ -290,7 +353,7 @@ impl Contents {
         self.changes.push(change);
     }
 
-    fn after_power_cut(&self, percent: usize, random: &mut Random) -> Vec<u8> {
+    fn after_power_cut(&self, percent: usize, random: &mut Random) -> Bytes {
         let mut bytes = self.saved.clone();
         for change in &self.changes {
             match change {
@@ -305,23 +368,19 @@ impl Contents {
                 } => {
                     let end = position + new.len();
                     // The file can already be longer although the data is missing.
-                    if bytes.len() < end && random.chance(50) {
-                        let missing = end - bytes.len();
+                    if bytes.size < end && random.chance(50) {
+                        let missing = end - bytes.size;
                         let filler = match random.chance(50) {
                             true => vec![0; missing],
                             false => random.bytes(missing),
                         };
-                        bytes.extend_from_slice(&filler);
+                        bytes.write(&filler, bytes.size);
                     }
                     let mut from = *position;
                     while from < end {
                         let to = end.min((from / SECTOR + 1) * SECTOR);
                         if random.chance(percent) {
-                            let piece = Change::Write {
-                                position: from,
-                                bytes: new[from - position..to - position].to_vec(),
-                            };
-                            Self::apply(&mut bytes, &piece);
+                            bytes.write(&new[from - position..to - position], from);
                         }
                         from = to;
                     }
@@ -387,6 +446,11 @@ impl Disk for FakeDisk {
             .change_name(NameChange::Rename(from.to_owned(), to.to_owned()))
     }
 
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.state()
+            .change_name(NameChange::Remove(name.to_owned()))
+    }
+
     fn flush_names(&self, folder: &str) -> io::Result<()> {
         let mut state = self.state();
         let step = state.step();
@@ -415,11 +479,8 @@ struct FakeFile {
 impl DiskFile for FakeFile {
     fn read_at(&self, buffer: &mut [u8], position: u64) -> io::Result<usize> {
         let state = self.disk.state();
-        let now = &state.files[self.file].now;
-        let position = usize::try_from(position).unwrap().min(now.len());
-        let count = buffer.len().min(now.len() - position);
-        buffer[..count].copy_from_slice(&now[position..position + count]);
-        Ok(count)
+        let position = usize::try_from(position).unwrap();
+        Ok(state.files[self.file].now.read(buffer, position))
     }
 
     fn write_at(&self, bytes: &[u8], position: u64) -> io::Result<usize> {
@@ -444,7 +505,7 @@ impl DiskFile for FakeFile {
     }
 
     fn size(&self) -> io::Result<u64> {
-        Ok(self.disk.state().files[self.file].now.len() as u64)
+        Ok(self.disk.state().files[self.file].now.size as u64)
     }
 
     fn set_size(&self, size: u64) -> io::Result<()> {
@@ -514,6 +575,33 @@ mod tests {
         file.flush().unwrap();
         assert_eq!(disk.after_kill().read("a").len(), 100);
         assert_eq!(disk.after_power_cut(5).read("a").len(), 0);
+    }
+
+    #[test]
+    fn copies_of_a_file_do_not_affect_each_other() {
+        let mut random = Random(1);
+        let (mut bytes, mut model) = (Bytes::default(), Vec::new());
+        for _ in 0..500 {
+            let (copy, before) = (bytes.clone(), model.clone());
+            let position = random.below(3 * CHUNK);
+            if random.chance(30) {
+                bytes.resize(position);
+                model.resize(position, 0);
+            } else {
+                let count = random.below(2 * CHUNK);
+                let new = random.bytes(count);
+                bytes.write(&new, position);
+                let end = position + new.len();
+                model.resize(end.max(model.len()), 0);
+                model[position..end].copy_from_slice(&new);
+            }
+            assert!(bytes.to_vec() == model && copy.to_vec() == before);
+            let mut part = vec![0; random.below(2 * CHUNK)];
+            let count = bytes.read(&mut part, position);
+            let start = position.min(model.len());
+            assert_eq!(count, part.len().min(model.len() - start));
+            assert_eq!(part[..count], model[start..start + count]);
+        }
     }
 
     #[test]

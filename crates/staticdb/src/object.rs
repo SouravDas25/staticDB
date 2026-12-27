@@ -10,7 +10,7 @@ use crate::format::{CHANGE_HEAD, MAX_CHANGES, MAX_KEY, MAX_LABEL};
 /// What the bytes of an object are.
 ///
 /// The store saves it and gives it back. It does not check the bytes against it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DataType {
     /// Plain bytes.
     Block,
@@ -19,7 +19,7 @@ pub enum DataType {
 }
 
 /// The text of a [`DataType::Label`]: 1 to 255 characters of printable ASCII.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Label(Arc<str>);
 
 impl DataType {

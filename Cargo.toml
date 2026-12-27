@@ -14,6 +14,10 @@ publish = false
 [workspace.dependencies]
 staticdb = { path = "crates/staticdb" }
 
+# The tests go through thousands of crashes. This makes them ten times faster.
+[profile.test]
+opt-level = 1
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

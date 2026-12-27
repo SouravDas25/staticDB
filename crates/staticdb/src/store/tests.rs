@@ -5,22 +5,50 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::disk::fake::{FakeDisk, Fault, Random};
-use crate::format::{GROUP_HEAD, HEADER, write_group};
+use crate::format::{GROUP_HEAD, HEADER, write_commits, write_group};
 use crate::object::DataType;
 
 const FIRST_WAL: &str = "wal/000001.wal";
-/// Small WAL files, so that tests use several.
-const SMALL: u64 = 2000;
-const LARGE: u64 = 1 << 30;
+/// Tables are full after a few commits, only some of their heads fit in memory, and the
+/// manifest is often written again.
+const SMALL: Settings = Settings {
+    memory_table: 6000,
+    heads: 1500,
+    growth: 4,
+    manifest: 300,
+};
+/// Everything stays in one memory table.
+const LARGE: Settings = Settings {
+    memory_table: 1 << 30,
+    ..SMALL
+};
 
 type Objects = BTreeMap<String, Object>;
 
-fn open(disk: &FakeDisk, wal_file_size: u64) -> Result<(Store, Recovery), Error> {
-    Store::open(Arc::new(disk.clone()), wal_file_size)
+fn open(disk: &FakeDisk, settings: Settings) -> Result<(Store, Recovery), Error> {
+    Store::open(Arc::new(disk.clone()), settings)
 }
 
 fn objects(store: &Store) -> Objects {
-    store.view().objects()
+    store.shared().objects()
+}
+
+/// Commits, and saves a full memory table first if it has to.
+fn commit(store: &mut Store, group: &[Changes]) -> Result<CommitNo, Error> {
+    if store.must_wait() && !store.shared().is_stopped() {
+        let result = store.shared().save_full_table();
+        result.map_err(|error| Error::NotSaved(Arc::new(error)))?;
+    }
+    store.commit(group)
+}
+
+/// How many sorted tables there are.
+fn tables(store: &Store) -> usize {
+    store.shared().now().0.tables.len()
+}
+
+fn wal_files(disk: &FakeDisk) -> Vec<String> {
+    disk.list(wal::FOLDER).unwrap()
 }
 
 fn set(key: &str, value: &[u8]) -> Changes {
@@ -65,24 +93,45 @@ fn after(objects: &Objects, group: &[Changes]) -> Objects {
 
 /// Reads the way a program does, and compares every key that ever existed.
 fn check_reads(store: &Store, expected: &Objects) {
-    let view = store.view();
+    let shared = store.shared();
+    let mut reader = shared.reader().unwrap();
     for group in 0..3 {
-        for key in 0..4 {
+        for key in 0..5 {
             let key = format!("{{group{group}}}key{key}");
-            assert_eq!(view.get(&key).as_ref(), expected.get(&key));
+            let object = match shared.get(&key) {
+                Answer::Known(object) => object,
+                Answer::OnDisk(search) => shared.search(&search, &mut reader).unwrap(),
+            };
+            assert_eq!(object.as_ref(), expected.get(&key));
         }
     }
+}
+
+/// Every slot is either free or belongs to exactly one table.
+fn check_slots(store: &Store) {
+    let shared = store.shared();
+    let slots = shared.pages.slots();
+    let used: u32 = shared
+        .now()
+        .0
+        .tables
+        .iter()
+        .flat_map(|table| table.info().ranges)
+        .map(|range| range.count)
+        .sum();
+    assert_eq!(slots.total() - slots.free(), 1 + used);
 }
 
 /// One store that lives through many faults, crashes and restarts.
 ///
 /// `possible` holds every state that the store may be in. It has more than one only
 /// while the result of a commit is unknown.
-fn live(seed: u64) -> [u64; 4] {
+fn live(seed: u64) -> [u64; 6] {
     let mut random = Random(seed);
     let mut disk = FakeDisk::new(seed);
     let mut possible = vec![Objects::new()];
     let [mut saved, mut not_saved, mut unknown, mut failed_opens] = [0; 4];
+    let [mut saved_tables, mut failed_tables] = [0; 2];
     for _ in 0..12 {
         let step = 1 + random.below(40) as u64;
         disk.plan(match random.below(8) {
@@ -97,12 +146,21 @@ fn live(seed: u64) -> [u64; 4] {
                 let mut now = objects(&store);
                 assert!(possible.contains(&now), "a commit was lost or invented");
                 possible = vec![now.clone()];
+                check_slots(&store);
                 for _ in 0..random.below(20) {
+                    // Usually a full table is saved some time before it has to be.
+                    if store.shared().has_full_table() && random.chance(30) {
+                        match store.shared().save_full_table() {
+                            Ok(()) => saved_tables += 1,
+                            Err(_) => failed_tables += 1,
+                        }
+                        assert_eq!(objects(&store), now);
+                    }
                     let group: Vec<_> = (0..=random.below(3))
                         .map(|_| random_changes(&mut random))
                         .collect();
                     let next = after(&now, &group);
-                    match store.commit(&group) {
+                    match commit(&mut store, &group) {
                         Ok(_) => {
                             now = next;
                             possible = vec![now.clone()];
@@ -129,33 +187,40 @@ fn live(seed: u64) -> [u64; 4] {
             disk.after_kill()
         };
     }
-    [saved, not_saved, unknown, failed_opens]
+    [
+        saved,
+        not_saved,
+        unknown,
+        failed_opens,
+        saved_tables,
+        failed_tables,
+    ]
 }
 
 #[test]
 fn random_lives() {
-    const THREADS: u64 = 8;
+    const THREADS: u64 = 16;
     let totals = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..THREADS)
             .map(|thread| scope.spawn(move || live_all((thread..3000).step_by(THREADS as usize))))
             .collect();
         let counts = threads.into_iter().map(|thread| thread.join().unwrap());
-        counts.fold([0; 4], add)
+        counts.fold([0; 6], add)
     });
-    println!("saved, not saved, unknown, failed opens: {totals:?}");
+    println!("commits saved, not saved, unknown, failed opens, tables saved, failed: {totals:?}");
     assert!(totals.iter().all(|&total| total > 500), "{totals:?}");
 }
 
-fn live_all(seeds: impl Iterator<Item = u64>) -> [u64; 4] {
+fn live_all(seeds: impl Iterator<Item = u64>) -> [u64; 6] {
     seeds
         .map(|seed| {
             let result = std::panic::catch_unwind(|| live(seed));
             result.unwrap_or_else(|_| panic!("seed {seed} failed, see above"))
         })
-        .fold([0; 4], add)
+        .fold([0; 6], add)
 }
 
-fn add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+fn add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
     std::array::from_fn(|i| a[i] + b[i])
 }
 
@@ -171,17 +236,18 @@ fn power_cut_at_every_step() {
         for _ in 0..25 {
             let group = [random_changes(&mut random), random_changes(&mut random)];
             let next = after(&sure, &group);
-            if store.commit(&group).is_err() {
+            if commit(&mut store, &group).is_err() {
                 return (sure, next);
             }
             sure = next;
         }
+        assert!(tables(&store) > 3);
         (sure.clone(), sure)
     };
     let disk = FakeDisk::new(1);
     let (complete, _) = work(&disk);
     let steps = disk.steps();
-    assert!(steps > 80 && !complete.is_empty());
+    assert!(steps > 150 && !complete.is_empty(), "{steps}");
 
     let mut outcomes = [0; 2];
     for step in 1..=steps {
@@ -198,7 +264,7 @@ fn power_cut_at_every_step() {
             outcomes[usize::from(found != sure)] += 1;
 
             // It has to work normally from here on.
-            store.commit(&[set("later", b"1")]).unwrap();
+            commit(&mut store, &[set("later", b"1")]).unwrap();
             let expected = objects(&store);
             let (store, recovery) = open(&disk.after_power_cut(seed), SMALL).unwrap();
             assert_eq!(objects(&store), expected);
@@ -308,38 +374,197 @@ fn missing_and_repeated_groups_are_noticed() {
         };
         assert_eq!(
             (position, problem),
-            (start as u64, "commits are missing or repeated")
+            (start as u64, "changes are missing or repeated")
         );
     }
 }
 
+/// A store with two WAL files, because its full memory table is not saved yet.
+fn two_wal_files() -> (FakeDisk, Store) {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    store.commit(&[set("a", &[1; 3000])]).unwrap();
+    store.commit(&[set("b", &[2; 3000])]).unwrap();
+    store.commit(&[set("c", b"3")]).unwrap();
+    assert_eq!(wal_files(&disk), ["000001.wal", "000002.wal"]);
+    (disk, store)
+}
+
 #[test]
 fn damage_in_an_older_file_is_noticed() {
-    let disk = FakeDisk::new(1);
-    let (mut store, _) = open(&disk, 100).unwrap();
-    for i in 0..3 {
-        store.commit(&[set(&format!("key{i}"), &[1; 100])]).unwrap();
-    }
-    let name = |number| format!("wal/{number:06}.wal");
-    let bytes = disk.read(&name(2));
+    let (disk, store) = two_wal_files();
+    let expected = objects(&store);
+    let bytes = disk.read(FIRST_WAL);
+    let second_group = HEADER + (bytes.len() - HEADER) / 2;
 
     // Even a file that was only cut off, because the next one exists.
     for cut in 0..bytes.len() {
-        disk.overwrite(&name(2), &bytes[..cut]);
-        let error = open(&disk, 100).err().expect("the file is not complete");
+        disk.overwrite(FIRST_WAL, &bytes[..cut]);
+        let error = open(&disk, SMALL).err().expect("the file is not complete");
         // A cut between groups leaves a good file, but the next group is missing.
-        let expected = if cut == HEADER { name(3) } else { name(2) };
+        let is_between = [HEADER, second_group].contains(&cut);
+        let expected = ["wal/000001.wal", "wal/000002.wal"][usize::from(is_between)];
         assert!(matches!(error, Error::Damaged { file, .. } if file == expected));
     }
-    disk.overwrite(&name(2), &bytes);
-    assert!(open(&disk, 100).is_ok());
+    disk.overwrite(FIRST_WAL, &bytes);
+    let (store, _) = open(&disk, SMALL).unwrap();
+    assert_eq!(objects(&store), expected);
+    assert!(store.shared().has_full_table());
 
-    for missing in 1..=2 {
-        let disk = disk.after_kill();
-        disk.delete(&name(missing));
-        let error = open(&disk, 100).err().expect("a file is missing");
-        assert!(matches!(error, Error::Damaged { file, .. } if file == name(missing)));
+    disk.delete(FIRST_WAL);
+    let error = open(&disk, SMALL).err().expect("a file is missing");
+    assert!(matches!(error, Error::Damaged { file, .. } if file == FIRST_WAL));
+}
+
+#[test]
+fn a_wal_file_is_deleted_once_its_table_is_saved() {
+    let (disk, store) = two_wal_files();
+    let expected = objects(&store);
+    let copy = disk.after_kill();
+
+    store.shared().save_full_table().unwrap();
+    assert_eq!(wal_files(&disk), ["000002.wal"]);
+    assert_eq!((tables(&store), objects(&store)), (1, expected.clone()));
+    assert!(!store.shared().has_full_table());
+    // Nothing is waiting now.
+    store.shared().save_full_table().unwrap();
+    assert_eq!(tables(&store), 1);
+
+    // Only the commits after that are read from the WAL.
+    let (store, recovery) = open(&disk, SMALL).unwrap();
+    assert_eq!((recovery.commits, objects(&store)), (1, expected.clone()));
+
+    // A crash right before the file is deleted. Opening the store catches up on it.
+    copy.plan(Fault::None);
+    let (store, _) = open(&copy, SMALL).unwrap();
+    copy.plan(Fault::None);
+    store.shared().save_full_table().unwrap();
+    let last_step = copy.steps();
+    let (copy, store) = two_wal_files();
+    copy.plan(Fault::PowerCut(last_step));
+    store.shared().save_full_table().unwrap();
+    for seed in 0..20 {
+        let disk = copy.after_power_cut(seed);
+        let (store, recovery) = open(&disk, SMALL).unwrap();
+        assert_eq!((recovery.commits, objects(&store)), (1, expected.clone()));
+        assert_eq!(wal_files(&disk), ["000002.wal"]);
     }
+}
+
+#[test]
+fn unfinished_files_are_deleted() {
+    let (disk, _) = two_wal_files();
+    for name in ["MANIFEST.tmp", "wal/000003.wal.tmp", "pages.dat.tmp"] {
+        disk.create(name).unwrap();
+    }
+    open(&disk, SMALL).unwrap();
+    let names = disk.list("").unwrap();
+    assert_eq!(names, ["MANIFEST", "STORE", "pages.dat"]);
+    assert_eq!(wal_files(&disk), ["000001.wal", "000002.wal"]);
+}
+
+/// Damage to the last change of the manifest looks like a crash. The WAL files that it
+/// made unnecessary are gone, so the store must notice that something is missing.
+#[test]
+fn a_damaged_manifest_never_hides_data() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    for number in 0..5 {
+        let key = format!("key{number}");
+        commit(&mut store, &[set(&key, &[number; 6000])]).unwrap();
+    }
+    assert_eq!(tables(&store), 3);
+    let expected = objects(&store);
+    let bytes = disk.read(MANIFEST);
+    for at in 0..bytes.len() {
+        let mut bad = bytes.clone();
+        bad[at] ^= 1;
+        disk.overwrite(MANIFEST, &bad);
+        let error = open(&disk, SMALL).err().expect("something is missing");
+        assert!(matches!(error, Error::Damaged { .. }), "byte {at}: {error}");
+    }
+    disk.overwrite(MANIFEST, &bytes);
+    assert_eq!(objects(&open(&disk, SMALL).unwrap().0), expected);
+
+    for missing in [MANIFEST, "pages.dat"] {
+        let bytes = disk.read(missing);
+        disk.delete(missing);
+        assert!(matches!(open(&disk, SMALL), Err(Error::Damaged { .. })));
+        let file = disk.create(missing).unwrap();
+        file.write_all_at(&bytes, 0).unwrap();
+        assert!(open(&disk, SMALL).is_ok());
+    }
+}
+
+/// Damage to one block affects only the keys in it.
+#[test]
+fn a_damaged_block_leaves_other_keys_alone() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    for number in 0..20 {
+        let key = format!("key{number}");
+        commit(&mut store, &[set(&key, &[number; 2000])]).unwrap();
+    }
+    let expected = objects(&store);
+    assert!(tables(&store) >= 5);
+    // The first block after the header slot is the first one of the first table.
+    let mut bytes = disk.read("pages.dat");
+    bytes[16 * 4096 + 100] ^= 1;
+    disk.overwrite("pages.dat", &bytes);
+
+    let (store, _) = open(&disk, SMALL).unwrap();
+    let mut reader = store.shared().reader().unwrap();
+    let mut damaged = 0;
+    for (key, object) in &expected {
+        let found = match store.shared().get(key) {
+            Answer::Known(object) => Ok(object),
+            Answer::OnDisk(search) => store.shared().search(&search, &mut reader),
+        };
+        match found {
+            Ok(found) => assert_eq!(found.as_ref(), Some(object)),
+            Err(Error::Damaged { file, position, .. }) => {
+                assert_eq!((&*file, position), ("pages.dat", 16 * 4096));
+                damaged += 1;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!((1..=3).contains(&damaged), "{damaged}");
+}
+
+/// If a table cannot be saved, everything can still be read, and it can be tried again.
+#[test]
+fn a_table_that_cannot_be_saved_is_kept_in_memory() {
+    let (mut stopped, mut tried_again) = (0, 0);
+    for step in 1.. {
+        let (disk, mut store) = two_wal_files();
+        let expected = objects(&store);
+        disk.plan(Fault::Fail(step));
+        let result = store.shared().save_full_table();
+        if disk.steps() < step {
+            break;
+        }
+        assert_eq!(objects(&store), expected);
+        if store.is_stopped() {
+            assert!(result.is_err());
+            assert!(store.shared().save_full_table().is_err());
+            let refused = store.commit(&[set("d", b"4")]);
+            assert!(matches!(refused, Err(Error::Unavailable)));
+            stopped += 1;
+        } else {
+            // It can also be only the WAL file that was not deleted.
+            store.shared().save_full_table().unwrap();
+            assert_eq!((tables(&store), objects(&store)), (1, expected.clone()));
+            store.commit(&[set("a", &[1; 3000])]).unwrap();
+            tried_again += 1;
+        }
+        for seed in 0..10 {
+            let (store, _) = open(&disk.after_power_cut(seed), SMALL).unwrap();
+            assert_eq!(objects(&store), expected, "step {step}, seed {seed}");
+            check_slots(&store);
+        }
+    }
+    assert!(stopped >= 2 && tried_again >= 4, "{stopped} {tried_again}");
 }
 
 #[test]
@@ -389,12 +614,9 @@ fn values_are_never_taken_for_commits() {
     }
     // A group from someone who has to guess the marker.
     let mut guess = Vec::new();
-    write_group(
-        &mut guess,
-        [0xFF; 8],
-        99,
-        [(ONLY_SHARD, CommitNo(99), &set("x", b"x"))],
-    );
+    write_group(&mut guess, [0xFF; 8], 99, |out| {
+        write_commits(out, [(ONLY_SHARD, CommitNo(99), &set("x", b"x"))]);
+    });
 
     let own = disk.read(FIRST_WAL);
     let every_byte: Vec<u8> = (0..=255).collect();
@@ -457,51 +679,75 @@ fn a_commit_that_was_not_saved_never_comes_back() {
     }
 }
 
-/// Readers never see a commit half done.
+/// Readers never see a commit half done, also while tables are saved.
 #[test]
 fn readers_see_whole_commits() {
     let disk = FakeDisk::new(1);
-    let (mut store, _) = open(&disk, LARGE).unwrap();
-    let keys: Vec<_> = (0..2000).map(|i| format!("key{i}")).collect();
-    let commit = |store: &mut Store, number: u32| {
+    let settings = Settings {
+        memory_table: 500_000,
+        ..SMALL
+    };
+    let (mut store, _) = open(&disk, settings).unwrap();
+    let keys: Vec<_> = (0..1000).map(|i| format!("key{i}")).collect();
+    let commit_all = |store: &mut Store, number: u32| {
         let mut changes = Changes::new();
         for key in &keys {
             changes
                 .set(key, number.to_le_bytes(), DataType::Block)
                 .unwrap();
         }
+        while store.must_wait() {
+            std::thread::yield_now();
+        }
         store.commit(&[changes]).unwrap();
     };
-    commit(&mut store, 0);
-    let view = store.view();
+    commit_all(&mut store, 0);
+    let shared = Arc::clone(store.shared());
+    let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
-                    let mut checked = 0;
+                    let mut reader = shared.reader().unwrap();
+                    let (mut checked, mut from_disk) = (0, 0);
                     loop {
-                        let limit = view.last_commit();
-                        let read = |key: &String| {
-                            let hash = view.hasher.hash(key);
-                            let object = view.memory.get(hash, key, limit).unwrap().unwrap();
-                            u32::from_le_bytes(object.bytes[..].try_into().unwrap())
+                        let (layers, limit) = shared.now();
+                        let mut read = |key: &String| {
+                            let layers = Arc::clone(&layers);
+                            let object = match shared.look(key, layers, limit) {
+                                Answer::Known(object) => object,
+                                Answer::OnDisk(search) => {
+                                    from_disk += 1;
+                                    shared.search(&search, &mut reader).unwrap()
+                                }
+                            };
+                            u32::from_le_bytes(object.unwrap().bytes[..].try_into().unwrap())
                         };
                         let first = read(&keys[0]);
                         assert_eq!(u64::from(first) + 1, limit.0);
                         assert!(keys.iter().all(|key| read(key) == first));
                         checked += 1;
-                        if first == 30 {
-                            return checked;
+                        if first == 40 {
+                            return (checked, from_disk);
                         }
                     }
                 })
             })
             .collect();
-        for number in 1..=30 {
-            commit(&mut store, number);
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                shared.save_full_table().unwrap();
+                std::thread::yield_now();
+            }
+        });
+        for number in 1..=40 {
+            commit_all(&mut store, number);
         }
         for reader in readers {
-            assert!(reader.join().unwrap() > 0);
+            assert!(reader.join().unwrap().0 > 0);
         }
+        done.store(true, Ordering::Relaxed);
     });
+    assert!(tables(&store) > 5);
+    check_slots(&store);
 }
