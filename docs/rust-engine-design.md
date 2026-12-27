@@ -111,38 +111,62 @@ keys makes two commits, and after a crash it can find only the first one.
 
 ### Layers
 
-| Layer | Knows | Does not know |
+| Layer | Its job | Does not know |
 |---|---|---|
-| API | Structs and how they become bytes | Where anything is |
-| Engine | Collections, which SSD has which partition, when to move one | Files, WAL, tables, slots |
-| Store, one per SSD | How to save, find and free bytes, and how to survive a crash | Other SSDs, collections, how a partition is chosen |
-| Disk | Files | What is in them |
+| API | Turns structs into bytes and back | Where anything is |
+| Store | Finds out which disk has a key, from its partition key. Has the list of collections, and moves partitions | Files, WAL, tables, slots |
+| Disk, one per SSD | Saves and finds the bytes of a key, and survives crashes. Everything on its SSD is its own business | Structs, collections, partition keys, other disks |
 
-The engine gives the store a partition number, a key and a value, all as plain bytes and numbers. How
-the store keeps them is its own business. The crates get the same names: what is `staticdb-engine`
-today becomes `staticdb-store`, and what `staticdb` does with several stores becomes
-`staticdb-engine`.
+These names differ from the rest of this document: what is called "store" there is a disk here.
 
-### Which SSD
+The disk deals only in bytes. It is given a key, and it answers with the value or with "I do not have
+this key":
+
+```rust
+disk.save(changes).await?;                               // all or nothing, safe when it returns
+let value = disk.get(key).await?;                        // the bytes, or None
+let stream = disk.get_stream(key).await?;                // the same, piece by piece
+let large = disk.upload(key, input).await?;              // written now, saved with `save`
+```
+
+Which bytes belong to a key, in which slots they are and how the WAL is used cannot be seen from
+outside. Only what moves a partition is added to this, see below.
+
+**Inside the disk,** one part alone handles `pages.dat`. It takes a stream of any size and gives back
+a place, reads any part of what is at a place, and frees a place. Slots and blocks are known only
+there. The rest of the disk packs small objects into tables, and saves the places in the manifest
+without looking into them. The disk does not keep a list of every object, because that would take
+about 24 bytes of memory for each, or 24 GB for a billion. The index of a table says which 4 KiB to
+read instead.
+
+| Crate | Comes from |
+|---|---|
+| `staticdb` | The API of today, later with structs |
+| `staticdb-store` | What `staticdb` does today with several stores |
+| `staticdb-disk` | `staticdb-engine` |
+| `staticdb-files` | `staticdb-disk`. Only the disk uses it |
+| `staticdb-types` | Stays |
+
+### Which disk
 
 The partition key is hashed with the same SipHash as today. The first 12 bits of the hash are the
-partition, a number from 0 to 4,095. A table in memory says which SSD has each partition. So finding
-the SSD costs one hash and one lookup, and the table takes a few KB.
+partition, a number from 0 to 4,095. A table in memory says which disk has each partition. So finding
+the disk costs one hash and one lookup, and the table takes a few KB.
 
-This is simpler than consistent hashing, and the engine can move any partition off an SSD that gets
+This is simpler than consistent hashing, and the store can move any partition off a disk that gets
 too full. The number of partitions can never change for an existing database.
 
-Each store writes down only which partitions it has. The engine puts the table together when the
-database opens. Every partition has to be in exactly one store.
+Each disk writes down only which partitions it has. The store puts the table together when the
+database opens. Every partition has to be on exactly one disk.
 
 ### Moving a partition
 
-From store A to store B, with one moment that decides:
+From disk A to disk B, with one moment that decides:
 
 1. The data is copied to B. New writes to this partition wait from the start of the last part on.
    Once B has everything, it writes down that the copy is complete, but does not use it yet.
-2. **A writes down that B has the partition now.** This one flush decides it.
-3. The engine changes its table, and the writes go on in B.
+2. **A writes down that it has given the partition away.** This one flush decides it.
+3. The store changes its table, and the writes go on in B.
 4. B writes down that the partition is its own, and A deletes its data.
 
 | After a crash or without one SSD | What it means |
@@ -153,25 +177,26 @@ From store A to store B, with one moment that decides:
 | B is missing | A knows whether it still has the partition. If not, it gives an error |
 
 A read keeps the table that it started with, and A deletes nothing while a read still uses the old
-one. So a store never has to answer that a key is somewhere else. A store does not take a partition
+one. So a disk never has to answer that a key is somewhere else. A disk does not take a partition
 back before its old data is gone. Nothing moves while an SSD is missing.
 
-### Inside the store
+### What a disk saves
 
-The store stays as it is: WAL, memory table, sorted tables and slots. Because the partition is the
+Its files stay as they are: WAL, memory table, sorted tables and slots. Because the partition is the
 first part of the hash, and objects are sorted by hash, the data of each partition is already next to
-each other in every table. The key that the store saves becomes:
+each other in every table. The store puts the three parts of an address into one key:
 
 | Field | Size |
 |---|---|
-| Length of the partition key, `0` if the collection has none | 2 |
-| Partition key | |
+| Length of the next field | 2 |
+| Partition key, or the key itself if the collection has no partition key | |
 | Number of the collection | 4 |
-| Key | |
+| Key, if there is a partition key | |
 
-The hash that sorts the objects is the one of the partition key. Collections have numbers so that
-their names are not repeated in every key. The list of collections is in the `STORE` file of every
-SSD, next to the list of stores, and the highest version of it wins in the same way.
+For the disk, that is just bytes. It only knows that the first field is hashed, and sorts by that
+hash. Because the hash can be calculated again, it is not saved. Collections have numbers so that their names are not repeated in every key. The list of
+collections is in the `STORE` file of every SSD, next to the list of SSDs, and the highest version of
+it wins in the same way.
 
 ### Structs instead of data types
 
@@ -201,6 +226,7 @@ away. Photos and other files get collections of plain bytes, which are streamed 
 
 - Joint commits, with `Ticket` and the crate `staticdb-joint`.
 - Shards as ranges of any size, `Give` and `Take`, and the answer that a key is elsewhere.
+- Slots and blocks outside the part that handles `pages.dat`.
 - Key groups with `{braces}`. The partition key does the same in the open.
 - Data types, once structs are there.
 
@@ -208,11 +234,12 @@ Files get a new format version, and older stores cannot be opened.
 
 ### Order of work
 
-1. Collections and addresses of three parts.
-2. The table of partitions instead of ranges, and one partition key for each commit.
-3. Moving partitions, and then joint commits are removed.
-4. The crash tests for all of it, with a crash at every step of a move.
-5. Structs.
+1. The crates get their new names and borders. Nothing else changes in this step.
+2. Collections and addresses of three parts.
+3. The table of partitions instead of ranges, and one partition key for each commit.
+4. Moving partitions, and then joint commits are removed.
+5. The crash tests for all of it, with a crash at every step of a move.
+6. Structs.
 
 Queries come later. A query over a whole collection can then ask all SSDs at the same time.
 
