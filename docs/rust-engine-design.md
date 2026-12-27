@@ -141,8 +141,8 @@ outside. Only what moves a partition is added to this, see below.
 | Pages | `pages.dat`, the real store of all objects |
 
 Only Pages handles `pages.dat`. It takes a stream of any size and gives back a place, reads any part
-of what is at a place, and frees a place. Slots and blocks are known only there. The rest of the disk packs small objects into tables, and saves the places in the manifest
-without looking into them. The disk does not keep a list of every object, because that would take
+of what is at a place, and frees a place. Slots and blocks are known only there. The rest of the disk
+packs small objects into tables, and saves the places in the manifest without looking into them. The disk does not keep a list of every object, because that would take
 about 24 bytes of memory for each, or 24 GB for a billion. The index of a table says which 4 KiB to
 read instead.
 
@@ -199,18 +199,34 @@ database opens. Every partition has to be on exactly one disk.
 From disk A to disk B, with one moment that decides:
 
 1. The data is copied to B. Large values go first, while everything stays in use. Then new writes to
-   this partition wait, and the small objects are copied, with the large values that came meanwhile.
+   this partition wait, and those that A has already queued are finished. After that, the small objects
+   are copied, also those that only A's memory has so far, and the large values that came meanwhile.
    Once B has everything, it writes down that the copy is complete, but does not use it yet.
-2. **A writes down that it has given the partition away.** This one flush decides it.
-3. The store changes its table, and the writes go on in B.
-4. B writes down that the partition is its own, and A deletes its data.
+2. **A writes down that it has given the partition away to B.** This one flush decides it.
+3. The store changes its table, and the writes go on in B. The first of them is flushed together with
+   the note that the partition is B's own. If none comes, B writes the note alone.
+4. Only when that note is safe, A deletes its data. Its own note goes last.
 
 | After a crash or without one SSD | What it means |
 |---|---|
-| A has not written it down | A has the partition. B deletes the copy |
-| A has written it down | B has the partition, with a complete copy |
+| A still says that the partition is its own | A has it. Only then, B deletes the copy |
+| A has written down that it gave it away | B has it, with a complete copy |
 | A is missing, B has only the copy | Nobody can tell. This one partition gives an error until A is back |
 | B is missing | A knows whether it still has the partition. If not, it gives an error |
+
+**If a flush fails without a crash,** nobody can tell whether the note is on the SSD:
+
+- In step 2, A accepts no more writes, as after any failed flush, but the partition is still read from
+  it. Neither A nor B deletes anything until the database is opened again and can look.
+- In step 3, B accepts no more writes in the same way. A keeps its note and its data.
+
+**Both notes have the number of the move,** which is never used twice, so that notes of different moves
+cannot be mixed up. A copy that was given up counts as old data. B's note also has the last commit
+number of A, and B goes on above it, also after a restart. Otherwise a new object could have a lower
+number than the copy of the old one, and the old one would win.
+
+The store looks at its table again at the moment when a commit gets into the queue of a disk, because
+the partition may have moved while the commit was waiting.
 
 A read keeps the table that it started with, and A deletes nothing while a read still uses the old
 one. So a disk never has to answer that a key is somewhere else. A disk does not take a partition
@@ -262,9 +278,15 @@ objects in it:
 
 - A read looks in memory first. If the key is not there, it reads the object from `pages.dat` and puts
   it in memory, unless a commit has changed that key meanwhile.
-- After the background thread has written an object, it stays in memory as one that can go.
+- **An old object must not get back into memory.** While a slow read is on its way, a newer version can be
+  saved, written to `pages.dat` and dropped from memory again. So each disk has a counter that goes up
+  when objects have been written to `pages.dat`, and when a partition comes or goes. If it has changed
+  since the read began, the object is returned, but not kept.
+- After the background thread has written an object, it stays in memory as one that can go. If it was
+  saved again meanwhile, the newer version still has to stay.
 - Values over 256 KiB are not kept in memory, only where they are. They are streamed from the SSD.
-- When a partition is given away, its objects are dropped from memory too.
+- When a partition was given away, its objects are dropped from memory together with its data, after the
+  last read that still uses them.
 - The limit is a setting for each disk. With 0, only the first kind is kept.
 
 Only the first kind exists today. Everything else comes from the SSD, or from the cache of the
@@ -283,6 +305,9 @@ orders.replace(&order, version).await?;   // error `Changed` if somebody saved i
 ```
 
 - After `Changed`, the program reads the object again, makes its change again, and saves it again.
+- **If the answer never arrives,** for example after a timeout, the save may still have worked. Trying it
+  again then gives `Changed` because of the program's own save. So it has to look first whether its
+  change is there already, or it makes it twice.
 - **The version is the number of the commit** that saved the object last. Tables have it for every
   object already, so this takes no more room.
 - The same check can ask that an object does not exist yet. A deleted object counts as one that does
@@ -290,6 +315,9 @@ orders.replace(&order, version).await?;   // error `Changed` if somebody saved i
 - A commit can check several objects of its partition key. If one check fails, nothing is saved.
 - The disk checks right before it writes the commit to the WAL, in the order of the commits. A commit
   also sees the ones that are flushed together with it. If one of those fails, so does this one.
+- **The check itself never waits for the SSD,** because all other commits would wait with it. The version
+  is looked up before the commit gets into the queue. It then stays in memory until the commit is done,
+  also if the object does not exist or is too large for memory.
 - When a partition moves, its objects keep their versions, and the new disk goes on with higher commit
   numbers than both disks had. So the same key never gets the same version twice.
 - A plain `put` checks nothing. It is for programs that do not read the object first.
@@ -297,10 +325,11 @@ orders.replace(&order, version).await?;   // error `Changed` if somebody saved i
 
 ### What a disk saves
 
-Its files stay as they are: WAL, manifest, and `pages.dat` with its sorted tables and slots. Objects are
-sorted by partition and then by hash, so the data of each partition is next to each other in every
-table. The disk is told the partition with each request and does not know how it was chosen. Tables
-note where each partition starts, so its number is not repeated for every object.
+Its files stay as they are: WAL, manifest, and `pages.dat` with its sorted tables and slots. Objects stay
+sorted by hash. With the first `Partitioner`, the partition is the first 16 bits of that hash, so the
+data of each partition is next to each other in every table already. The disk is told the partition
+with each request and does not know how it was chosen. Only another `Partitioner` would need tables
+that are sorted by partition first and note where each one starts.
 
 The store puts the three parts of an address into one key:
 
@@ -313,8 +342,12 @@ The store puts the three parts of an address into one key:
 
 For the disk, that is just bytes. It only knows that the first field is hashed, and sorts by that
 hash. Because the hash can be calculated again, it is not saved. Collections have numbers so that
-their names are not repeated in every key. The list of collections is in the `STORE` file of every
-SSD, next to the list of SSDs, and the highest version of it wins in the same way.
+their names are not repeated in every key.
+
+**The list of collections** is on every SSD, in a file of its own called `COLLECTIONS`. Each change is
+added to its end, so that creating one collection does not write 100,000 others again. A new collection
+can be used once it is on every SSD. When the database opens, it puts the lists of all SSDs together: a
+collection that is on one of them exists, unless one of them says that it was deleted.
 
 ### Deleting a collection
 
@@ -324,21 +357,26 @@ A deleted collection is gone at once, and its space is freed later:
 db.delete_collection("orders").await?;   // takes no longer with ten million objects than with ten
 ```
 
-1. The store accepts nothing new for the collection and waits for the commits to it that have already
-   begun.
-2. It marks the collection as deleted in the list of collections, on every SSD, with a flush. Then the
-   call returns. From here on, there is no such collection, for reads and for writes.
-3. In the background, each disk writes its tables again without the dead objects, one table at a time
-   and with pauses. A table that is merged anyway is clean after that. Files in slots of their own are
-   freed too.
+1. The store accepts no new writes to the collection and waits for the commits to it that have already
+   begun. Then it writes "closing" into the list of collections on every SSD, with a flush.
+2. It writes "deleted" into the list on every SSD, with a flush. Then the call returns. From here on,
+   there is no such collection, for reads and for writes.
+3. In the background, each disk reads its tables once, one at a time and with pauses. Dead large values
+   are freed at once. A table is written again if at least a tenth of it is dead. The rest goes when
+   the table is merged anyway. So deleting ten objects does not write the whole SSD again.
 4. Once no table on any SSD can have dead objects, the entry is taken off the list.
 
-- **After a crash** in step 2, the list with the highest version wins, so the collection is there
-  completely or not at all. Step 3 just goes on.
+- **After a crash or a failed flush,** this is settled when the database opens. The collection is deleted
+  if one SSD says so, and the others are told. If all SSDs are there and none says so, it is in use
+  again as if nothing had happened.
+- **Why two rounds.** Say only one SSD got "deleted" before a power cut, and the database is then opened
+  without it. If the others knew nothing, they would accept new orders, and those would be gone when
+  that SSD is back. With "closing", they know. The collection can then be read but not written until
+  all SSDs are there.
 - **Its number is never used again.** A new collection called `orders` gets a new number and starts
   empty, even while the old objects are still being removed.
 - **The disk still does not know collections.** The store gives it a function that says for a key
-  whether its object is still needed, and the disk asks it while it merges.
+  whether its object is still needed, and the disk asks it while it reads and merges tables.
 - Streams that are being read at that moment can finish.
 - This is not possible while an SSD is missing, because its list could not be changed.
 - It cannot be undone. The space is not free right away, and until then it counts as used.
@@ -355,7 +393,7 @@ drop(pair);                          // back into the pool, for the next stream
 ```
 
 - **The pool is the limit.** However many streams there are, they never use more memory than the pool
-  may have. The next ones wait until a stream has ended.
+  may have. The next ones wait until a stream has ended. Downloads take their buffers from it too.
 - **Both buffers are taken at once.** If each stream took one and then waited for its second, all of
   them could wait for each other for ever.
 - **Buffers are made when they are first needed,** with their full capacity, and then used again. No
@@ -421,8 +459,22 @@ Queries come later. A query over a whole collection can then ask all SSDs at the
 
 ### Still open
 
-- **How much memory for objects by default?** To be measured, together with how much faster it makes reads
-  than the cache of the operating system alone.
+A review on 2026-12-27 left these to be decided:
+
+- **The order of work.** Checking versions, deleting a collection and the border of Pages are planned too
+  early. They build on moving and cleaning up, which steps 3 and 4 make new. The old way of moving gives
+  objects new commit numbers, so a check of versions could pass wrongly there.
+- **Very large partition keys.** Moving 50 GB of small objects stops their writes for about a minute, and
+  their index takes about 1 GB, because it has a whole key for each block. `DiskStatus` has to say how
+  large each partition is.
+- **One limit for all memory.** The limits are for each disk today. `get` also reads a large value whole,
+  the queue of commits is limited by number and not by size, and each large value takes about 150
+  bytes of memory.
+
+To be measured:
+
+- **How much memory for objects by default?** This includes how much faster it makes reads than the cache
+  of the operating system alone.
 
 ## Shards
 
