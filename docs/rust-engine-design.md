@@ -191,6 +191,16 @@ A read keeps the table that it started with, and A deletes nothing while a read 
 one. So a disk never has to answer that a key is somewhere else. A disk does not take a partition
 back before its old data is gone. Nothing moves while an SSD is missing.
 
+### Full and dead SSDs
+
+**Full.** It is the store's job that no disk gets full. It moves partitions from fuller disks to
+emptier ones early enough, and each disk frees the space of replaced and deleted objects by merging.
+Objects that are still in use are never deleted to make room. If a disk is full all the same, a write
+to it gives an error for now.
+
+**Dead.** Copies on other machines will cover a dead SSD, once that layer is built. Until then, its
+data is lost. There will be no second copy on another SSD of the same machine.
+
 ### Memory
 
 Memory is the only cache for objects, and the SSD is the only real store. Next to the objects, only
@@ -1622,7 +1632,6 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 
 | Question | Needed before |
 |---|---|
-| Should every key also be kept on two SSDs of the same machine? That survives a dead SSD before replication exists, but takes twice the space | After step 6 |
 | How much [memory](#memory) does a disk use for objects by default? On Windows, 16 callers get about 180,000 to 240,000 objects per second out of the system's cache | When it is built |
 | Which memory allocator should the server use? On Windows, the tests with many threads ran about eight times faster with `mimalloc` than with the system's own | Step 9 |
 | How do programs log in to the server? | Step 9 |
