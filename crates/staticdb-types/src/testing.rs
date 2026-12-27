@@ -1,5 +1,7 @@
 //! For the tests of all crates.
 
+use crate::object::MAX_KEY;
+
 /// Repeatable random numbers (`SplitMix64`), so that a failed test can be run again.
 #[derive(Debug, Clone)]
 pub struct Random(pub u64);
@@ -44,3 +46,21 @@ pub fn odd_key(mut number: usize) -> Vec<u8> {
 
 /// The start of a key in a group whose name is not text. No [`odd_key`] starts like this.
 pub const ODD_GROUP: &[u8] = b"{\xFE\0}";
+
+/// Every kind of key: each byte alone, all of them together, the longest ones, one that is the
+/// start of another, and a large group. They are in order.
+pub fn all_kinds_of_keys() -> Vec<Vec<u8>> {
+    let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+    let mut keys: Vec<_> = every_byte.iter().map(|&byte| vec![byte]).collect();
+    keys.extend((0..300).map(odd_key));
+    keys.extend((0..300).map(|number| [ODD_GROUP, &odd_key(number)].concat()));
+    for byte in [0x00, 0xFF] {
+        keys.extend([MAX_KEY - 1, MAX_KEY].map(|length| vec![byte; length]));
+    }
+    let mut longest = [ODD_GROUP, &every_byte.repeat(MAX_KEY / 256)].concat();
+    longest.truncate(MAX_KEY);
+    keys.extend([every_byte, longest]);
+    keys.sort();
+    keys.dedup();
+    keys
+}

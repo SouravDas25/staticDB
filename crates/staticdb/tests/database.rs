@@ -52,6 +52,89 @@ async fn data_is_still_there_after_opening_again() {
     database.close().await;
 }
 
+/// A key can be any bytes. Text is only one way to write them.
+#[tokio::test]
+async fn any_bytes_can_be_a_key() {
+    let folder = folder("bytes");
+    let every_byte: Vec<u8> = (0..=255).collect();
+    let mut keys: Vec<Vec<u8>> = every_byte.iter().map(|&byte| vec![byte]).collect();
+    keys.extend([every_byte, vec![0; 65_535], vec![0xFF; 65_535]]);
+    // These are in one group, and each is the start of the next one.
+    keys.extend((0..100).map(|zeros| [&b"{\xFF\0}"[..], &vec![0; zeros]].concat()));
+    let video = vec![5; 1 << 20];
+
+    let mut database = Database::open(&folder).await.unwrap();
+    let mut changes = Changes::new();
+    for (number, key) in keys.iter().enumerate() {
+        let value = number.to_le_bytes();
+        changes.set(key, value, DataType::Block).unwrap();
+    }
+    changes.set("schlüssel", *b"text", DataType::Block).unwrap();
+    let upload = database.upload([0xFF, 0], &video[..], None).await.unwrap();
+    let data_type = DataType::label("video/mp4").unwrap();
+    changes
+        .set_uploaded([0xFF, 0], upload, data_type.clone())
+        .unwrap();
+    database.commit(changes).await.unwrap();
+
+    // They are read from memory, after opening the database again, and from sorted tables.
+    for round in 0..3 {
+        for (number, key) in keys.iter().enumerate() {
+            let object = database.get(key).await.unwrap();
+            let object = object.unwrap_or_else(|| panic!("key {number} is missing, {round}"));
+            assert_eq!(object.bytes[..], number.to_le_bytes());
+        }
+        let text = database.get("schlüssel").await.unwrap().unwrap();
+        assert_eq!(text.bytes[..], *b"text");
+        let same = database.get("schlüssel".as_bytes()).await.unwrap();
+        assert_eq!(same, Some(text));
+        assert_eq!(database.get(b"schl\xFCssel").await.unwrap(), None);
+        assert_eq!(database.get([0xFF, 0, 0]).await.unwrap(), None);
+        let mut stream = database.get_stream([0xFF, 0]).await.unwrap().unwrap();
+        assert_eq!(stream.data_type(), &data_type);
+        let mut bytes = Vec::with_capacity(video.len());
+        stream.read_to_end(&mut bytes).await.unwrap();
+        assert!(bytes == video);
+        drop(stream);
+        match round {
+            0 => {
+                database.close().await;
+                database = Database::open(&folder).await.unwrap();
+            }
+            1 => database.compact().await.unwrap(),
+            _ => {}
+        }
+    }
+
+    for (key, is_empty) in [(vec![], true), (vec![0xFF; 65_536], false)] {
+        let mut changes = Changes::new();
+        for result in [
+            database.get(&key).await.map(drop),
+            database.get_stream(&key).await.map(drop),
+            database.upload(&key, &b"value"[..], None).await.map(drop),
+            changes.set(&key, *b"value", DataType::Block),
+            changes.delete(&key),
+        ] {
+            match result {
+                Err(Error::Invalid(_)) => assert!(is_empty),
+                Err(Error::TooLarge(_)) => assert!(!is_empty),
+                result => panic!("{result:?}"),
+            }
+        }
+        assert!(changes.is_empty());
+    }
+    let mut changes = Changes::new();
+    for key in &keys {
+        changes.delete(key).unwrap();
+    }
+    database.commit(changes).await.unwrap();
+    for key in &keys {
+        assert_eq!(database.get(key).await.unwrap(), None);
+    }
+    database.close().await;
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 /// The same with several folders. Most commits have keys in more than one of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_can_have_several_folders() {

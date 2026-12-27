@@ -19,15 +19,16 @@ use crate::table::{Builder, Entry, UnflushedTable};
 use crate::wal;
 use staticdb_files::Disk;
 use staticdb_joint::{Joint, JointHead, JointNo};
-use staticdb_types::{CommitNo, DataType, Error, HashRange, KeyHash, Object, Ranges};
+use staticdb_types::{CommitNo, DataType, Error, HashRange, KeyHash, MAX_KEY, Object, Ranges};
 
 use crate::entries::write_commits;
 use crate::table::TableInfo;
+use crate::transfer::Transfer;
 use crate::wal::Recovery;
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::slots_in_use;
 use staticdb_files::{GROUP_HEAD, HEADER, Place, Room, Writing, write_group};
-use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
+use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, odd_key};
 
 const FIRST_WAL: &str = "wal/000001.wal";
 /// Everything stays in one memory table.
@@ -1218,6 +1219,89 @@ fn own_changes(store: &Store, random: &mut Random) -> Changes {
     let parts = random_changes(random).split(|key| usize::from(is_elsewhere(key)));
     let own = parts.into_iter().find(|(part, _)| *part == 0);
     own.map(|(_, changes)| changes).unwrap_or_default()
+}
+
+/// Keys that are not text come back from everywhere: from memory, the WAL, new and merged
+/// tables, the manifest and another store. Some of them have large values.
+#[test]
+fn any_bytes_can_be_a_key() {
+    let keys = all_kinds_of_keys();
+    let mut random = Random(1);
+    let check = |store: &Store, expected: &Objects| {
+        assert!(objects(store) == *expected);
+        let missing = keys.iter().map(|key| [key, &b"?"[..]].concat());
+        check_keys(store, keys.iter().cloned().chain(missing), expected);
+        check_slots(store);
+    };
+    let mut expected = Objects::new();
+    let mut set_all = |store: &mut Store, keys: &[Vec<u8>], expected: &mut Objects| {
+        let mut changes = Changes::new();
+        for key in keys {
+            let is_large = random.chance(10) || key.len() == MAX_KEY;
+            let value = random.bytes(if is_large { 9000 } else { 200 });
+            changes.set(key, value, DataType::Block).unwrap();
+        }
+        *expected = after(expected, std::slice::from_ref(&changes));
+        commit(store, &[changes]).unwrap();
+    };
+
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, LARGE).unwrap();
+    for keys in keys.chunks(50) {
+        set_all(&mut store, keys, &mut expected);
+    }
+    assert!(tables(&store) == 0 && store.shared().large_values() > 10);
+    check(&store, &expected);
+    // Now all of them come from the WAL.
+    let disk = disk.after_power_cut(1);
+    let (mut store, recovery) = open(&disk, SMALL).unwrap();
+    assert_eq!(recovery.commits, keys.len().div_ceil(50) as u64);
+    check(&store, &expected);
+    save_all(&mut store).unwrap();
+    check(&store, &expected);
+
+    let mut changes = Changes::new();
+    for key in keys.iter().step_by(3) {
+        changes.delete(key).unwrap();
+    }
+    expected = after(&expected, std::slice::from_ref(&changes));
+    commit(&mut store, &[changes]).unwrap();
+    save_all(&mut store).unwrap();
+    merge_all(&store, true);
+    check(&store, &expected);
+    // The group is in several tables, so the manifest has the keys that they start with.
+    let tables = infos(&store);
+    let starts = tables.iter().filter_map(|table| table.start.key.as_ref());
+    assert!(starts.filter(|key| key.starts_with(ODD_GROUP)).count() > 5);
+    let disk = disk.after_power_cut(1);
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    assert_eq!(infos(&store), tables);
+    check(&store, &expected);
+
+    // Some are only in memory when they move. The other store hashes them in the same way, and
+    // has to be without keys to get them.
+    set_all(&mut store, &keys[100..400], &mut expected);
+    let other = FakeDisk::new(2);
+    drop(open(&other, SMALL).unwrap());
+    other.overwrite(STORE, &disk.read(STORE));
+    let (mut new, _) = open(&other, SMALL).unwrap();
+    hand_over(&mut new, Handover::Give(HashRange::ALL)).unwrap();
+    save_all(&mut new).unwrap();
+    merge_all(&new, false);
+    let mut transfer = Transfer::new(store.shared(), new.shared()).unwrap();
+    let prepared = transfer.prepare(HashRange::ALL, u64::MAX, u64::MAX);
+    assert_eq!(prepared.unwrap().0, HashRange::ALL);
+    let [give, take] = transfer.copy(HashRange::ALL).unwrap();
+    hand_over(&mut store, give.handover().unwrap().clone()).unwrap();
+    hand_over(&mut new, take.handover().unwrap().clone()).unwrap();
+    assert!(objects(&store).is_empty());
+    check(&new, &expected);
+    drop((take, new));
+    let (mut new, _) = open(&other.after_power_cut(1), SMALL).unwrap();
+    check(&new, &expected);
+    save_all(&mut new).unwrap();
+    merge_all(&new, true);
+    check(&new, &expected);
 }
 
 /// Half of all keys.

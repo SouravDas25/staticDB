@@ -327,6 +327,24 @@ mod tests {
         assert_eq!(changes.len(), 1);
     }
 
+    /// Text is only another way to write the same bytes.
+    #[test]
+    fn keys_can_be_text_or_bytes() {
+        let mut changes = Changes::new();
+        let value = || (*b"value", DataType::Block);
+        changes.set("schlüssel", value().0, value().1).unwrap();
+        changes.delete(String::from("schlüssel")).unwrap();
+        changes.delete("schlüssel".as_bytes()).unwrap();
+        changes.delete(Vec::from("schlüssel")).unwrap();
+        assert_eq!(changes.len(), 1);
+        changes.delete(b"schl\xFCssel").unwrap();
+        let upload = Upload(Uploaded::Small(value().0.into()));
+        changes.set_uploaded([0xFF, 0], upload, value().1).unwrap();
+        let keys: Vec<_> = changes.keys().collect();
+        let expected = ["schlüssel".as_bytes(), b"schl\xFCssel", b"\xFF\0"];
+        assert_eq!(keys, expected);
+    }
+
     #[test]
     fn a_refused_change_leaves_the_others_alone() {
         let mut changes = Changes::new();

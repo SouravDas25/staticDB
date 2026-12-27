@@ -7,7 +7,7 @@ use crate::manifest::{Change, Manifest};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::{self, SLOT, slots_for, slots_in_use};
 use staticdb_files::{Disk, PAGES, Pages, SaveError, WriteError};
-use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
+use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, odd_key};
 use staticdb_types::{KeyHash, KeyHasher, Ranges};
 
 const FIRST: CommitNo = CommitNo(1000);
@@ -197,6 +197,29 @@ fn every_object_is_found() {
         let table = Arc::new(Table::new(&info, place));
         check(&disk, &table, &objects);
     }
+}
+
+#[test]
+fn any_bytes_can_be_a_key() {
+    let hasher = hasher();
+    let mut random = Random(1);
+    let objects: Objects = all_kinds_of_keys()
+        .into_iter()
+        .map(|key| {
+            let stored = random.chance(80).then(|| {
+                Stored::Small(Object {
+                    data_type: DataType::Block,
+                    bytes: random.bytes(20).into(),
+                })
+            });
+            let commit_no = FIRST;
+            ((hasher.hash(&key), key), Found { commit_no, stored })
+        })
+        .collect();
+    let disk = FakeDisk::new(1);
+    let pages = new_pages(&disk);
+    let table = build(&pages, &objects).unwrap();
+    check(&disk, &table, &objects);
 }
 
 /// A small object costs few bytes on top of its key and value.

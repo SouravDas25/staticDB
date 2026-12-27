@@ -147,6 +147,7 @@ impl Memtable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use staticdb_types::testing::all_kinds_of_keys;
     use staticdb_types::{DataType, Object};
 
     fn object(text: &str) -> Option<Stored> {
@@ -221,5 +222,28 @@ mod tests {
         assert_eq!(get(hash, "b"), None);
         assert_eq!(get(hash, "d"), None);
         assert_eq!(get(KeyHash(4), "a"), None);
+    }
+
+    /// All of them have the same hash, so only their bytes tell them apart.
+    #[test]
+    fn any_bytes_can_be_a_key() {
+        let table = Memtable::default();
+        let hash = KeyHash(5);
+        let keys = all_kinds_of_keys();
+        let value = |number: usize| object(&number.to_string());
+        for (number, key) in keys.iter().enumerate().rev() {
+            table.add(CommitNo(1), [(hash, key[..].into(), value(number))]);
+        }
+        for (number, key) in keys.iter().enumerate() {
+            assert_eq!(table.get(hash, key, CommitNo(1)), Some(value(number)));
+            let missing = [key, &b"?"[..]].concat();
+            assert_eq!(table.get(hash, &missing, CommitNo(1)), None);
+        }
+        let mut sorted = Vec::with_capacity(keys.len());
+        let result: Result<(), ()> = table.each_newest(|key, _, _| {
+            sorted.push(key.to_owned());
+            Ok(())
+        });
+        assert_eq!((result, sorted), (Ok(()), keys));
     }
 }

@@ -93,6 +93,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn any_bytes_can_be_a_key() {
+        for key in crate::testing::all_kinds_of_keys() {
+            assert!(check_key(&key).is_ok());
+        }
+        assert!(matches!(check_key(b""), Err(Error::Invalid(_))));
+        let too_long = vec![0xFF; MAX_KEY + 1];
+        assert!(matches!(check_key(&too_long), Err(Error::TooLarge(_))));
+    }
+
+    #[test]
     fn labels_are_checked() {
         assert_eq!(DataType::label("block").unwrap(), DataType::Block);
         assert_eq!(DataType::label("image/png").unwrap().as_str(), "image/png");

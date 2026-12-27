@@ -126,6 +126,7 @@ fn hashed_part(key: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::all_kinds_of_keys;
 
     #[test]
     fn braces_pick_the_group() {
@@ -180,6 +181,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bounds_come_back_with_any_key() {
+        let keys = all_kinds_of_keys().into_iter().map(Some);
+        for key in keys.chain([None]) {
+            let bound = Bound {
+                hash: KeyHash(u64::MAX - 5),
+                key: key.map(Into::into),
+            };
+            let mut out = Vec::new();
+            write_bound(&mut out, &bound);
+            for cut in [0, 1, 9, out.len() - 1] {
+                assert!(read_bound(&mut Input(&out[..cut])).is_err());
+            }
+            out.push(7);
+            let mut input = Input(&out);
+            assert_eq!(read_bound(&mut input), Ok(bound));
+            assert_eq!(input.0, [7]);
+        }
+    }
+
     /// The hash is part of the format, so it must never change. The expected values
     /// come from the official SipHash-2-4 test vectors.
     #[test]
@@ -203,5 +224,19 @@ mod tests {
         ];
         assert_eq!(hasher.id(b"").0.to_le_bytes(), expected);
         assert_ne!(hasher.id(b"{user1}a"), hasher.id(b"{user1}b"));
+    }
+
+    /// Keys that are not text are hashed as they are, so no two of them are ever mixed up.
+    #[test]
+    fn every_key_has_an_id_of_its_own() {
+        let hasher = KeyHasher::new([7; 16]);
+        let mut ids: Vec<_> = all_kinds_of_keys()
+            .iter()
+            .map(|key| hasher.id(key).0)
+            .collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count);
     }
 }

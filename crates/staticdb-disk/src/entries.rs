@@ -228,6 +228,7 @@ mod tests {
     use staticdb_files::testing::{SLOT, place_info};
     use staticdb_files::{GROUP_HEAD, Marker, OwnerId, Pages, Room, write_group};
     use staticdb_joint::JointNo;
+    use staticdb_types::testing::all_kinds_of_keys;
 
     const MARKER: Marker = *b"\xFFmarker!";
 
@@ -385,6 +386,42 @@ mod tests {
             .collect();
         assert_eq!(read[0].changes, expected);
         assert!(read[1].changes.is_empty());
+    }
+
+    #[test]
+    fn any_bytes_can_be_a_key() {
+        let mut changes = Changes::new();
+        let keys = all_kinds_of_keys();
+        for (number, key) in keys.iter().enumerate() {
+            match number % 3 {
+                0 => changes.delete(key).unwrap(),
+                _ => changes.set(key, &key[1..], DataType::Block).unwrap(),
+            }
+        }
+        let mut out = Vec::new();
+        write_commit_group(&mut out, 1, [(CommitNo(1), None, &changes)]);
+        let commit = commits_in(&Group::read(&out, MARKER).unwrap()).remove(0);
+        assert_eq!(commit.changes.len(), keys.len());
+        for ((key, stored, place), expected) in commit.changes.into_iter().zip(&keys) {
+            let change = changes.iter().find(|(key, _)| key == expected).unwrap().1;
+            assert!(*key == **expected && place.is_none());
+            assert_eq!(stored, change.stored());
+        }
+    }
+
+    #[test]
+    fn a_change_without_a_key_is_an_error() {
+        let mut changes = Changes::new();
+        changes.delete([0]).unwrap();
+        let mut out = Vec::new();
+        write_commits(&mut out, [(CommitNo(1), None, &changes)]);
+        let read = |entries: &[u8]| super::entries(&Group { number: 1, entries });
+        assert!(read(&out).is_ok());
+        // The key is the last byte. Now it is cut off, and both lengths say so.
+        out.pop();
+        out[12] -= 1;
+        out[ENTRY_HEAD + 2] = 0;
+        assert_eq!(read(&out), Err("a key is empty"));
     }
 
     /// Bytes that pass the checksum can still be nonsense from another version. They
