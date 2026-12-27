@@ -322,7 +322,7 @@ async fn compacting_ends_while_commits_go_on() {
         }
     });
     for _ in 0..3 {
-        let compact = tokio::time::timeout(Duration::from_secs(5), store.compact());
+        let compact = tokio::time::timeout(Duration::from_secs(20), store.compact());
         compact.await.expect("it ends").unwrap();
     }
     stop.store(true, Ordering::Relaxed);

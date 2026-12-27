@@ -107,15 +107,21 @@ impl Space {
         self.reserve.logs + self.limit() / 1000
     }
 
-    /// The most that the page file may take, if this much of it is in use now.
-    pub fn most_pages(&self, used: u64) -> u64 {
-        let most = self.limit().saturating_sub(self.reserved_for_logs());
-        // This happens only if the limit was lowered. Without some room, not even deletes
-        // could be saved.
-        if used > most.saturating_sub(self.reserve.merging / 4) {
-            return used + self.reserve.merging;
-        }
-        most
+    /// The most that the page file may take.
+    pub fn most_pages(&self) -> u64 {
+        self.limit().saturating_sub(self.reserved_for_logs())
+    }
+
+    /// The same after the limit was lowered, if this much of the file is in use. Without some
+    /// room, not even deletes could be saved.
+    pub fn most_pages_after_lowering(&self, used: u64) -> u64 {
+        self.most_pages().max(used + self.reserve.merging)
+    }
+
+    /// Whether the limit must have been lowered since this much was written. Otherwise, less
+    /// of what is kept free for merging would be in use.
+    pub fn was_lowered(&self, used: u64) -> bool {
+        used > self.most_pages().saturating_sub(self.reserve.merging / 4)
     }
 
     /// Notes that something of this size did not fit.
@@ -181,15 +187,19 @@ mod tests {
         assert_eq!([fill(91), fill(200)], [Fill::Full; 2]);
         assert!((GIB - 100..=GIB).contains(&space.free(89 * GIB)));
         assert_eq!(space.free(91 * GIB), 0);
-        let most = space.most_pages(90 * GIB);
+        let most = space.most_pages();
         assert!(most > 99 * GIB && most < 100 * GIB);
 
         space.set_limit(50 * GIB).unwrap();
         assert!(space.set_limit(4 * GIB - 1).is_err());
         assert_eq!(space.fill(46 * GIB), Fill::Full);
         // Now more is in use than the limit allows. Merging can still go on.
-        assert_eq!(space.most_pages(90 * GIB), 91 * GIB);
-        assert!(space.most_pages(48 * GIB) < 50 * GIB);
+        assert!(space.was_lowered(90 * GIB) && !space.was_lowered(48 * GIB));
+        assert_eq!(space.most_pages_after_lowering(90 * GIB), 91 * GIB);
+        assert_eq!(
+            space.most_pages_after_lowering(48 * GIB),
+            space.most_pages()
+        );
     }
 
     #[test]
@@ -197,7 +207,7 @@ mod tests {
         let space = Space::new(4 * GIB, Reserve::NORMAL).unwrap();
         assert_eq!(space.fill(5 * GIB / 2), Fill::Full);
         assert_eq!(space.fill(2 * GIB), Fill::Normal);
-        let left = space.most_pages(5 * GIB / 2) - 5 * GIB / 2;
+        let left = space.most_pages() - 5 * GIB / 2;
         assert!((GIB - (10 << 20)..=GIB).contains(&left), "{left}");
     }
 

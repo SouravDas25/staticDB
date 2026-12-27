@@ -366,8 +366,9 @@ free slots included. Space the file has already grown into is safe: growing a fi
 space at once, on Linux with `fallocate`.
 
 **Changing the limit.** It can be raised at any time. If it is lowered below what is
-used, the store counts as full until enough is deleted or moved away. Until then, it may take up to
-1 GiB more than it uses, because not even deletes could be saved without some room.
+used, the store counts as full until enough is deleted or moved away. Until then,
+its files may take up to 1 GiB more than what is in use, because not even deletes could be saved
+without some room. That gets less as space is freed.
 
 **Metrics**, per store: limit, used and free space, warning and full state, refused writes, large
 values, tables that wait to be merged, how often commits were saved and how long that took, and
@@ -1091,6 +1092,7 @@ HTTP.
 | `siphasher` | The key hash | Engine |
 | `getrandom` | The database ID, the hash secret, file markers and the start of the owner numbers | Engine |
 | `fs4` | How much space is free on the SSD, and reserving it on Linux | Engine |
+| `mimalloc` | A faster memory allocator for the unit tests | Engine tests |
 
 Each is added in the step that first needs it. The bundled `json.hpp` needs no replacement.
 Tokio 1.55 and `tokio-util` 0.7.20 need Rust 1.85, and this workspace already asks for 1.89.
@@ -1229,6 +1231,7 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 |---|---|
 | Is saving each shard separately acceptable for `commit`, or is all-or-nothing across shards required? | Step 6 |
 | Is an own cache for objects worth it? On Windows, 16 callers get about 180,000 to 240,000 objects per second out of the system's cache | After step 6 |
+| Which memory allocator should the server use? On Windows, the tests with many threads ran about eight times faster with `mimalloc` than with the system's own | Step 9 |
 | How do programs log in to the server? | Step 9 |
 | Which HTTP library? It has to run on Tokio, for example `axum` | Step 9 |
 | Which Raft library? | Step 11 |

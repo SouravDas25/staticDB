@@ -15,6 +15,8 @@ use crate::slots::Slots;
 
 /// How many slots are taken at once: 1 MiB. What is left over at the end is given back.
 const TAKEN_SLOTS: u32 = 16;
+/// With fewer slots left than this, only those that are needed right away are taken: 16 MiB.
+const PLENTY: u32 = 16 * TAKEN_SLOTS;
 /// How much is written at once.
 const WRITE_SIZE: usize = 4 * SLOT_BLOCKS as usize * BLOCK;
 
@@ -192,10 +194,10 @@ impl<'a> Builder<'a> {
     fn write_waiting(&mut self) -> io::Result<()> {
         let missing = (self.number.div_ceil(SLOT_BLOCKS)).saturating_sub(self.slots.count());
         if missing > 0 {
-            // If the store is nearly full, there may still be enough for this.
-            let many = self.pages.take(missing.max(TAKEN_SLOTS));
-            self.slots
-                .extend(many.or_else(|_| self.pages.take(missing))?);
+            // In a nearly full store, others may need the rest.
+            let has_enough = self.pages.room() >= PLENTY;
+            let count = if has_enough { TAKEN_SLOTS } else { 0 };
+            self.slots.extend(self.pages.take(missing.max(count))?);
         }
         let file = match &mut self.file {
             Some(file) => file,

@@ -296,10 +296,21 @@ impl Shared {
 
     /// Changes the size limit.
     pub fn set_limit(&self, limit: u64) -> Result<(), Error> {
+        let before = self.space.limit();
+        let was_lowered = self.pages.limit() > self.space.most_pages();
         self.space.set_limit(limit)?;
-        let most = self.space.most_pages(self.pages.sizes().1);
-        self.pages.set_limit(most);
+        // Setting the same limit again must not give it more room.
+        self.limit_pages(limit < before || was_lowered);
         Ok(())
+    }
+
+    fn limit_pages(&self, is_lowered: bool) {
+        self.pages.set_limit(if is_lowered {
+            let used = self.pages.sizes().1;
+            self.space.most_pages_after_lowering(used)
+        } else {
+            self.space.most_pages()
+        });
     }
 
     /// Notes how much is free on the disk, because other programs can use it too.
@@ -307,6 +318,12 @@ impl Shared {
         // If nobody can tell, writing will.
         let free = self.disk.free_space().unwrap_or(u64::MAX);
         self.space.set_free(self.pages.sizes().0, free);
+
+        // The more is freed after the limit was lowered, the less room is needed.
+        let used = self.pages.sizes().1;
+        if self.space.most_pages_after_lowering(used) < self.pages.limit() {
+            self.limit_pages(true);
+        }
     }
 
     /// Gives free space at the end of the page file back to the disk.
@@ -787,7 +804,8 @@ impl Store {
             closing: AtomicBool::new(false),
             freed: AtomicBool::new(false),
         };
-        shared.set_limit(limit)?;
+        let used = shared.pages.sizes().1;
+        shared.limit_pages(shared.space.was_lowered(used));
         shared.check_disk();
         let store = Self {
             shared: Arc::new(shared),

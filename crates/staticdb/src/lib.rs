@@ -3,6 +3,12 @@
 //! So far this is one store on one disk. See `docs/rust-engine-design.md` for the design
 //! and the order of work.
 
+/// With the allocator of Windows, tests with many threads mostly wait for each other. This
+/// one makes them about eight times faster.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod compaction;
 mod disk;
 mod error;

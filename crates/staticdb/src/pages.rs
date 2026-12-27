@@ -117,11 +117,23 @@ impl Pages {
         self.most_slots.store(slots, Ordering::Relaxed);
     }
 
+    /// How long the file may get. See [`Pages::set_limit`].
+    pub fn limit(&self) -> u64 {
+        u64::from(self.most_slots.load(Ordering::Relaxed)) * SLOT as u64
+    }
+
     /// How many bytes the file has, and how many of them are in slots that are in use.
     pub fn sizes(&self) -> (u64, u64) {
         let (total, used) = self.slots.usage();
         let bytes = |slots: u32| u64::from(slots) * SLOT as u64;
         (bytes(total), bytes(used))
+    }
+
+    /// How many slots could still be taken.
+    pub fn room(&self) -> u32 {
+        let (total, used) = self.slots.usage();
+        let most = self.most_slots.load(Ordering::Relaxed);
+        most.max(total) - used
     }
 
     /// Takes free slots, and makes the file longer if there are too few.
@@ -454,6 +466,7 @@ mod tests {
         disk.set_capacity(usize::MAX / 2);
         // The same with the store's own limit.
         pages.set_limit(150 * SLOT as u64 + 5);
+        assert_eq!(pages.room(), 24);
         assert_eq!(pages.take(24).unwrap().count(), 24);
         let error = pages.take(25).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);

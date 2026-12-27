@@ -19,4 +19,5 @@ siphasher = "1.0.6"
 tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
+mimalloc = "3.7.3"
 tokio = { version = "1.55.0", features = ["io-util", "macros", "rt-multi-thread", "time"] }

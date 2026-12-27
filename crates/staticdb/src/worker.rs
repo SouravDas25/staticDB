@@ -37,6 +37,8 @@ const QUEUE: usize = 1024;
 const DISK_THREADS: usize = 16;
 /// How many threads merge tables at the same time.
 const MERGERS: usize = 4;
+/// How many times saving a memory table waits for merging to make room, before it fails.
+const MERGE_ROUNDS: usize = 5;
 /// The longest that commits are held up at once so that merging can keep up.
 const MOST_PAUSE: Duration = Duration::from_millis(100);
 
@@ -145,7 +147,8 @@ enum Job {
     Compact(Reply<()>),
     /// Something was refused because there is too little room, so look for more.
     MakeRoom,
-    /// Merging has found nothing more, but the deletes in memory would make room.
+    /// Merging is as far as it can get without what is in memory: a full table that is not
+    /// saved yet, or deletes that would make room.
     SaveEarly,
 }
 
@@ -651,14 +654,13 @@ impl Background {
     }
 }
 
-/// The commit up to which everything has to be merged next. It is the lowest one, so that
-/// newer calls never keep an older one from ending.
-fn wanted_commit(compactions: &Compactions) -> Option<CommitNo> {
-    lock(compactions)
-        .replies
-        .iter()
-        .map(|(commit, _)| *commit)
-        .min()
+/// The newest commit that someone wants to be merged.
+fn newest_wanted(compactions: &Compactions) -> Option<CommitNo> {
+    let waiting = lock(compactions);
+    let waiting = waiting.replies.iter();
+    // The others have stopped waiting.
+    let waiting = waiting.filter(|(_, reply)| !reply.is_closed());
+    waiting.map(|(commit, _)| *commit).max()
 }
 
 /// Answers everyone who waits for a commit up to this one.
@@ -685,7 +687,16 @@ fn start_saver(
             return Ok(false);
         }
         merger.wait_until(|| shared.has_room_for_table() || shared.is_closing())?;
-        shared.save_full_table().map_err(Arc::new)?;
+        let mut result = shared.save_full_table();
+        for _ in 0..MERGE_ROUNDS {
+            match &result {
+                // Merging may be using the last room right now, and makes more of it.
+                Err(error) if error.kind() == io::ErrorKind::StorageFull => merger.wait_a_round(),
+                _ => break,
+            }
+            result = shared.save_full_table();
+        }
+        result.map_err(Arc::new)?;
         merger.wake();
         Ok(true)
     };
@@ -693,7 +704,7 @@ fn start_saver(
     Worker::start("staticdb-saver", move || {
         let _ = &end;
         // Those who come later have nothing to do with this attempt.
-        let wanted = wanted_commit(&compactions);
+        let wanted = newest_wanted(&compactions);
         let result = save();
         if let (Err(error), Some(last)) = (&result, wanted) {
             answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
@@ -712,11 +723,15 @@ fn start_merger(
     let files: io::Result<Vec<_>> = (0..MERGERS).map(|_| shared.open_file()).collect();
     let mut files = files?;
     let mut has_turn = false;
+    let mut target = None;
     let end = EndCompactions(Arc::clone(&compactions));
     Worker::start("staticdb-merger", move || {
         let _ = &end;
         let refused = shared.space().wanted();
-        let wanted = wanted_commit(&compactions);
+        // It stays the same until everything up to it is merged. Those who come later wait for
+        // the next round, so nobody waits for more than two.
+        target = target.or_else(|| newest_wanted(&compactions));
+        let wanted = target;
         // It has to be checked first, or the last memory table could be saved right after
         // there was nothing to merge.
         let is_saved = wanted.is_none_or(|last| shared.is_saved(last));
@@ -737,23 +752,26 @@ fn start_merger(
         }
         shared.shrink();
 
-        if matches!(result, Ok(false))
-            && shared.should_save_early()
-            && let Some(jobs) = jobs.upgrade()
-        {
-            // Only the writer can start a new memory table. If its queue is full, it is busy,
-            // and commits that are refused lead here again.
-            let _ = jobs.try_send(Job::SaveEarly);
-        } else if matches!(result, Ok(false)) && !shared.has_full_table() {
+        let has_ended = matches!(result, Ok(false));
+        if shared.has_full_table() || (has_ended && shared.should_save_early()) {
+            // Saving a memory table can have failed while merging needed the room. The writer
+            // sees to it, because only it can start a new one. If its queue is full, it is
+            // busy, and commits lead there too.
+            if let Some(jobs) = jobs.upgrade() {
+                let _ = jobs.try_send(Job::SaveEarly);
+            }
+        } else if has_ended {
             shared.space().give_up(refused);
         }
         let result = result.map_err(Arc::new);
         if let Some(last) = wanted {
             if is_merged && is_saved {
                 answer(&compactions, last, &Ok(()));
-                // The next one may wait for a little more.
+                target = None;
+                // Others may have come since.
                 return result.map(|_| true);
             } else if let Err(error) = &result {
+                target = None;
                 answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
             }
         }
@@ -776,6 +794,8 @@ struct Progress {
     wanted: bool,
     /// The thread has to stop, or has stopped.
     ended: bool,
+    /// How many times it has looked for work.
+    rounds: u64,
     /// How many pieces of work it has finished or failed at.
     attempts: u64,
     /// Why the last attempt failed.
@@ -812,11 +832,12 @@ impl Worker {
                     let result = work();
                     if matches!(result, Ok(false)) {
                         // Somebody may wait for just that.
-                        signal.change(|_| {});
+                        signal.change(|now| now.rounds += 1);
                         break;
                     }
                     let mut must_stop = result.is_err();
                     signal.change(|now| {
+                        now.rounds += 1;
                         now.attempts += 1;
                         now.error = result.err();
                         must_stop |= now.ended;
@@ -860,6 +881,17 @@ impl Signal {
     /// Asks for all the work that there is, without waiting for it.
     fn wake(&self) {
         self.change(|now| now.wanted = true);
+    }
+
+    /// Waits for the piece of work that is being done now, or for the next one. It does not
+    /// matter whether it works, or whether there is any.
+    fn wait_a_round(&self) {
+        let mut before = 0;
+        self.change(|now| {
+            before = now.rounds;
+            now.wanted = true;
+        });
+        drop(self.wait_while(|now| now.rounds == before && !now.ended));
     }
 
     /// Asks for work until this is true. Fails if the work does.
