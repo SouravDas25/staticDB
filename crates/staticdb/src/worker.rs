@@ -651,13 +651,14 @@ impl Background {
     }
 }
 
-/// The last commit that someone wants to be merged.
+/// The commit up to which everything has to be merged next. It is the lowest one, so that
+/// newer calls never keep an older one from ending.
 fn wanted_commit(compactions: &Compactions) -> Option<CommitNo> {
     lock(compactions)
         .replies
         .iter()
         .map(|(commit, _)| *commit)
-        .max()
+        .min()
 }
 
 /// Answers everyone who waits for a commit up to this one.
@@ -750,6 +751,8 @@ fn start_merger(
         if let Some(last) = wanted {
             if is_merged && is_saved {
                 answer(&compactions, last, &Ok(()));
+                // The next one may wait for a little more.
+                return result.map(|_| true);
             } else if let Err(error) = &result {
                 answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
             }

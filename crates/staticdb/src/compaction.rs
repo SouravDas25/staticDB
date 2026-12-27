@@ -325,7 +325,10 @@ fn step_from_level(
     let wanted = |at: &usize| {
         let part = &parts[*at];
         let has_to_go = has_to_go(part, goal) || !matches!(goal, Goal::Everything(_));
-        has_to_go && !part.table.is_damaged()
+        // A part also covers the gap up to the next one. If the part after a damaged one went
+        // away, nothing from above could be merged into its range any more either.
+        let is_after_damage = *at > 0 && parts[at - 1].table.is_damaged();
+        has_to_go && !part.table.is_damaged() && !is_after_damage
     };
     let mut best: Vec<_> = (0..parts.len())
         .filter(wanted)

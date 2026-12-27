@@ -323,7 +323,10 @@ impl Bench {
         while let Some(step) = self.pick(everything) {
             match self.run(&step) {
                 Ok(merged) => step.apply(&mut self.tables, merged),
-                Err(Failure::Read(Error::Damaged { .. })) => failed += 1,
+                Err(Failure::Read(Error::Damaged { .. })) => {
+                    failed += 1;
+                    assert!(failed < 10, "it is tried again and again");
+                }
                 Err(error) => panic!("{error:?}"),
             }
         }
@@ -336,8 +339,16 @@ impl Bench {
 fn merging_goes_on_around_a_damaged_table() {
     let mut random = Random(1);
     let key = |number: usize| format!("{number}");
-    for place in 0..4 {
-        let mut bench = Bench::new(SMALL);
+    // Small stores have only one level. New tables go right to the damaged one there.
+    let one_level = Limits {
+        smallest_level: 10_000,
+        ..SMALL
+    };
+    for (limits, place) in [SMALL, one_level]
+        .into_iter()
+        .flat_map(|limits| [0, 1, 2, 3].map(|place| (limits, place)))
+    {
+        let mut bench = Bench::new(limits);
         for table in 0..40 {
             bench.add((0..20).map(|at| (key(table * 20 + at), Some(random.bytes(1000)))));
             while bench.merge(false) {}
@@ -382,6 +393,40 @@ fn merging_goes_on_around_a_damaged_table() {
         let most = if place == 3 { 1700 } else { 1000 };
         assert!(bench.objects() < most, "place {place}: {}", bench.objects());
     }
+}
+
+/// Damage in an upper level blocks only its own range. The level above it stays as small as
+/// it should be.
+#[test]
+fn a_damaged_range_does_not_grow() {
+    let mut random = Random(1);
+    let limits = Limits { ratio: 4, ..SMALL };
+    let mut bench = Bench::new(limits);
+    let add = |bench: &mut Bench, random: &mut Random| {
+        let changes: Vec<_> = (0..40)
+            .map(|_| (format!("{}", random.below(9000)), Some(random.bytes(300))))
+            .collect();
+        bench.add(changes);
+        bench.merge_around_damage(false)
+    };
+    for _ in 0..600 {
+        add(&mut bench, &mut random);
+    }
+    let sizes = |bench: &Bench| [0, 1, 2].map(|level| bench.level_size(level));
+    let before = sizes(&bench);
+    assert!(before[2] > 20, "{before:?}");
+    // One in the middle of the second level.
+    let level = &bench.tables.levels[1];
+    let damaged = level[level.len() / 2].clone();
+    bench.damage(&damaged);
+    let mut failed = 0;
+    for _ in 0..1500 {
+        failed += add(&mut bench, &mut random);
+    }
+    assert_eq!(failed, 1);
+    let after = sizes(&bench);
+    println!("{before:?} blocks before the damage, {after:?} after it");
+    assert!(after[2] < 3 * before[2], "{before:?} {after:?}");
 }
 
 /// Bringing everything down rewrites each deeper table about once, however many levels there

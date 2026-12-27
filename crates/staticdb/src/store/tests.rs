@@ -614,7 +614,10 @@ fn a_wal_file_is_deleted_once_its_table_is_saved() {
     let expected = objects(&store);
     let copy = disk.after_kill();
 
+    // The first two commits are in the full table.
+    assert!(!store.shared().is_saved(CommitNo(2)));
     store.shared().save_full_table().unwrap();
+    assert!(store.shared().is_saved(CommitNo(2)));
     assert_eq!(wal_files(&disk), ["000002.wal"]);
     assert_eq!((tables(&store), objects(&store)), (1, expected.clone()));
     assert!(!store.shared().has_full_table());

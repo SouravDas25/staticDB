@@ -308,8 +308,28 @@ async fn compacting_ends_while_commits_go_on() {
         let compact = tokio::time::timeout(Duration::from_secs(20), store.compact());
         compact.await.expect("it ends").unwrap();
     }
+    // The same if others keep asking for it as well.
+    let others = tokio::spawn({
+        let (store, stop) = (Arc::clone(&store), Arc::clone(&stop));
+        async move {
+            let mut calls = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let store = Arc::clone(&store);
+                calls.push(tokio::spawn(async move { store.compact().await }));
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            calls
+        }
+    });
+    for _ in 0..3 {
+        let compact = tokio::time::timeout(Duration::from_secs(5), store.compact());
+        compact.await.expect("it ends").unwrap();
+    }
     stop.store(true, Ordering::Relaxed);
     assert!(writer.await.unwrap() > 10);
+    for call in others.await.unwrap() {
+        call.await.unwrap().unwrap();
+    }
     // The deletes were before it, so nothing is left of those keys.
     store.compact().await.unwrap();
     assert_eq!(store.shared.saved_objects(), 500);
