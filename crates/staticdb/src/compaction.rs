@@ -22,9 +22,9 @@ use crate::error::Error;
 use crate::levels::{Part, Tables};
 use crate::manifest::Change;
 use crate::object::CommitNo;
-use crate::pages::{Pages, Reader};
+use crate::pages::{PageFile, Pages};
 use crate::shard::{Bound, KeyHash, KeyHasher};
-use crate::table::{Builder, Cursor, Unflushed};
+use crate::table::{Builder, Cursor, Kind, Unflushed};
 
 /// When and how much to merge. All sizes are in blocks.
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +53,20 @@ impl Limits {
         step: 1 << 16,           // 256 MiB
     };
 }
+
+/// What merging is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Goal {
+    /// Keep the levels in shape, with little work.
+    Normal,
+    /// The store is full, so even a little old data is worth merging.
+    FreeSpace,
+    /// Go on until all data is in the deepest level.
+    Everything,
+}
+
+/// In a full store, this share of the deepest level is worth merging everything for: 2%.
+const WORTH_FREEING: f64 = 0.02;
 
 /// What to merge next.
 pub(crate) struct Step {
@@ -88,17 +102,32 @@ impl From<io::Error> for Failure {
     }
 }
 
-/// Decides what to merge next, or gives `None` if everything is good as it is. With
-/// `everything`, that is only the case once all data is in the deepest level.
-pub(crate) fn pick(tables: &Tables, limits: &Limits, everything: bool) -> Option<Step> {
+/// Whether a full store should save this many deletes from memory early, because merging
+/// them frees much space.
+pub(crate) fn is_worth_saving(tables: &Tables, deletes: usize) -> bool {
+    let (size, objects) = size_and_objects(tables.levels.first().map_or(&[], Vec::as_slice));
+    #[expect(clippy::cast_precision_loss, reason = "it is only an estimate")]
+    let share = deletes as f64 / objects;
+    size > 0.0 && share >= WORTH_FREEING
+}
+
+/// How many blocks and how many objects these tables have.
+fn size_and_objects(level: &[Part]) -> (f64, f64) {
+    let sum = |count: fn(&Part) -> u32| level.iter().map(count).map(f64::from).sum::<f64>();
+    let size = sum(|part| part.table.blocks());
+    (size, sum(|part| part.table.objects()))
+}
+
+/// Decides what to merge next, or gives `None` if everything is good as it is.
+pub(crate) fn pick(tables: &Tables, limits: &Limits, goal: Goal) -> Option<Step> {
     let sizes = Sizes::new(tables, limits);
     let mut choices = Vec::new();
     if !tables.new.is_empty() {
-        choices.push((sizes.need_of_new(everything), None));
+        choices.push((sizes.need_of_new(goal), None));
     }
     for (level, parts) in tables.levels.iter().enumerate().skip(1) {
         if !parts.is_empty() {
-            choices.push((sizes.need(level, everything), Some(level)));
+            choices.push((sizes.need(level, goal), Some(level)));
         }
     }
     choices.retain(|&(need, _)| need >= 1.0);
@@ -117,16 +146,15 @@ struct Sizes<'a> {
     wanted: Vec<f64>,
     /// The level that new tables go to.
     top: usize,
-    /// How many blocks an object of the deepest level takes on average.
+    /// How many blocks the deepest level has, and how many of them each object takes.
+    deepest: f64,
     average: f64,
 }
 
 impl<'a> Sizes<'a> {
     fn new(tables: &'a Tables, limits: &'a Limits) -> Self {
         let deepest = tables.levels.first().map_or(&[][..], Vec::as_slice);
-        let sum = |count: fn(&Part) -> u32| deepest.iter().map(count).map(f64::from).sum::<f64>();
-        let size = sum(|part| part.table.blocks());
-        let objects = sum(|part| part.table.objects());
+        let (size, objects) = size_and_objects(deepest);
 
         let mut wanted = vec![f64::INFINITY];
         let mut next = size / f64::from(limits.ratio);
@@ -141,6 +169,7 @@ impl<'a> Sizes<'a> {
             limits,
             top: (wanted.len() - 1).max(used.unwrap_or(0)),
             wanted,
+            deepest: size,
             average: if objects > 0.0 { size / objects } else { 0.0 },
         }
     }
@@ -156,25 +185,37 @@ impl<'a> Sizes<'a> {
 
     /// How much new tables need to be merged. Nothing is done below 1.
     #[expect(clippy::cast_precision_loss, reason = "there are only a few tables")]
-    fn need_of_new(&self, everything: bool) -> f64 {
+    fn need_of_new(&self, goal: Goal) -> f64 {
         let new = &self.tables.new;
         let is_started = new.first().is_some_and(|part| part.start != Bound::START);
-        if everything || is_started {
+        if goal == Goal::Everything || is_started {
             return f64::INFINITY;
         }
         let count = new.len() as f64 / self.limits.new_tables as f64;
         let freed: f64 = new.iter().map(|part| self.freed(part)).sum();
-        count.max(freed / f64::from(self.limits.smallest_level))
+        let need = count.max(freed / f64::from(self.limits.smallest_level));
+        match goal {
+            Goal::FreeSpace => need.max(self.need_in_full_store(new)),
+            _ => need,
+        }
     }
 
-    fn need(&self, level: usize, everything: bool) -> f64 {
+    fn need_in_full_store(&self, parts: &[Part]) -> f64 {
+        let weight: f64 = parts.iter().map(|part| self.weight(part)).sum();
+        weight / (self.deepest * WORTH_FREEING)
+    }
+
+    fn need(&self, level: usize, goal: Goal) -> f64 {
         let weight: f64 = self.tables.levels[level]
             .iter()
             .map(|part| self.weight(part))
             .sum();
-        match self.wanted.get(level) {
-            Some(wanted) if !everything => weight / wanted,
-            _ => f64::INFINITY,
+        match (goal, self.wanted.get(level)) {
+            (Goal::Everything, _) | (_, None) => f64::INFINITY,
+            (Goal::Normal, Some(wanted)) => weight / wanted,
+            (Goal::FreeSpace, Some(wanted)) => {
+                (weight / wanted).max(self.need_in_full_store(&self.tables.levels[level]))
+            }
         }
     }
 }
@@ -265,21 +306,21 @@ impl Step {
     /// Merges the tables and gives those that take their place. They are flushed, but
     /// nobody knows about them yet.
     ///
-    /// It uses one thread for each reader, as far as there is enough to do.
+    /// It uses one thread for each open file, as far as there is enough to do.
     pub fn run(
         &self,
         pages: &Pages,
         hasher: &KeyHasher,
-        readers: &mut [Reader],
+        files: &mut [PageFile],
         table_blocks: u32,
         is_closing: &AtomicBool,
     ) -> Result<Vec<Part>, Failure> {
         let mut first_commit = CommitNo(u64::MAX);
         for part in self.from.iter().chain(&self.into) {
-            first_commit = first_commit.min(part.table.first_commit(&mut readers[0])?);
+            first_commit = first_commit.min(part.table.first_commit(&mut files[0])?);
         }
-        let merge = |slice: &Slice, reader: &mut Reader| {
-            let size = self.size_of(slice, reader)?;
+        let merge = |slice: &Slice, file: &mut PageFile| {
+            let size = self.size_of(slice, file)?;
             // All tables get about the same size, instead of a small one at the end.
             let tables = (size + table_blocks / 2) / table_blocks;
             let output = Output {
@@ -291,22 +332,22 @@ impl Step {
                 building: None,
                 finished: Vec::new(),
             };
-            self.merge(slice, output, hasher, reader, is_closing)
+            self.merge(slice, output, hasher, file, is_closing)
         };
 
         let whole = Slice {
             start: self.start().clone(),
             end: self.end.clone(),
         };
-        let most = self.size_of(&whole, &mut readers[0])? / table_blocks;
-        let slices = whole.split(readers.len().min(most as usize));
+        let most = self.size_of(&whole, &mut files[0])? / table_blocks;
+        let slices = whole.split(files.len().min(most as usize));
         let results: Vec<_> = if let [slice] = &slices[..] {
-            vec![merge(slice, &mut readers[0])]
+            vec![merge(slice, &mut files[0])]
         } else {
             thread::scope(|scope| {
                 let merge = &merge;
-                let start = |(slice, reader)| scope.spawn(move || merge(slice, reader));
-                let threads: Vec<_> = slices.iter().zip(readers).map(start).collect();
+                let start = |(slice, file)| scope.spawn(move || merge(slice, file));
+                let threads: Vec<_> = slices.iter().zip(files).map(start).collect();
                 let join = |thread: ScopedJoinHandle<'_, _>| match thread.join() {
                     Ok(result) => result,
                     Err(panic) => resume_unwind(panic),
@@ -333,14 +374,14 @@ impl Step {
         slice: &Slice,
         mut output: Output<'_>,
         hasher: &KeyHasher,
-        reader: &mut Reader,
+        file: &mut PageFile,
         is_closing: &AtomicBool,
     ) -> Result<Vec<(Bound, Unflushed)>, Failure> {
         let is_deepest = self.level == 0;
         let mut runs = Vec::with_capacity(self.from.len() + 1);
         let from = self.from.iter().map(slice::from_ref);
         for parts in from.chain([self.deeper_in(slice)]) {
-            runs.push(Run::open(parts, &slice.start, hasher, reader)?);
+            runs.push(Run::open(parts, &slice.start, hasher, file)?);
         }
         while let Some(newest) = next_object(&runs) {
             let cursor = runs[newest].cursor.as_ref().expect("it has an object");
@@ -351,16 +392,16 @@ impl Step {
                 break;
             }
             // Nothing is below the deepest level, so a deleted key can be forgotten.
-            if cursor.object().is_some() || !is_deepest {
+            if cursor.entry().kind != Kind::Delete || !is_deepest {
                 output.add(cursor)?;
             }
             // Older changes to the same key are gone from now on.
             for at in 0..runs.len() {
                 if at != newest && runs[at].is_at_same_key(&runs[newest]) {
-                    runs[at].advance(hasher, reader)?;
+                    runs[at].advance(hasher, file)?;
                 }
             }
-            runs[newest].advance(hasher, reader)?;
+            runs[newest].advance(hasher, file)?;
             if is_closing.load(atomic::Ordering::Relaxed) {
                 return Err(Failure::Interrupted);
             }
@@ -375,11 +416,11 @@ impl Step {
     }
 
     /// About how many blocks have to be read for this slice.
-    fn size_of(&self, slice: &Slice, reader: &mut Reader) -> Result<u32, Error> {
+    fn size_of(&self, slice: &Slice, file: &mut PageFile) -> Result<u32, Error> {
         let mut size = 0;
         for part in self.from.iter().chain(self.deeper_in(slice)) {
             let start = (&part.start).max(&slice.start);
-            size += part.table.blocks_in(start, slice.end.as_ref(), reader)?;
+            size += part.table.blocks_in(start, slice.end.as_ref(), file)?;
         }
         Ok(size)
     }
@@ -485,33 +526,33 @@ impl<'a> Run<'a> {
         parts: &'a [Part],
         start: &'a Bound,
         hasher: &KeyHasher,
-        reader: &mut Reader,
+        file: &mut PageFile,
     ) -> Result<Self, Error> {
         let mut run = Self {
             later: parts.iter(),
             start,
             cursor: None,
         };
-        run.next_table(hasher, reader)?;
+        run.next_table(hasher, file)?;
         Ok(run)
     }
 
-    fn next_table(&mut self, hasher: &KeyHasher, reader: &mut Reader) -> Result<(), Error> {
+    fn next_table(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<(), Error> {
         self.cursor = None;
         while self.cursor.is_none()
             && let Some(part) = self.later.next()
         {
             let start = self.start.max(&part.start);
-            self.cursor = Cursor::open(&part.table, start, hasher, reader)?;
+            self.cursor = Cursor::open(&part.table, start, hasher, file)?;
         }
         Ok(())
     }
 
-    fn advance(&mut self, hasher: &KeyHasher, reader: &mut Reader) -> Result<(), Error> {
+    fn advance(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<(), Error> {
         if let Some(cursor) = &mut self.cursor
-            && !cursor.advance(hasher, reader)?
+            && !cursor.advance(hasher, file)?
         {
-            self.next_table(hasher, reader)?;
+            self.next_table(hasher, file)?;
         }
         Ok(())
     }
@@ -579,7 +620,7 @@ impl Output<'_> {
                 self.building.insert((start, builder))
             }
         };
-        builder.add(&key, cursor.commit_no(), cursor.object())
+        builder.add(&key, cursor.commit_no(), cursor.entry())
     }
 
     fn finish_table(&mut self) -> io::Result<()> {

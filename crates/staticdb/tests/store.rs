@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use staticdb::{Changes, DataType, Error, Store};
+use staticdb::{Changes, DataType, Error, Fill, Options, Store};
+use tokio::io::AsyncReadExt;
 
 /// An empty folder for one test.
 fn folder(name: &str) -> PathBuf {
@@ -124,15 +125,21 @@ async fn a_cut_off_commit_is_ignored_on_a_real_disk() {
 /// Enough data for several sorted tables, with the sizes that programs get.
 #[tokio::test]
 async fn data_can_be_larger_than_a_memory_table() {
-    const SIZE: usize = 16 << 20;
+    const SIZE: usize = 200 << 10;
     let folder = folder("large");
-    let value = |number: u8| -> Vec<u8> {
-        let numbers = (0..SIZE).map(|at| (at / 1000).to_le_bytes()[0] ^ number);
+    // Different in each commit and at each place.
+    let value = |number: u8, medium: usize| -> Vec<u8> {
+        let numbers = (0..SIZE).map(|at| ((at + medium) / 1000).to_le_bytes()[0] ^ number);
         numbers.collect()
     };
     let store = Store::open(&folder).await.unwrap();
     for number in 0..25 {
-        let mut changes = set(&format!("large{number}"), &value(number));
+        let mut changes = Changes::new();
+        for medium in 0..60 {
+            let key = format!("medium{number}-{medium}");
+            let bytes = value(number, medium);
+            changes.set(&key, bytes, DataType::Block).unwrap();
+        }
         for small in 0..1000 {
             let key = format!("small{number}-{small}");
             changes.set(&key, [number; 50], DataType::Block).unwrap();
@@ -145,8 +152,11 @@ async fn data_can_be_larger_than_a_memory_table() {
     // Most of the commits are in sorted tables by now.
     assert!(store.recovery().commits < 20, "{:?}", store.recovery());
     for number in 0..25 {
-        let large = store.get(&format!("large{number}")).await.unwrap().unwrap();
-        assert!(large.bytes[..] == value(number), "large{number}");
+        for medium in 0..60 {
+            let key = format!("medium{number}-{medium}");
+            let object = store.get(&key).await.unwrap().unwrap();
+            assert!(object.bytes[..] == value(number, medium), "{key}");
+        }
         for small in (0..1000).step_by(100) {
             let key = format!("small{number}-{small}");
             let object = store.get(&key).await.unwrap().unwrap();
@@ -154,6 +164,80 @@ async fn data_can_be_larger_than_a_memory_table() {
         }
         assert_eq!(store.get(&format!("missing{number}")).await.unwrap(), None);
     }
+    store.close().await;
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// A file goes into the store and comes out again without ever being in memory completely.
+#[tokio::test]
+async fn files_can_be_streamed() {
+    const SIZE: u64 = 100 << 20;
+    /// Different at every place, so that swapped parts are noticed.
+    fn byte_at(at: u64) -> u8 {
+        (at / 4080 + at % 251).to_le_bytes()[0]
+    }
+    let folder = folder("streams");
+    let mut options = Options::default();
+    options.limit = Some(4 << 30);
+    let store = Store::open_with(&folder, options.clone()).await.unwrap();
+
+    // Only the size of this reader is known, as with a file that is being sent.
+    let mut next = 0;
+    let input = std::iter::from_fn(move || {
+        let part: Vec<u8> = (next..SIZE.min(next + 100_000)).map(byte_at).collect();
+        next += part.len() as u64;
+        (!part.is_empty()).then_some(part)
+    });
+    let (sender, receiver) = tokio::io::duplex(1 << 20);
+    let send = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let mut sender = sender;
+        for part in input {
+            sender.write_all(&part).await.unwrap();
+        }
+    });
+    let value = store.upload(receiver, Some(SIZE)).await.unwrap();
+    send.await.unwrap();
+    assert_eq!(value.size(), SIZE);
+    let mut changes = Changes::new();
+    let video = DataType::label("video/mp4").unwrap();
+    changes.set_uploaded("video", value, video.clone()).unwrap();
+    store.commit(changes).await.unwrap();
+    store.close().await;
+
+    let store = Store::open_with(&folder, options).await.unwrap();
+    let mut stream = store.get_stream("video").await.unwrap().unwrap();
+    assert_eq!((stream.size(), stream.data_type()), (SIZE, &video));
+    let mut buffer = vec![0; 64 << 10];
+    let mut at = 0;
+    loop {
+        let count = stream.read(&mut buffer).await.unwrap();
+        if count == 0 {
+            break;
+        }
+        assert!(
+            (at..)
+                .zip(&buffer[..count])
+                .all(|(at, &byte)| byte == byte_at(at))
+        );
+        at += count as u64;
+    }
+    assert_eq!(at, SIZE);
+    drop(stream);
+
+    let status = store.status();
+    assert_eq!(
+        (status.limit, status.fill, status.large_values),
+        (4 << 30, Fill::Normal, 1)
+    );
+    assert!(
+        (SIZE..SIZE + (3 << 20)).contains(&status.used),
+        "{status:?}"
+    );
+    let mut changes = Changes::new();
+    changes.delete("video").unwrap();
+    store.commit(changes).await.unwrap();
+    assert!(store.status().used < 2 << 20);
     store.close().await;
     std::fs::remove_dir_all(folder).unwrap();
 }

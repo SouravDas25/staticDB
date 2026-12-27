@@ -5,11 +5,11 @@ use std::io;
 
 use super::filter::Filter;
 use super::index::Index;
-use super::{DELETE, Head, NO_START, ObjectHead, PUT, START_SIZE, Table, write_labels};
+use super::{Entry, Head, Kind, NO_START, ObjectHead, START_SIZE, Table, write_labels};
 use crate::disk::WriteError;
 use crate::manifest::TableInfo;
 use crate::object::{CommitNo, DataType};
-use crate::pages::{BLOCK, BLOCK_DATA, OwnerId, Pages, SLOT_BLOCKS, write_block};
+use crate::pages::{BLOCK, BLOCK_DATA, OwnerId, PageFile, Pages, SLOT_BLOCKS, write_block};
 use crate::shard::{Bound, HashedKey, KeyHash};
 use crate::slots::Slots;
 
@@ -22,6 +22,8 @@ const WRITE_SIZE: usize = 4 * SLOT_BLOCKS as usize * BLOCK;
 /// is finished and flushed. If it is dropped before that, its slots are free again.
 pub(crate) struct Builder<'a> {
     pages: &'a Pages,
+    /// Opened when there is something to write.
+    file: Option<PageFile>,
     owner: OwnerId,
     slots: Slots,
     /// How many blocks are written.
@@ -62,6 +64,7 @@ impl<'a> Builder<'a> {
     pub fn new(pages: &'a Pages, first_commit: CommitNo, has_filter: bool) -> Self {
         Self {
             pages,
+            file: None,
             owner: pages.new_owner(),
             slots: pages.slots().none(),
             written: 0,
@@ -81,22 +84,20 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Adds the next object: its data type and its value, or `None` for a deleted key.
-    /// They have to come in order, and each key only once.
+    /// Adds the next object. They have to come in order, and each key only once.
     pub fn add(
         &mut self,
         key: &HashedKey<'_>,
         commit_no: CommitNo,
-        object: Option<(&DataType, &[u8])>,
+        entry: Entry<'_>,
     ) -> io::Result<()> {
         self.start_object(key)?;
-        let value = object.map_or(&[][..], |(_, value)| value);
         let head = ObjectHead {
-            kind: if object.is_some() { PUT } else { DELETE },
-            data_type: object.map_or(0, |(data_type, _)| self.label_number(data_type)),
+            kind: entry.kind,
+            data_type: self.label_number(entry.data_type),
             key_length: key.key.len(),
             commit_no,
-            value_length: value.len(),
+            value_length: entry.bytes.len(),
         };
         let mut bytes = std::mem::take(&mut self.object_head);
         bytes.clear();
@@ -104,10 +105,10 @@ impl<'a> Builder<'a> {
         self.put(&bytes)?;
         self.object_head = bytes;
         self.put(key.key.as_bytes())?;
-        self.put(value)?;
+        self.put(entry.bytes)?;
         self.last_hash = Some(key.hash);
         self.objects += 1;
-        self.deletes += u32::from(object.is_none());
+        self.deletes += u32::from(entry.kind == Kind::Delete);
         if let Some(keys) = &mut self.keys {
             keys.push(key.whole);
         }
@@ -185,7 +186,11 @@ impl<'a> Builder<'a> {
         while self.slots.count() < self.number.div_ceil(SLOT_BLOCKS) {
             self.slots.extend(self.pages.take(TAKEN_SLOTS)?);
         }
-        self.pages.write(&self.slots, self.written, &self.waiting)?;
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(self.pages.open_file()?),
+        };
+        file.write(&self.slots, self.written, &self.waiting)?;
         self.waiting.clear();
         self.written = self.number;
         Ok(())

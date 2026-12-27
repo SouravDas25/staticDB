@@ -1,18 +1,21 @@
-//! The list of a store's sorted tables, and where reading the WAL starts.
+//! The list of a store's sorted tables and large values, and where reading the WAL starts.
 //!
 //! Each group is one complete change of the list. When the file gets long, a new one
-//! with only the current list replaces it.
+//! with only the current list replaces it. The list itself is not kept in memory.
 
+use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 
 use crate::disk::Disk;
 use crate::error::Error;
-use crate::format::{FileKind, Input, Problem};
+use crate::format::{FileKind, Input, Problem, write_ranges};
+use crate::large::LargeInfo;
 use crate::log::{Log, LogId, SaveError};
 use crate::object::CommitNo;
 use crate::pages::{OwnerId, SLOT_BLOCKS};
-use crate::shard::{Bound, KeyHash, ONLY_SHARD, ShardId};
-use crate::slots::SlotRange;
+use crate::shard::{Bound, KeyHash, KeyId, ONLY_SHARD, ShardId};
+use crate::slots::{SlotRange, count_slots};
 use crate::wal::WalStart;
 
 pub(crate) const MANIFEST: &str = "MANIFEST";
@@ -23,6 +26,8 @@ const REMOVE_TABLE: u8 = 2;
 const WAL_START: u8 = 3;
 const SHARD: u8 = 4;
 const TABLE_START: u8 = 5;
+const LARGE_VALUE: u8 = 6;
+const NO_LARGE_VALUE: u8 = 7;
 
 /// What is known about a sorted table without reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +55,8 @@ pub(crate) enum Change {
     WalStart(WalStart),
     /// The last commit of this shard that is in sorted tables.
     Shard(ShardId, CommitNo),
+    /// The large value of this key, or that it no longer has one.
+    LargeValue(KeyId, Option<LargeInfo>),
 }
 
 /// What the manifest says.
@@ -59,14 +66,19 @@ pub(crate) struct Contents {
     pub last_commit: CommitNo,
     /// Those that are not in a level are in order, oldest first.
     pub tables: Vec<TableInfo>,
+    pub large: HashMap<KeyId, LargeInfo>,
 }
 
 impl Contents {
-    const NEW: Self = Self {
-        wal_start: WalStart::FIRST,
-        last_commit: CommitNo(0),
-        tables: Vec::new(),
-    };
+    /// What a new store has.
+    fn new() -> Self {
+        Self {
+            wal_start: WalStart::FIRST,
+            last_commit: CommitNo(0),
+            tables: Vec::new(),
+            large: HashMap::new(),
+        }
+    }
 
     fn apply(&mut self, change: Change) -> Result<(), Problem> {
         match change {
@@ -94,6 +106,12 @@ impl Contents {
             Change::WalStart(start) => self.wal_start = start,
             Change::Shard(ONLY_SHARD, last_commit) => self.last_commit = last_commit,
             Change::Shard(..) => return Err("a shard is unknown"),
+            Change::LargeValue(key, Some(info)) => {
+                self.large.insert(key, info);
+            }
+            Change::LargeValue(key, None) => {
+                self.large.remove(&key);
+            }
         }
         Ok(())
     }
@@ -113,6 +131,9 @@ impl Contents {
         for table in &self.tables {
             write_change(&mut out, &Change::AddTable(table.clone()));
         }
+        for (key, info) in &self.large {
+            write_change(&mut out, &Change::LargeValue(*key, Some(info.clone())));
+        }
         out
     }
 }
@@ -121,7 +142,6 @@ pub(crate) struct Manifest {
     disk: Arc<dyn Disk>,
     store_no: u32,
     log: Log,
-    contents: Contents,
     /// The size from which on a new file is worth it, whatever the list's own size.
     enough: u64,
     /// The size at which the next change starts a new file.
@@ -130,65 +150,83 @@ pub(crate) struct Manifest {
 
 impl Manifest {
     /// Makes the manifest of a store without tables.
-    pub fn create(disk: &dyn Disk, store_no: u32) -> std::io::Result<()> {
-        Log::create(disk, &id(store_no), 1, Some(&Contents::NEW.encode()))?;
+    pub fn create(disk: &dyn Disk, store_no: u32) -> io::Result<()> {
+        Log::create(disk, &id(store_no), 1, Some(&Contents::new().encode()))?;
         Ok(())
     }
 
-    pub fn open(disk: Arc<dyn Disk>, store_no: u32, enough: u64) -> Result<Self, Error> {
-        let mut contents = Contents::NEW;
-        let mut is_empty = true;
-        let (log, _) = Log::open(&*disk, &id(store_no), 1, true, |group| {
-            let mut input = Input(group.entries);
-            while !input.0.is_empty() {
-                contents.apply(read_change(&mut input)?)?;
-            }
-            is_empty = false;
-            Ok(())
-        })?;
-        // The first group is written before the file gets its name.
-        if is_empty {
-            return Err(Error::damaged(MANIFEST, 0, "the first change is damaged"));
-        }
-        Ok(Self {
+    /// Opens the manifest and gives what it says.
+    pub fn open(
+        disk: Arc<dyn Disk>,
+        store_no: u32,
+        enough: u64,
+    ) -> Result<(Self, Contents), Error> {
+        let (log, contents) = read(&*disk, store_no)?;
+        let manifest = Self {
             disk,
             store_no,
             log,
-            limit: limit(&contents, enough),
-            contents,
+            limit: limit(contents.encode().len(), enough),
             enough,
-        })
-    }
-
-    pub const fn contents(&self) -> &Contents {
-        &self.contents
+        };
+        Ok((manifest, contents))
     }
 
     /// Saves these changes together. Afterwards either all of them are saved or none.
-    pub fn change(&mut self, changes: Vec<Change>) -> Result<(), SaveError> {
+    pub fn change(&mut self, changes: &[Change]) -> Result<(), SaveError> {
         // Fails if an earlier flush did. Otherwise a new file would hide that.
         self.log.cut_tail()?;
         if self.log.size() >= self.limit {
-            let contents = self.contents.encode();
-            self.log = Log::create(&*self.disk, &id(self.store_no), 1, Some(&contents))
-                .map_err(|error| self.log.not_replaced(error))?;
-            self.limit = limit(&self.contents, self.enough);
+            self.write_again()?;
         }
-        let mut entries = Vec::new();
-        let mut contents = self.contents.clone();
-        for change in changes {
-            write_change(&mut entries, &change);
-            contents.apply(change).expect("the change fits the list");
-        }
-        self.log.save(|out| out.extend_from_slice(&entries))?;
-        self.contents = contents;
+        self.log.save(|out| {
+            for change in changes {
+                write_change(out, change);
+            }
+        })
+    }
+
+    /// Replaces the file with a new one that has only the current list.
+    fn write_again(&mut self) -> Result<(), SaveError> {
+        let not_saved = |error| match error {
+            Error::Io(error) => SaveError::NotSaved(io::Error::new(error.kind(), error)),
+            error => SaveError::NotSaved(io::Error::other(error)),
+        };
+        let (_, contents) = read(&*self.disk, self.store_no).map_err(not_saved)?;
+        let contents = contents.encode();
+        self.log = Log::create(&*self.disk, &id(self.store_no), 1, Some(&contents))
+            .map_err(|error| self.log.not_replaced(error))?;
+        self.limit = limit(contents.len(), self.enough);
         Ok(())
+    }
+
+    /// How many bytes the file has.
+    pub const fn size(&self) -> u64 {
+        self.log.size()
     }
 
     /// Whether every change is refused until the store is opened again.
     pub const fn is_stopped(&self) -> bool {
         self.log.is_stopped()
     }
+}
+
+fn read(disk: &dyn Disk, store_no: u32) -> Result<(Log, Contents), Error> {
+    let mut contents = Contents::new();
+    let mut is_empty = true;
+    let (log, _) = Log::open(disk, &id(store_no), 1, true, |group| {
+        let mut input = Input(group.entries);
+        while !input.0.is_empty() {
+            contents.apply(read_change(&mut input)?)?;
+        }
+        is_empty = false;
+        Ok(())
+    })?;
+    // The first group is written before the file gets its name.
+    if is_empty {
+        return Err(Error::damaged(MANIFEST, 0, "the first change is damaged"));
+    }
+    Ok((log, contents))
 }
 
 fn id(store_no: u32) -> LogId {
@@ -201,8 +239,8 @@ fn id(store_no: u32) -> LogId {
 }
 
 /// Twice what the list needs, so that writing it again stays rare.
-fn limit(contents: &Contents, enough: u64) -> u64 {
-    enough.max(2 * contents.encode().len() as u64)
+fn limit(list: usize, enough: u64) -> u64 {
+    enough.max(2 * list as u64)
 }
 
 fn write_change(out: &mut Vec<u8>, change: &Change) {
@@ -213,6 +251,8 @@ fn write_change(out: &mut Vec<u8>, change: &Change) {
         Change::WalStart(_) => WAL_START,
         Change::Shard(..) => SHARD,
         Change::TableStart(..) => TABLE_START,
+        Change::LargeValue(_, Some(_)) => LARGE_VALUE,
+        Change::LargeValue(_, None) => NO_LARGE_VALUE,
     };
     out.extend_from_slice(&[kind, 0, 0, 0]);
     out.extend_from_slice(&[0; 4]); // The length is filled in below.
@@ -224,10 +264,7 @@ fn write_change(out: &mut Vec<u8>, change: &Change) {
             }
             out.extend_from_slice(&[table.level, 0]);
             write_bound(out, &table.start);
-            for range in &table.ranges {
-                out.extend_from_slice(&range.first.to_le_bytes());
-                out.extend_from_slice(&range.count.to_le_bytes());
-            }
+            write_ranges(out, &table.ranges);
         }
         Change::RemoveTable(owner) => out.extend_from_slice(&owner.0.to_le_bytes()),
         Change::TableStart(owner, start) => {
@@ -241,6 +278,14 @@ fn write_change(out: &mut Vec<u8>, change: &Change) {
         Change::Shard(shard, last_commit) => {
             out.extend_from_slice(&shard.0.to_le_bytes());
             out.extend_from_slice(&last_commit.0.to_le_bytes());
+        }
+        Change::LargeValue(key, info) => {
+            out.extend_from_slice(&key.0.to_le_bytes());
+            if let Some(info) = info {
+                out.extend_from_slice(&info.owner.0.to_le_bytes());
+                out.extend_from_slice(&info.size.to_le_bytes());
+                write_ranges(out, &info.ranges);
+            }
         }
     }
     let length = u32::try_from(out.len() - start - ENTRY_HEAD).expect("a change is short");
@@ -288,6 +333,16 @@ fn read_change(input: &mut Input<'_>) -> Result<Change, Problem> {
             let owner = OwnerId(input.u64().ok_or(SHORT)?);
             Change::TableStart(owner, read_bound(&mut input)?)
         }
+        (LARGE_VALUE | NO_LARGE_VALUE, [0, 0, 0]) => {
+            let key = KeyId(u128::from_le_bytes(input.array().ok_or(SHORT)?));
+            let mut info = None;
+            if kind == LARGE_VALUE {
+                let owner = OwnerId(input.u64().ok_or(SHORT)?);
+                let size = input.u64().ok_or(SHORT)?;
+                info = Some(LargeInfo::new(owner, size, input.ranges()?)?);
+            }
+            Change::LargeValue(key, info)
+        }
         _ => return Err("a change is of an unknown kind"),
     };
     if !input.0.is_empty() {
@@ -304,19 +359,8 @@ fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
     let deletes = input.u32().ok_or(SHORT)?;
     let [level, reserved] = input.array().ok_or(SHORT)?;
     let start = read_bound(input)?;
-    let mut ranges = Vec::new();
-    let mut slots: u32 = 0;
-    while !input.0.is_empty() {
-        let range = SlotRange {
-            first: input.u32().ok_or(SHORT)?,
-            count: input.u32().ok_or(SHORT)?,
-        };
-        slots = slots
-            .checked_add(range.count)
-            .ok_or("a table has too many slots")?;
-        ranges.push(range);
-    }
-    if blocks == 0 || slots != blocks.div_ceil(SLOT_BLOCKS) {
+    let ranges = input.ranges()?;
+    if blocks == 0 || count_slots(&ranges) != Some(blocks.div_ceil(SLOT_BLOCKS)) {
         return Err("a table has the wrong number of slots");
     }
     if deletes > objects || reserved != 0 {
@@ -337,6 +381,7 @@ fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
 mod tests {
     use super::*;
     use crate::disk::fake::{FakeDisk, Fault, Random};
+    use crate::pages::BLOCK_DATA;
 
     fn table(random: &mut Random) -> TableInfo {
         let ranges: Vec<_> = (0..=random.below(3))
@@ -358,6 +403,14 @@ mod tests {
         }
     }
 
+    fn large(random: &mut Random) -> LargeInfo {
+        let count = 1 + u32::try_from(random.below(50)).unwrap();
+        let first = u32::try_from(random.below(1000)).unwrap();
+        let size = u64::from(count * SLOT_BLOCKS) * BLOCK_DATA as u64;
+        let ranges = vec![SlotRange { first, count }];
+        LargeInfo::new(OwnerId(random.next()), size - 1, ranges).unwrap()
+    }
+
     fn bound(random: &mut Random) -> Bound {
         let key = random.chance(30).then(|| "k".repeat(1 + random.below(20)));
         Bound {
@@ -366,12 +419,11 @@ mod tests {
         }
     }
 
-    fn open(disk: &FakeDisk) -> Result<Manifest, Error> {
+    fn open(disk: &FakeDisk) -> Result<(Manifest, Contents), Error> {
         Manifest::open(Arc::new(disk.clone()), 1, 300)
     }
 
-    fn random_changes(manifest: &Manifest, random: &mut Random) -> Vec<Change> {
-        let contents = manifest.contents();
+    fn random_changes(contents: &Contents, random: &mut Random) -> Vec<Change> {
         let mut changes = vec![
             Change::AddTable(table(random)),
             Change::WalStart(WalStart {
@@ -384,6 +436,10 @@ mod tests {
             let old = &contents.tables[random.below(contents.tables.len())];
             changes.push(Change::RemoveTable(old.owner));
         }
+        let key = KeyId(random.below(10) as u128);
+        let is_large = random.chance(60);
+        let info = is_large.then(|| large(random));
+        changes.push(Change::LargeValue(key, info));
         if let Some(table) = contents.tables.first() {
             let mut start = bound(random);
             start.hash.0 = start.hash.0.saturating_add(table.start.hash.0);
@@ -438,6 +494,24 @@ mod tests {
         assert_eq!(out[..8], [5, 0, 0, 0, 18, 0, 0, 0]);
         assert_eq!((out[8], &out[9..]), (7, &[0; 17][..]));
 
+        let info = LargeInfo {
+            owner: OwnerId(7),
+            size: 100_000,
+            ranges: vec![SlotRange { first: 3, count: 2 }],
+        };
+        let mut out = Vec::new();
+        write_change(&mut out, &Change::LargeValue(KeyId(5), Some(info)));
+        assert_eq!(out[..8], [6, 0, 0, 0, 40, 0, 0, 0]);
+        assert_eq!((out[8], &out[9..24]), (5, &[0; 15][..]));
+        assert_eq!(
+            (out[24], out[32..40].to_vec()),
+            (7, 100_000_u64.to_le_bytes().to_vec())
+        );
+        assert_eq!(out[40..], [3, 0, 0, 0, 2, 0, 0, 0]);
+        let mut out = Vec::new();
+        write_change(&mut out, &Change::LargeValue(KeyId(5), None));
+        assert_eq!((&out[..8], out.len()), (&[7, 0, 0, 0, 16, 0, 0, 0][..], 24));
+
         let mut out = Vec::new();
         write_change(&mut out, &Change::Shard(ShardId(1), CommitNo(9)));
         assert_eq!(out[..8], [4, 0, 0, 0, 16, 0, 0, 0]);
@@ -451,17 +525,16 @@ mod tests {
         let work = |disk: &FakeDisk| -> Option<(Contents, Contents)> {
             Manifest::create(disk, 1).ok()?;
             let mut random = Random(3);
-            let mut manifest = open(disk).ok()?;
+            let (mut manifest, mut now) = open(disk).ok()?;
             for _ in 0..30 {
-                let before = manifest.contents().clone();
-                let changes = random_changes(&manifest, &mut random);
-                let next = after(&before, &changes);
-                if manifest.change(changes).is_err() {
-                    return Some((before, next));
+                let changes = random_changes(&now, &mut random);
+                let next = after(&now, &changes);
+                if manifest.change(&changes).is_err() {
+                    return Some((now, next));
                 }
-                assert_eq!(manifest.contents(), &next);
+                now = next;
             }
-            Some((manifest.contents().clone(), manifest.contents().clone()))
+            Some((now.clone(), now))
         };
         let disk = FakeDisk::new(1);
         work(&disk).unwrap();
@@ -477,7 +550,7 @@ mod tests {
             };
             for seed in 0..20 {
                 let disk = disk.after_power_cut(seed);
-                let found = open(&disk).unwrap().contents().clone();
+                let found = open(&disk).unwrap().1;
                 assert!(found == sure || found == maybe, "step {step}, seed {seed}");
                 outcomes[usize::from(found == maybe)] += 1;
             }
@@ -487,32 +560,32 @@ mod tests {
 
     #[test]
     fn a_failed_change_can_be_tried_again() {
-        for step in 1..=7 {
+        for step in 1..=9 {
             let disk = FakeDisk::new(step);
             Manifest::create(&disk, 1).unwrap();
             let mut random = Random(step);
-            let mut manifest = open(&disk).unwrap();
+            let (mut manifest, mut before) = open(&disk).unwrap();
             while manifest.log.size() < manifest.limit {
-                let changes = random_changes(&manifest, &mut random);
-                manifest.change(changes).unwrap();
+                let changes = random_changes(&before, &mut random);
+                manifest.change(&changes).unwrap();
+                before = after(&before, &changes);
             }
-            // The next one makes a new file first: create, write, flush, rename, flush.
-            let before = manifest.contents().clone();
-            let changes = random_changes(&manifest, &mut random);
+            // The next one makes a new file first. It reads the old one, which writes and
+            // flushes its last change again. Then come create, write, flush, rename, flush.
+            let changes = random_changes(&before, &mut random);
             disk.plan(Fault::Fail(step));
-            let error = manifest.change(changes.clone()).unwrap_err();
-            let is_flush = [3, 5, 7].contains(&step);
+            let error = manifest.change(&changes).unwrap_err();
+            let is_flush = [5, 7, 9].contains(&step);
             assert_eq!(manifest.is_stopped(), is_flush, "step {step}: {error:?}");
-            assert_eq!(manifest.contents(), &before);
-            let again = manifest.change(changes.clone());
+            let again = manifest.change(&changes);
             if is_flush {
                 assert!(matches!(again, Err(SaveError::Stopped)));
             } else {
                 again.unwrap();
                 let expected = after(&before, &changes);
                 for seed in 0..20 {
-                    let manifest = open(&disk.after_power_cut(seed)).unwrap();
-                    assert_eq!(manifest.contents(), &expected);
+                    let (_, contents) = open(&disk.after_power_cut(seed)).unwrap();
+                    assert_eq!(contents, expected);
                 }
             }
         }
@@ -524,13 +597,13 @@ mod tests {
         assert!(matches!(open(&disk), Err(Error::Damaged { .. })));
         Manifest::create(&disk, 1).unwrap();
         let mut random = Random(5);
-        let mut manifest = open(&disk).unwrap();
-        let changes = random_changes(&manifest, &mut random);
-        manifest.change(changes).unwrap();
-        let before = manifest.contents().clone();
+        let (mut manifest, new) = open(&disk).unwrap();
+        let changes = random_changes(&new, &mut random);
+        manifest.change(&changes).unwrap();
+        let before = after(&new, &changes);
         let start = manifest.log.size();
-        let changes = random_changes(&manifest, &mut random);
-        manifest.change(changes).unwrap();
+        let changes = random_changes(&before, &mut random);
+        manifest.change(&changes).unwrap();
 
         let bytes = disk.read(MANIFEST);
         for at in 0..bytes.len() {
@@ -539,9 +612,9 @@ mod tests {
             disk.overwrite(MANIFEST, &bad);
             match open(&disk) {
                 // It looks like a crash. The store notices it if WAL files are missing.
-                Ok(manifest) => {
+                Ok((_, contents)) => {
                     assert!(at as u64 >= start);
-                    assert_eq!(manifest.contents(), &before);
+                    assert_eq!(contents, before);
                 }
                 Err(Error::Damaged { .. }) => assert!((at as u64) < start),
                 Err(error) => panic!("{error}"),
@@ -560,7 +633,7 @@ mod tests {
             level: 1,
             ..table(&mut random)
         };
-        let mut contents = Contents::NEW;
+        let mut contents = Contents::new();
         contents.apply(Change::AddTable(good.clone())).unwrap();
         let same_place = TableInfo {
             owner: OwnerId(1),
@@ -601,6 +674,11 @@ mod tests {
             write_change(&mut out, &Change::AddTable(bad));
             assert!(read_change(&mut Input(&out)).is_err());
         }
+        let mut bad = large(&mut random);
+        bad.size += u64::from(SLOT_BLOCKS) * BLOCK_DATA as u64;
+        let mut out = Vec::new();
+        write_change(&mut out, &Change::LargeValue(KeyId(1), Some(bad)));
+        assert!(read_change(&mut Input(&out)).is_err());
         assert!(read_change(&mut Input(&[9, 0, 0, 0, 0, 0, 0, 0])).is_err());
         assert!(read_change(&mut Input(&[3, 1, 0, 0, 0, 0, 0, 0])).is_err());
     }

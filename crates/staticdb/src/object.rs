@@ -5,7 +5,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::error::Error;
-use crate::format::{CHANGE_HEAD, MAX_CHANGES, MAX_KEY, MAX_LABEL};
+use crate::format::{CHANGE_HEAD, MAX_CHANGES, MAX_KEY, MAX_LABEL, POINTER_HEAD, RANGE};
+use crate::large::Large;
+use crate::pages::{BLOCK_DATA, OwnerId};
 
 /// What the bytes of an object are.
 ///
@@ -66,6 +68,46 @@ pub struct Object {
     pub bytes: Arc<[u8]>,
 }
 
+/// What is saved for a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stored {
+    Small(Object),
+    Large(Pointer),
+}
+
+/// Says which large value belongs to a key. Where it is on the disk is known elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pointer {
+    pub data_type: DataType,
+    pub owner: OwnerId,
+    pub size: u64,
+}
+
+/// A value that is on the disk already, but does not belong to a key yet. Made with
+/// [`Store::upload`](crate::Store::upload), and used with [`Changes::set_uploaded`].
+///
+/// If it is dropped without being committed, its space is free again.
+#[derive(Debug)]
+pub struct Upload(pub(crate) Uploaded);
+
+#[derive(Debug)]
+pub(crate) enum Uploaded {
+    /// It turned out to be small, so it is saved together with its key.
+    Small(Arc<[u8]>),
+    Large(Arc<Large>),
+}
+
+impl Upload {
+    /// How many bytes the value has.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        match &self.0 {
+            Uploaded::Small(bytes) => bytes.len() as u64,
+            Uploaded::Large(large) => large.size(),
+        }
+    }
+}
+
 /// The number of a commit. The first one is 1, and each one is 1 higher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitNo(pub(crate) u64);
@@ -84,10 +126,36 @@ impl CommitNo {
 /// so it is cheap to keep a copy for trying again.
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
-    /// `None` deletes the key.
-    by_key: BTreeMap<String, Option<Object>>,
+    by_key: BTreeMap<String, Change>,
     /// How many bytes the changes take in the WAL.
     size: usize,
+}
+
+/// Values up to this size are saved in sorted tables, next to their key. It is also how
+/// much of a large value is read or written at once: 64 blocks, or nearly 256 KiB.
+pub(crate) const MOST_SMALL: usize = 64 * BLOCK_DATA;
+
+/// What happens to a key.
+#[derive(Debug, Clone)]
+pub(crate) enum Change {
+    Delete,
+    Set(Object),
+    SetLarge(DataType, Arc<Large>),
+}
+
+impl Change {
+    /// What has to be remembered for the key.
+    pub fn stored(&self) -> Option<Stored> {
+        match self {
+            Self::Delete => None,
+            Self::Set(object) => Some(Stored::Small(object.clone())),
+            Self::SetLarge(data_type, large) => Some(Stored::Large(Pointer {
+                data_type: data_type.clone(),
+                owner: large.owner(),
+                size: large.size(),
+            })),
+        }
+    }
 }
 
 impl Changes {
@@ -99,10 +167,14 @@ impl Changes {
 
     /// Adds or replaces a value.
     ///
+    /// Values over 256 KiB are written to the disk on their own before the commit. If they
+    /// do not fit in memory, use [`Store::upload`](crate::Store::upload) instead.
+    ///
     /// # Errors
     ///
     /// Fails if the key is empty or over 65,535 bytes, or if the changes would
-    /// add up to more than 64 MiB. The changes made so far are kept.
+    /// add up to more than 64 MiB without the values over 256 KiB. The changes made so far
+    /// are kept.
     pub fn set(
         &mut self,
         key: &str,
@@ -110,7 +182,24 @@ impl Changes {
         data_type: DataType,
     ) -> Result<(), Error> {
         let bytes = value.into();
-        self.change(key, Some(Object { data_type, bytes }))
+        self.change(key, Change::Set(Object { data_type, bytes }))
+    }
+
+    /// Adds or replaces a value that was uploaded before.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`Changes::set`].
+    pub fn set_uploaded(
+        &mut self,
+        key: &str,
+        value: Upload,
+        data_type: DataType,
+    ) -> Result<(), Error> {
+        match value.0 {
+            Uploaded::Small(bytes) => self.set(key, bytes, data_type),
+            Uploaded::Large(large) => self.change(key, Change::SetLarge(data_type, large)),
+        }
     }
 
     /// Deletes a key. Deleting a key that does not exist is not an error.
@@ -119,7 +208,7 @@ impl Changes {
     ///
     /// The same as for [`Changes::set`].
     pub fn delete(&mut self, key: &str) -> Result<(), Error> {
-        self.change(key, None)
+        self.change(key, Change::Delete)
     }
 
     /// How many keys are changed.
@@ -138,24 +227,61 @@ impl Changes {
         self.size
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, Option<&Object>)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Change)> {
         self.by_key
             .iter()
-            .map(|(key, object)| (key.as_str(), object.as_ref()))
+            .map(|(key, change)| (key.as_str(), change))
     }
 
-    fn change(&mut self, key: &str, object: Option<Object>) -> Result<(), Error> {
+    /// Whether there are values that need room, other than those that are on the disk
+    /// already.
+    pub(crate) fn needs_room(&self) -> bool {
+        let mut changes = self.by_key.values();
+        changes.any(|change| matches!(change, Change::Set(_)))
+    }
+
+    /// Whether there are values that were uploaded before.
+    pub(crate) fn has_uploaded(&self) -> bool {
+        self.uploaded().next().is_some()
+    }
+
+    pub(crate) fn uploaded(&self) -> impl Iterator<Item = &Large> {
+        self.by_key.values().filter_map(|change| match change {
+            Change::SetLarge(_, large) => Some(&**large),
+            _ => None,
+        })
+    }
+
+    /// The values that are too large for sorted tables, but not on the disk yet.
+    pub(crate) fn large(&self, most_small: usize) -> impl Iterator<Item = (&str, &[u8])> {
+        self.by_key
+            .iter()
+            .filter_map(move |(key, change)| match change {
+                Change::Set(object) if object.bytes.len() > most_small => {
+                    Some((key.as_str(), &object.bytes[..]))
+                }
+                _ => None,
+            })
+    }
+
+    /// Puts a value that is on the disk now in the place of one from [`Changes::large`].
+    pub(crate) fn set_large(&mut self, key: &str, large: Arc<Large>) -> Result<(), Error> {
+        let Some(Change::Set(object)) = self.by_key.get(key) else {
+            unreachable!("the changes stay the same meanwhile");
+        };
+        // The slots can be scattered, and then the list of them is long.
+        self.change(key, Change::SetLarge(object.data_type.clone(), large))
+    }
+
+    fn change(&mut self, key: &str, change: Change) -> Result<(), Error> {
         check_key(key)?;
-        let replaced = self
-            .by_key
-            .get(key)
-            .map_or(0, |old| change_size(key, old.as_ref()));
-        let size = self.size - replaced + change_size(key, object.as_ref());
+        let replaced = self.by_key.get(key).map_or(0, |old| change_size(key, old));
+        let size = self.size - replaced + change_size(key, &change);
         if size > MAX_CHANGES {
             return Err(Error::TooLarge("one commit can hold at most 64 MiB"));
         }
         self.size = size;
-        self.by_key.insert(key.to_owned(), object);
+        self.by_key.insert(key.to_owned(), change);
         Ok(())
     }
 }
@@ -170,15 +296,23 @@ pub(crate) fn check_key(key: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn change_size(key: &str, object: Option<&Object>) -> usize {
-    let object = object.map_or(0, |object| {
-        let label = match &object.data_type {
-            DataType::Block => 0,
-            DataType::Label(Label(text)) => text.len(),
-        };
-        label + object.bytes.len()
-    });
-    CHANGE_HEAD + key.len() + object
+fn change_size(key: &str, change: &Change) -> usize {
+    let label = |data_type: &DataType| match data_type {
+        DataType::Block => 0,
+        DataType::Label(Label(text)) => text.len(),
+    };
+    let rest = match change {
+        Change::Delete => 0,
+        // Whatever is over the limit is moved somewhere else before the commit.
+        Change::Set(object) if object.bytes.len() > MOST_SMALL => {
+            label(&object.data_type) + POINTER_HEAD + RANGE
+        }
+        Change::Set(object) => label(&object.data_type) + object.bytes.len(),
+        Change::SetLarge(data_type, large) => {
+            label(data_type) + POINTER_HEAD + RANGE * large.ranges().len()
+        }
+    };
+    CHANGE_HEAD + key.len() + rest
 }
 
 #[cfg(test)]
@@ -210,19 +344,28 @@ mod tests {
     #[test]
     fn a_refused_change_leaves_the_others_alone() {
         let mut changes = Changes::new();
-        let most = MAX_CHANGES - CHANGE_HEAD - 1;
-        changes.set("a", vec![1; most], DataType::Block).unwrap();
+        let value: Arc<[u8]> = vec![1; MOST_SMALL].into();
+        let mut count = 0;
+        while MAX_CHANGES - changes.size() >= CHANGE_HEAD + 3 + MOST_SMALL {
+            let key = format!("{count:03}");
+            changes.set(&key, value.clone(), DataType::Block).unwrap();
+            count += 1;
+        }
+        let rest = MAX_CHANGES - changes.size() - CHANGE_HEAD - 1;
+        changes.set("a", vec![1; rest], DataType::Block).unwrap();
         assert_eq!(changes.size(), MAX_CHANGES);
         assert!(matches!(changes.delete("b"), Err(Error::TooLarge(_))));
         assert!(matches!(
-            changes.set("a", vec![1; most + 1], DataType::Block),
+            changes.set("a", vec![1; rest + 1], DataType::Block),
             Err(Error::TooLarge(_))
         ));
-        assert_eq!((changes.len(), changes.size()), (1, MAX_CHANGES));
+        assert_eq!((changes.len(), changes.size()), (count + 1, MAX_CHANGES));
 
-        // Replacing the large value makes room again.
+        // Replacing a value with a smaller one makes room again.
         changes.set("a", *b"small", DataType::Block).unwrap();
         changes.delete("b").unwrap();
-        assert_eq!(changes.size(), 2 * (CHANGE_HEAD + 1) + 5);
+        // A large one takes little room, because only its place is saved here.
+        let large = vec![1; 2 * MAX_CHANGES];
+        changes.set("c", large, DataType::Block).unwrap();
     }
 }

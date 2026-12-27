@@ -1,3 +1,6 @@
+mod space;
+mod streams;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -6,6 +9,7 @@ use super::*;
 use crate::compaction::Limits;
 use crate::disk::fake::{FakeDisk, Fault, Random};
 use crate::object::DataType;
+use crate::space::Reserve;
 
 /// Memory tables are full after a few commits, and not all heads fit in memory.
 const SMALL: Settings = Settings {
@@ -21,28 +25,52 @@ const SMALL: Settings = Settings {
         new_together: 200,
         step: 100,
     },
+    most_small: 10 * 4080,
+    reserve: Reserve {
+        logs: 0,
+        merging: 0,
+        smallest_limit: 0,
+    },
 };
 
 fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<CommitNo, Error>>) {
+    let changes = set(key, value);
+    let (reply, result) = oneshot::channel();
+    (Job::Commit(changes, reply), result)
+}
+
+/// Only the changes of a job.
+fn set(key: &str, value: Vec<u8>) -> Changes {
     let mut changes = Changes::new();
     changes.set(key, value, DataType::Block).unwrap();
-    let (reply, result) = oneshot::channel();
-    (Job { changes, reply }, result)
+    changes
 }
 
 fn open(disk: &FakeDisk, settings: Settings) -> (store::Store, Recovery) {
-    store::Store::open(Arc::new(disk.clone()), settings).unwrap()
+    store::Store::open(Arc::new(disk.clone()), settings, None).unwrap()
 }
 
 fn start(disk: &FakeDisk, settings: Settings) -> impl Future<Output = Result<Store, Error>> {
     let disk = disk.clone();
-    Store::start(move || Ok(disk), settings)
+    Store::start(move || Ok(disk), settings, Options::default())
 }
 
 /// Opens a store with small tables on the real disk.
 fn open_folder(folder: impl Into<PathBuf>) -> impl Future<Output = Result<Store, Error>> {
     let folder = folder.into();
-    Store::start(move || RealDisk::new(&folder), SMALL)
+    Store::start(move || RealDisk::new(&folder), SMALL, Options::default())
+}
+
+/// Waits until this is true. It fails if that takes too long.
+async fn wait_for(what: &str, is_true: impl Fn() -> bool) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if is_true() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("this never happened: {what}");
 }
 
 /// A folder that does not exist yet.
@@ -57,16 +85,15 @@ fn temporary_folder(name: &str) -> PathBuf {
 /// Runs the writer with these jobs already waiting, and gives the number of flushes.
 fn save(disk: &FakeDisk, jobs: impl IntoIterator<Item = Job>) -> u64 {
     let (mut store, _) = open(disk, Settings::NORMAL);
-    let merger = start_merger(store.shared()).unwrap();
-    let saver = start_saver(store.shared(), merger.signal.clone()).unwrap();
+    let background = Background::start(store.shared()).unwrap();
     let before = disk.flushes();
     let (sender, receiver) = mpsc::channel(QUEUE);
     for job in jobs {
         assert!(sender.try_send(job).is_ok());
     }
     drop(sender);
-    run(&mut store, &saver.signal, receiver);
-    drop((saver, merger));
+    run(&mut store, &background, &Counters::default(), receiver);
+    drop(background);
     disk.flushes() - before
 }
 
@@ -92,8 +119,17 @@ fn waiting_commits_share_one_flush() {
 fn groups_stay_under_their_limit() {
     let disk = FakeDisk::new(1);
     // Two of these fit in 64 MiB, but not three.
+    let value: Arc<[u8]> = vec![1; 200 << 10].into();
     let (jobs, results): (Vec<_>, Vec<_>) = (0..5)
-        .map(|i| job(&format!("key{i}"), vec![1; 30 << 20]))
+        .map(|i| {
+            let mut changes = Changes::new();
+            for number in 0..150 {
+                let key = format!("key{i}-{number}");
+                changes.set(&key, value.clone(), DataType::Block).unwrap();
+            }
+            let (reply, result) = oneshot::channel();
+            (Job::Commit(changes, reply), result)
+        })
         .unzip();
     // Three groups. They still fit in one memory table.
     assert_eq!(save(&disk, jobs), 3);
@@ -134,14 +170,13 @@ fn a_caller_can_stop_waiting() {
 async fn a_stopped_store_can_still_be_read() {
     let disk = FakeDisk::new(1);
     let store = start(&disk, Settings::NORMAL).await.unwrap();
-    let (a, _) = job("a", vec![1]);
-    let (b, _) = job("b", vec![2]);
-    store.commit(a.changes).await.unwrap();
+    let b = set("b", vec![2]);
+    store.commit(set("a", vec![1])).await.unwrap();
 
     disk.plan(Fault::Fail(2));
-    let unknown = store.commit(b.changes.clone()).await;
+    let unknown = store.commit(b.clone()).await;
     assert!(matches!(unknown, Err(Error::ResultUnknown(_))));
-    let refused = store.commit(b.changes).await;
+    let refused = store.commit(b).await;
     assert!(matches!(refused, Err(Error::Unavailable)));
     assert_eq!(store.get("a").await.unwrap().unwrap().bytes[..], [1]);
     assert_eq!(store.get("b").await.unwrap(), None);
@@ -216,10 +251,7 @@ async fn many_tasks_share_a_store_with_many_tables() {
 async fn commits_work_again_after_the_disk_does() {
     let disk = FakeDisk::new(1);
     let store = start(&disk, SMALL).await.unwrap();
-    let commit = |number: u32| {
-        let (job, _) = job(&format!("key{number}"), vec![1; 30_000]);
-        store.commit(job.changes)
-    };
+    let commit = |number: u32| store.commit(set(&format!("key{number}"), vec![1; 30_000]));
     let mut number = 0;
     let mut refused = 0;
     while refused < 3 {
@@ -260,8 +292,10 @@ async fn a_broken_disk_refuses_commits() {
         let mut saved = 0;
         let mut errors = 0;
         while errors < 3 {
-            let (job, _) = job(&format!("key{saved}"), vec![1; 30_000]);
-            match store.commit(job.changes).await {
+            match store
+                .commit(set(&format!("key{saved}"), vec![1; 30_000]))
+                .await
+            {
                 Ok(_) => saved += 1,
                 Err(_) => errors += 1,
             }

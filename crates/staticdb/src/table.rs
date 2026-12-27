@@ -17,8 +17,8 @@ use std::sync::{Arc, RwLock};
 use crate::error::Error;
 use crate::format::{Input, MAX_KEY, Problem};
 use crate::manifest::TableInfo;
-use crate::object::{CommitNo, DataType, Object};
-use crate::pages::{BLOCK_DATA, OwnerId, PAGES, Reader};
+use crate::object::{CommitNo, DataType, Object, Pointer, Stored};
+use crate::pages::{BLOCK_DATA, OwnerId, PAGES, PageFile};
 use crate::shard::{Bound, HashedKey};
 use crate::slots::Slots;
 
@@ -36,8 +36,17 @@ const NO_START: [u8; START_SIZE] = [0xFF; START_SIZE];
 /// How many bytes of objects fit in a block.
 const PIECE: usize = BLOCK_DATA - START_SIZE;
 
-const PUT: u64 = 1;
-const DELETE: u64 = 2;
+/// What an object is. The numbers are part of the format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Put = 1,
+    Delete = 2,
+    /// The value is only the place of the real one.
+    PutLarge = 3,
+}
+
+/// How long the place of a large value is: its owner number and its size.
+const POINTER: usize = 16;
 
 const DAMAGED_OBJECT: Problem = "an object is damaged";
 
@@ -68,11 +77,59 @@ struct Head {
     filter: Filter,
 }
 
-/// What a table says about a key. The object is `None` if the key was deleted.
+/// What a table says about a key. It is `None` if the key was deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Found {
     pub commit_no: CommitNo,
-    pub object: Option<Object>,
+    pub stored: Option<Stored>,
+}
+
+/// What a table holds for a key, as it is on the disk.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Entry<'a> {
+    pub kind: Kind,
+    pub data_type: &'a DataType,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> Entry<'a> {
+    /// `place` is where the place of a large value is written to.
+    pub fn new(stored: Option<&'a Stored>, place: &'a mut [u8; POINTER]) -> Self {
+        let (kind, data_type, bytes) = match stored {
+            None => (Kind::Delete, &DataType::Block, &[][..]),
+            Some(Stored::Small(object)) => (Kind::Put, &object.data_type, &object.bytes[..]),
+            Some(Stored::Large(pointer)) => {
+                place[..8].copy_from_slice(&pointer.owner.0.to_le_bytes());
+                place[8..].copy_from_slice(&pointer.size.to_le_bytes());
+                (Kind::PutLarge, &pointer.data_type, &place[..])
+            }
+        };
+        Self {
+            kind,
+            data_type,
+            bytes,
+        }
+    }
+
+    pub fn stored(&self) -> Option<Stored> {
+        let data_type = self.data_type.clone();
+        match self.kind {
+            Kind::Delete => None,
+            Kind::Put => Some(Stored::Small(Object {
+                data_type,
+                bytes: self.bytes.into(),
+            })),
+            Kind::PutLarge => {
+                let mut input = Input(self.bytes);
+                let mut number = || input.u64().expect("the length was checked");
+                Some(Stored::Large(Pointer {
+                    data_type,
+                    owner: OwnerId(number()),
+                    size: number(),
+                }))
+            }
+        }
+    }
 }
 
 impl Table {
@@ -125,8 +182,8 @@ impl Table {
     }
 
     /// The lowest commit number in the table.
-    pub fn first_commit(self: &Arc<Self>, reader: &mut Reader) -> Result<CommitNo, Error> {
-        Ok(self.head(reader)?.first_commit)
+    pub fn first_commit(self: &Arc<Self>, file: &mut PageFile) -> Result<CommitNo, Error> {
+        Ok(self.head(file)?.first_commit)
     }
 
     /// About how many blocks there are between these places.
@@ -134,9 +191,9 @@ impl Table {
         self: &Arc<Self>,
         start: &Bound,
         end: Option<&Bound>,
-        reader: &mut Reader,
+        file: &mut PageFile,
     ) -> Result<u32, Error> {
-        let head = self.head(reader)?;
+        let head = self.head(file)?;
         let block = |bound: &Bound| {
             let key = bound.key.as_deref().unwrap_or_default();
             head.index.find(bound.hash, key).unwrap_or(0)
@@ -147,11 +204,11 @@ impl Table {
 
     /// The head for something else than a lookup. It is not kept in memory, because tables
     /// that are read from front to back are often removed right after.
-    fn head(self: &Arc<Self>, reader: &mut Reader) -> Result<Arc<Head>, Error> {
+    fn head(self: &Arc<Self>, file: &mut PageFile) -> Result<Arc<Head>, Error> {
         if let Some(head) = heads::loaded(self) {
             return Ok(head);
         }
-        let head = Head::read(self, reader);
+        let head = Head::read(self, file);
         head.map(Arc::new)
             .inspect_err(|error| self.mark_damaged(error))
     }
@@ -168,16 +225,16 @@ impl Table {
         self: &Arc<Self>,
         key: &HashedKey<'_>,
         heads: &Heads,
-        reader: &mut Reader,
+        file: &mut PageFile,
     ) -> Result<Option<Found>, Error> {
-        let head = heads.get(self, reader)?;
+        let head = heads.get(self, file)?;
         if !head.filter.may_contain(key.whole) {
             return Ok(None);
         }
         let Some(block) = head.index.find(key.hash, key.key) else {
             return Ok(None);
         };
-        Objects::from_block(Arc::clone(self), head, reader, block, 1)?.find(key.key, reader)
+        Objects::from_block(Arc::clone(self), head, file, block, 1)?.find(key.key, file)
     }
 
     /// Whether the part of the table that is in memory already rules this key out.
@@ -210,11 +267,11 @@ impl Head {
         out
     }
 
-    fn read(table: &Table, reader: &mut Reader) -> Result<Self, Error> {
+    fn read(table: &Table, file: &mut PageFile) -> Result<Self, Error> {
         let ranges = table.slots.ranges();
         let last = table.blocks - 1;
         let mut footer = Vec::new();
-        reader.read(table.owner, ranges, last, 1, |data| {
+        file.read(table.owner, ranges, last, 1, |data| {
             footer.extend_from_slice(&data[..Self::FOOTER]);
         })?;
         let mut input = Input(&footer);
@@ -237,7 +294,7 @@ impl Head {
 
         let mut bytes = Vec::with_capacity(size.next_multiple_of(BLOCK_DATA));
         let count = last - object_blocks;
-        reader.read(table.owner, ranges, object_blocks, count, |data| {
+        file.read(table.owner, ranges, object_blocks, count, |data| {
             bytes.extend_from_slice(data);
         })?;
         let mut input = Input(&bytes);
@@ -315,7 +372,7 @@ struct Objects {
 
 /// The numbers in front of an object.
 struct ObjectHead {
-    kind: u64,
+    kind: Kind,
     /// 0 is `block`, 1 the first label of the table.
     data_type: usize,
     key_length: usize,
@@ -326,10 +383,10 @@ struct ObjectHead {
 impl ObjectHead {
     fn write(&self, out: &mut Vec<u8>, first_commit: CommitNo) {
         use crate::format::write_short;
-        write_short(out, (self.data_type as u64) << 2 | self.kind);
+        write_short(out, (self.data_type as u64) << 2 | self.kind as u64);
         write_short(out, self.key_length as u64);
         write_short(out, self.commit_no.0 - first_commit.0);
-        if self.kind == PUT {
+        if self.kind == Kind::Put {
             write_short(out, self.value_length as u64);
         }
     }
@@ -339,13 +396,16 @@ impl ObjectHead {
         let first = input.short()?;
         let key_length = input.short()?;
         let commit_no = head.first_commit.0.checked_add(input.short()?);
-        let kind = first & 3;
-        let value_length = if kind == PUT { input.short()? } else { 0 };
+        let (kind, value_length) = match first & 3 {
+            1 => (Kind::Put, input.short()?),
+            2 => (Kind::Delete, 0),
+            3 => (Kind::PutLarge, POINTER as u64),
+            _ => return Some(Err(DAMAGED_OBJECT)),
+        };
         let data_type = usize::try_from(first >> 2).unwrap_or(usize::MAX);
         let is_good = match kind {
-            PUT => data_type <= head.labels.len() && value_length <= head.objects_size,
-            DELETE => data_type == 0,
-            _ => false,
+            Kind::Delete => data_type == 0,
+            _ => data_type <= head.labels.len() && value_length <= head.objects_size,
         };
         let (true, Some(commit_no), 1..) = (is_good, commit_no, key_length) else {
             return Some(Err(DAMAGED_OBJECT));
@@ -368,7 +428,7 @@ impl Objects {
     fn from_block(
         table: Arc<Table>,
         head: Arc<Head>,
-        reader: &mut Reader,
+        file: &mut PageFile,
         block: u32,
         ahead: u32,
     ) -> Result<Self, Error> {
@@ -381,7 +441,7 @@ impl Objects {
             bytes: Vec::new(),
             at: 0,
         };
-        let start = u16::from_le_bytes(objects.load(reader, 1)?);
+        let start = u16::from_le_bytes(objects.load(file, 1)?);
         objects.at = start.into();
         if objects.at >= objects.bytes.len() {
             return Err(objects.table.damaged(block, "no object starts in a block"));
@@ -390,7 +450,7 @@ impl Objects {
     }
 
     /// Loads at least this many blocks more, and gives the start of the first one.
-    fn load(&mut self, reader: &mut Reader, count: u32) -> Result<[u8; START_SIZE], Error> {
+    fn load(&mut self, file: &mut PageFile, count: u32) -> Result<[u8; START_SIZE], Error> {
         let left = self.head.object_blocks - self.next_block;
         if count > left {
             return Err(self.damaged(DAMAGED_OBJECT));
@@ -399,7 +459,7 @@ impl Objects {
         let mut start = None;
         let ranges = self.table.slots.ranges();
         self.bytes.reserve(count as usize * PIECE);
-        reader.read(self.table.owner, ranges, self.next_block, count, |data| {
+        file.read(self.table.owner, ranges, self.next_block, count, |data| {
             let (place, objects) = data.split_at(START_SIZE);
             start = start.or_else(|| place.try_into().ok());
             self.bytes.extend_from_slice(objects);
@@ -415,11 +475,11 @@ impl Objects {
     }
 
     /// Makes sure that this many bytes after `at` are loaded.
-    fn need(&mut self, reader: &mut Reader, count: usize) -> Result<(), Error> {
+    fn need(&mut self, file: &mut PageFile, count: usize) -> Result<(), Error> {
         let missing = (self.at + count).saturating_sub(self.bytes.len());
         if missing > 0 {
             let blocks = u32::try_from(missing.div_ceil(PIECE)).unwrap_or(u32::MAX);
-            self.load(reader, blocks)?;
+            self.load(file, blocks)?;
             if self.at + count > self.bytes.len() {
                 return Err(self.damaged(DAMAGED_OBJECT));
             }
@@ -428,7 +488,7 @@ impl Objects {
     }
 
     /// Reads the numbers in front of the next object, and moves on to its key.
-    fn next_head(&mut self, reader: &mut Reader) -> Result<ObjectHead, Error> {
+    fn next_head(&mut self, file: &mut PageFile) -> Result<ObjectHead, Error> {
         loop {
             // The object before can be longer than what is loaded.
             if let Some(bytes) = self.bytes.get(self.at..) {
@@ -439,34 +499,35 @@ impl Objects {
                     return Ok(next);
                 }
             }
-            self.load(reader, 1)?;
+            self.load(file, 1)?;
         }
     }
 
-    fn data_type(&self, head: &ObjectHead) -> &DataType {
-        match head.data_type.checked_sub(1) {
-            None => &DataType::Block,
-            Some(label) => &self.head.labels[label],
+    /// What this object holds. `start` is where its value starts.
+    fn entry(&self, head: &ObjectHead, start: usize) -> Entry<'_> {
+        Entry {
+            kind: head.kind,
+            data_type: match head.data_type.checked_sub(1) {
+                None => &DataType::Block,
+                Some(label) => &self.head.labels[label],
+            },
+            bytes: &self.bytes[start..start + head.value_length],
         }
     }
 
     /// Looks for a key among the objects that start in the first block.
-    fn find(mut self, key: &str, reader: &mut Reader) -> Result<Option<Found>, Error> {
+    fn find(mut self, key: &str, file: &mut PageFile) -> Result<Option<Found>, Error> {
         let end = self.bytes.len();
         while self.at < end {
-            let next = self.next_head(reader)?;
+            let next = self.next_head(file)?;
             if next.key_length == key.len() {
-                self.need(reader, key.len())?;
+                self.need(file, key.len())?;
                 if self.bytes[self.at..self.at + key.len()] == *key.as_bytes() {
                     self.at += key.len();
-                    self.need(reader, next.value_length)?;
-                    let bytes = &self.bytes[self.at..self.at + next.value_length];
+                    self.need(file, next.value_length)?;
                     return Ok(Some(Found {
                         commit_no: next.commit_no,
-                        object: (next.kind == PUT).then(|| Object {
-                            data_type: self.data_type(&next).clone(),
-                            bytes: bytes.into(),
-                        }),
+                        stored: self.entry(&next, self.at).stored(),
                     }));
                 }
             }

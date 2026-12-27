@@ -7,6 +7,7 @@ mod compaction;
 mod disk;
 mod error;
 mod format;
+mod large;
 mod levels;
 mod log;
 mod manifest;
@@ -15,15 +16,19 @@ mod object;
 mod pages;
 mod shard;
 mod slots;
+mod space;
 mod store;
+mod stream;
 mod table;
 mod wal;
 mod worker;
 
 pub use error::Error;
-pub use object::{Changes, CommitNo, DataType, Label, Object};
+pub use object::{Changes, CommitNo, DataType, Label, Object, Upload};
+pub use space::Fill;
+pub use stream::ValueStream;
 pub use wal::Recovery;
-pub use worker::Store;
+pub use worker::{Options, Status, Store};
 
 /// The version of this library.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

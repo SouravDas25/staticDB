@@ -3,10 +3,10 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use super::{ObjectHead, Objects, PIECE, PUT, Table};
+use super::{Entry, ObjectHead, Objects, PIECE, Table};
 use crate::error::Error;
-use crate::object::{CommitNo, DataType};
-use crate::pages::Reader;
+use crate::object::CommitNo;
+use crate::pages::PageFile;
 use crate::shard::{Bound, HashedKey, KeyHash, KeyHasher};
 
 /// How many blocks are read at once: 256 KiB.
@@ -32,9 +32,9 @@ impl Cursor {
         table: &Arc<Table>,
         start: &Bound,
         hasher: &KeyHasher,
-        reader: &mut Reader,
+        file: &mut PageFile,
     ) -> Result<Option<Self>, Error> {
-        let result = Self::try_open(table, start, hasher, reader);
+        let result = Self::try_open(table, start, hasher, file);
         result.inspect_err(|error| table.mark_damaged(error))
     }
 
@@ -42,20 +42,20 @@ impl Cursor {
         table: &Arc<Table>,
         start: &Bound,
         hasher: &KeyHasher,
-        reader: &mut Reader,
+        file: &mut PageFile,
     ) -> Result<Option<Self>, Error> {
-        let head = table.head(reader)?;
+        let head = table.head(file)?;
         let key = start.key.as_deref().unwrap_or_default();
         // If this is before all of them, the first object is the first one that counts.
         let block = head.index.find(start.hash, key).unwrap_or(0);
-        let mut objects = Objects::from_block(Arc::clone(table), head, reader, block, AHEAD)?;
-        let mut next = Self::read(&mut objects, hasher, reader)?;
+        let mut objects = Objects::from_block(Arc::clone(table), head, file, block, AHEAD)?;
+        let mut next = Self::read(&mut objects, hasher, file)?;
         while let Some(now) = &next {
             if start.is_before(now.hash, key_of(&objects, now)) {
                 break;
             }
             objects.at += now.head.key_length + now.head.value_length;
-            next = Self::read(&mut objects, hasher, reader)?;
+            next = Self::read(&mut objects, hasher, file)?;
         }
         Ok(next.map(|now| Self { objects, now }))
     }
@@ -64,7 +64,7 @@ impl Cursor {
     fn read(
         objects: &mut Objects,
         hasher: &KeyHasher,
-        reader: &mut Reader,
+        file: &mut PageFile,
     ) -> Result<Option<Now>, Error> {
         let used = objects.at.min(objects.bytes.len()) / PIECE;
         if used * PIECE >= KEPT {
@@ -76,8 +76,8 @@ impl Cursor {
         if position == objects.head.objects_size {
             return Ok(None);
         }
-        let head = objects.next_head(reader)?;
-        objects.need(reader, head.key_length + head.value_length)?;
+        let head = objects.next_head(file)?;
+        objects.need(file, head.key_length + head.value_length)?;
         let key = &objects.bytes[objects.at..objects.at + head.key_length];
         let key = str::from_utf8(key).map_err(|_| objects.damaged("a key is not UTF-8"))?;
         let HashedKey { hash, whole, .. } = hasher.with_hashes(key);
@@ -85,14 +85,14 @@ impl Cursor {
     }
 
     /// Moves on to the next object. Gives `false` at the end of the table.
-    pub fn advance(&mut self, hasher: &KeyHasher, reader: &mut Reader) -> Result<bool, Error> {
-        let result = self.try_advance(hasher, reader);
+    pub fn advance(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<bool, Error> {
+        let result = self.try_advance(hasher, file);
         result.inspect_err(|error| self.objects.table.mark_damaged(error))
     }
 
-    fn try_advance(&mut self, hasher: &KeyHasher, reader: &mut Reader) -> Result<bool, Error> {
+    fn try_advance(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<bool, Error> {
         self.objects.at += self.now.head.key_length + self.now.head.value_length;
-        let Some(next) = Self::read(&mut self.objects, hasher, reader)? else {
+        let Some(next) = Self::read(&mut self.objects, hasher, file)? else {
             return Ok(false);
         };
         self.now = next;
@@ -124,12 +124,9 @@ impl Cursor {
         self.now.head.commit_no
     }
 
-    /// The data type and the value, or `None` if the key was deleted.
-    pub fn object(&self) -> Option<(&DataType, &[u8])> {
-        let head = &self.now.head;
-        let start = self.objects.at + head.key_length;
-        let bytes = &self.objects.bytes[start..start + head.value_length];
-        (head.kind == PUT).then(|| (self.objects.data_type(head), bytes))
+    pub fn entry(&self) -> Entry<'_> {
+        let start = self.objects.at + self.now.head.key_length;
+        self.objects.entry(&self.now.head, start)
     }
 }
 

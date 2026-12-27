@@ -6,6 +6,7 @@
 use std::hash::Hasher;
 
 use siphasher::sip::SipHasher24;
+use siphasher::sip128;
 
 /// The number of a shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,10 @@ pub(crate) const ONLY_SHARD: ShardId = ShardId(1);
 /// The hash of a key. Shards are ranges of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct KeyHash(pub u64);
+
+/// Stands for one key. With 128 bits and a secret, no two keys ever have the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct KeyId(pub u128);
 
 /// Hashes keys with the database's own secret, so that nobody can choose keys that
 /// all land on one shard.
@@ -46,6 +51,12 @@ impl KeyHasher {
                 self.hash_text(key)
             },
         }
+    }
+
+    /// The id of the whole key.
+    pub fn id(&self, key: &str) -> KeyId {
+        let hasher = sip128::SipHasher24::new_with_key(&self.secret);
+        KeyId(hasher.hash(key.as_bytes()).into())
     }
 
     fn hash_text(&self, text: &str) -> u64 {
@@ -153,5 +164,13 @@ mod tests {
         assert_ne!(key.whole, hasher.with_hashes("{user1}b").whole);
         let key = hasher.with_hashes("user1");
         assert_eq!(key.hash, KeyHash(key.whole));
+
+        // The same for the longer version.
+        let expected = [
+            0xa3, 0x81, 0x7f, 0x04, 0xba, 0x25, 0xa8, 0xe6, 0x6d, 0xf6, 0x72, 0x14, 0xc7, 0x55,
+            0x02, 0x93,
+        ];
+        assert_eq!(hasher.id("").0.to_le_bytes(), expected);
+        assert_ne!(hasher.id("{user1}a"), hasher.id("{user1}b"));
     }
 }

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use super::{Head, Table};
 use crate::error::Error;
-use crate::pages::Reader;
+use crate::pages::PageFile;
 
 pub(crate) struct Heads {
     /// The most bytes of memory they can take together.
@@ -33,13 +33,13 @@ impl Heads {
     }
 
     /// The head of this table, from memory or from the disk.
-    pub(super) fn get(&self, table: &Arc<Table>, reader: &mut Reader) -> Result<Arc<Head>, Error> {
+    pub(super) fn get(&self, table: &Arc<Table>, file: &mut PageFile) -> Result<Arc<Head>, Error> {
         let now = self.clock.load(Ordering::Relaxed);
         table.last_used.store(now, Ordering::Relaxed);
         if let Some(head) = loaded(table) {
             return Ok(head);
         }
-        let head = Arc::new(Head::read(table, reader)?);
+        let head = Arc::new(Head::read(table, file)?);
         self.keep(table, &head);
         Ok(head)
     }

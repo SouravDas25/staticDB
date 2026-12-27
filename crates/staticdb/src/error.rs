@@ -15,6 +15,8 @@ pub enum Error {
     Invalid(&'static str),
     /// The key or commit is over its limit.
     TooLarge(&'static str),
+    /// The stream that a value should come from could not be read. Nothing changed.
+    Input(Arc<io::Error>),
     /// Writing failed and nothing changed. It is safe to try again.
     NotSaved(Arc<io::Error>),
     /// The commit may or may not have been saved. The store refuses new commits
@@ -22,6 +24,8 @@ pub enum Error {
     ResultUnknown(Arc<io::Error>),
     /// The store has stopped accepting commits. Reads still work.
     Unavailable,
+    /// The store has no room for more values. Nothing changed. Deleting makes room.
+    StoreFull,
     /// Another program, or another part of this one, has the store open.
     Locked,
     /// A file does not contain what was written to it.
@@ -57,6 +61,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(problem) | Self::TooLarge(problem) => f.write_str(problem),
+            Self::Input(error) => write!(f, "the value could not be read: {error}"),
             Self::NotSaved(error) => write!(f, "nothing was saved: {error}"),
             Self::ResultUnknown(error) => {
                 write!(f, "the commit may or may not have been saved: {error}")
@@ -64,6 +69,7 @@ impl fmt::Display for Error {
             Self::Unavailable => {
                 f.write_str("the store has stopped accepting commits and must be opened again")
             }
+            Self::StoreFull => f.write_str("the store is full"),
             Self::Locked => f.write_str("the store is already open"),
             Self::Damaged {
                 file,
@@ -78,7 +84,10 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotSaved(error) | Self::ResultUnknown(error) | Self::Io(error) => Some(error),
+            Self::Input(error)
+            | Self::NotSaved(error)
+            | Self::ResultUnknown(error)
+            | Self::Io(error) => Some(error),
             _ => None,
         }
     }

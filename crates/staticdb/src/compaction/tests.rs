@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::disk::fake::{FakeDisk, Random};
-use crate::object::DataType;
+use crate::object::{DataType, Stored};
 use crate::pages::PAGES;
 use crate::shard::{HashedKey, KeyHash};
-use crate::table::Heads;
+use crate::table::{Entry, Heads};
 
 const SMALL: Limits = Limits {
     new_tables: 3,
@@ -38,7 +38,7 @@ impl Bench {
         let disk = FakeDisk::new(1);
         Pages::create(&disk, 1).unwrap();
         Self {
-            pages: Pages::open(&disk, 1, 16).unwrap(),
+            pages: Pages::open(Arc::new(disk.clone()), 1, 16).unwrap(),
             disk,
             hasher: KeyHasher::new([3; 16]),
             limits,
@@ -62,9 +62,13 @@ impl Bench {
         }
         let mut builder = Builder::new(&self.pages, first, true);
         for ((_, key), (commit_no, value)) in &sorted {
-            let object = value.as_deref().map(|value| (&DataType::Block, value));
+            let entry = Entry {
+                kind: value.as_ref().map_or(Kind::Delete, |_| Kind::Put),
+                data_type: &DataType::Block,
+                bytes: value.as_deref().unwrap_or_default(),
+            };
             let key = self.hasher.with_hashes(key);
-            builder.add(&key, *commit_no, object).unwrap();
+            builder.add(&key, *commit_no, entry).unwrap();
         }
         let table = vec![builder.finish().unwrap()];
         let table = Unflushed::flush(table, &self.pages).unwrap().remove(0);
@@ -75,16 +79,21 @@ impl Bench {
     }
 
     fn pick(&self, everything: bool) -> Option<Step> {
-        pick(&self.tables, &self.limits, everything)
+        let goal = if everything {
+            Goal::Everything
+        } else {
+            Goal::Normal
+        };
+        pick(&self.tables, &self.limits, goal)
     }
 
     fn run(&self, step: &Step) -> Result<Vec<Part>, Failure> {
-        let mut readers: Vec<_> = (0..self.threads)
-            .map(|_| Reader::open(&self.disk).unwrap())
+        let mut files: Vec<_> = (0..self.threads)
+            .map(|_| self.pages.open_file().unwrap())
             .collect();
         let is_closing = AtomicBool::new(false);
         let blocks = self.limits.table;
-        step.run(&self.pages, &self.hasher, &mut readers, blocks, &is_closing)
+        step.run(&self.pages, &self.hasher, &mut files, blocks, &is_closing)
     }
 
     /// Does one step, and gives `false` if there is nothing to do.
@@ -99,14 +108,11 @@ impl Bench {
 
     /// The change to a key that a read would find.
     fn find(&self, key: &HashedKey<'_>) -> Option<(CommitNo, Option<Vec<u8>>)> {
-        let mut reader = Reader::open(&self.disk).unwrap();
+        let mut file = self.pages.open_file().unwrap();
         let heads = Heads::new(usize::MAX);
         self.tables.with_key(key).find_map(|table| {
-            let found = table.get(key, &heads, &mut reader).unwrap()?;
-            Some((
-                found.commit_no,
-                found.object.map(|object| object.bytes.to_vec()),
-            ))
+            let found = table.get(key, &heads, &mut file).unwrap()?;
+            Some((found.commit_no, found.stored.map(bytes_of)))
         })
     }
 
@@ -144,6 +150,13 @@ impl Bench {
     fn level_size(&self, level: usize) -> u32 {
         let level = self.tables.levels.get(level).map_or(&[][..], Vec::as_slice);
         level.iter().map(|part| part.table.blocks()).sum()
+    }
+}
+
+fn bytes_of(stored: Stored) -> Vec<u8> {
+    match stored {
+        Stored::Small(object) => object.bytes.to_vec(),
+        Stored::Large(_) => panic!("there are no large values here"),
     }
 }
 
@@ -344,7 +357,7 @@ fn closing_interrupts_a_step() {
     let result = step.run(
         &bench.pages,
         &bench.hasher,
-        &mut [Reader::open(&bench.disk).unwrap()],
+        &mut [bench.pages.open_file().unwrap()],
         SMALL.table,
         &AtomicBool::new(true),
     );

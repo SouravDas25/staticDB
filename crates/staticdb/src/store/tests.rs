@@ -9,6 +9,9 @@ use crate::format::{GROUP_HEAD, HEADER, write_commits, write_group};
 use crate::object::DataType;
 use crate::table::Cursor;
 
+/// More than any test writes.
+const NO_LIMIT: Option<u64> = Some(1 << 40);
+
 const FIRST_WAL: &str = "wal/000001.wal";
 /// Tables are full after a few commits, only some of their heads fit in memory, and the
 /// manifest is often written again.
@@ -25,6 +28,12 @@ const SMALL: Settings = Settings {
         new_together: 30,
         step: 6,
     },
+    most_small: 2 * 4080,
+    reserve: Reserve {
+        logs: 0,
+        merging: 0,
+        smallest_limit: 0,
+    },
 };
 /// Everything stays in one memory table.
 const LARGE: Settings = Settings {
@@ -35,7 +44,7 @@ const LARGE: Settings = Settings {
 type Objects = BTreeMap<String, Object>;
 
 fn open(disk: &FakeDisk, settings: Settings) -> Result<(Store, Recovery), Error> {
-    Store::open(Arc::new(disk.clone()), settings)
+    Store::open(Arc::new(disk.clone()), settings, NO_LIMIT)
 }
 
 /// Every key and its object, read from everywhere. It also checks that everything is where
@@ -43,10 +52,10 @@ fn open(disk: &FakeDisk, settings: Settings) -> Result<(Store, Recovery), Error>
 fn objects(store: &Store) -> Objects {
     let shared = store.shared();
     let layers = shared.now().0;
-    let mut reader = shared.reader().unwrap();
+    let mut file = shared.open_file().unwrap();
     let mut newest = BTreeMap::new();
-    let mut add = |key: String, commit_no: CommitNo, object: Option<Object>| {
-        if let Some((older, _)) = newest.insert(key, (commit_no, object)) {
+    let mut add = |key: String, commit_no: CommitNo, stored: Option<Stored>| {
+        if let Some((older, _)) = newest.insert(key, (commit_no, stored)) {
             assert!(older < commit_no, "an older change is above a newer one");
         }
     };
@@ -55,51 +64,82 @@ fn objects(store: &Store) -> Objects {
         assert!(level.is_sorted_by(|a, b| a.start < b.start));
         for (at, part) in level.iter().enumerate() {
             let end = level.get(at + 1).map(|next| &next.start);
-            for (key, commit_no, object) in scan(shared, part, &mut reader) {
+            for (key, commit_no, stored) in scan(shared, part, &mut file) {
                 let hash = shared.hasher.hash(&key);
                 assert!(end.is_none_or(|end| !end.is_before(hash, &key)));
                 assert!(
-                    depth > 0 || object.is_some(),
+                    depth > 0 || stored.is_some(),
                     "a delete is kept for nothing"
                 );
-                add(key, commit_no, object);
+                add(key, commit_no, stored);
             }
         }
     }
     for part in &layers.tables.new {
-        for (key, commit_no, object) in scan(shared, part, &mut reader) {
-            add(key, commit_no, object);
+        for (key, commit_no, stored) in scan(shared, part, &mut file) {
+            add(key, commit_no, stored);
         }
     }
     let full = layers.full.iter().map(|full| &full.memory);
     for memory in full.chain([&layers.memory]) {
-        let result: Result<(), ()> = memory.each_newest(|key, commit_no, object| {
-            add(key.to_owned(), commit_no, object.cloned());
+        let result: Result<(), ()> = memory.each_newest(|key, commit_no, stored| {
+            add(key.to_owned(), commit_no, stored.cloned());
             Ok(())
         });
         result.unwrap();
     }
-    newest
-        .into_iter()
-        .filter_map(|(key, (_, object))| Some((key, object?)))
-        .collect()
+
+    let mut large_values = 0;
+    let mut objects = Objects::new();
+    for (key, (_, stored)) in newest {
+        let value = shared
+            .resolve(&key, stored)
+            .expect("the store knows every large value that is not replaced");
+        large_values += usize::from(matches!(value, Some(Value::Large(..))));
+        if let Some(value) = value {
+            objects.insert(key, read(value, &mut file));
+        }
+    }
+    assert_eq!(
+        shared.large_values(),
+        large_values,
+        "a large value is left over"
+    );
+    objects
+}
+
+/// The whole value.
+fn read(value: Value, file: &mut PageFile) -> Object {
+    match value {
+        Value::Small(object) => object,
+        Value::Large(data_type, large) => Object {
+            data_type,
+            bytes: read_large(&large, file).into(),
+        },
+    }
+}
+
+fn read_large(large: &Large, file: &mut PageFile) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    large.read(file, 0, usize::MAX, &mut bytes).unwrap();
+    bytes
 }
 
 /// The part of a table that counts, in order.
 fn scan(
     shared: &Shared,
     part: &Part,
-    reader: &mut Reader,
-) -> Vec<(String, CommitNo, Option<Object>)> {
+    file: &mut PageFile,
+) -> Vec<(String, CommitNo, Option<Stored>)> {
     let mut all = Vec::new();
-    let mut cursor = Cursor::open(&part.table, &part.start, &shared.hasher, reader).unwrap();
+    let mut cursor = Cursor::open(&part.table, &part.start, &shared.hasher, file).unwrap();
     while let Some(now) = &mut cursor {
-        let object = now.object().map(|(data_type, bytes)| Object {
-            data_type: data_type.clone(),
-            bytes: bytes.into(),
-        });
-        all.push((now.key().key.to_owned(), now.commit_no(), object));
-        if !now.advance(&shared.hasher, reader).unwrap() {
+        all.push((
+            now.key().key.to_owned(),
+            now.commit_no(),
+            now.entry().stored(),
+        ));
+        if !now.advance(&shared.hasher, file).unwrap() {
             cursor = None;
         }
     }
@@ -108,8 +148,8 @@ fn scan(
 
 /// One step of merging. Gives `false` if there is nothing to do.
 fn merge(store: &Store, everything: bool) -> io::Result<bool> {
-    let mut readers = [store.shared().reader().unwrap()];
-    store.shared().merge_tables(&mut readers, everything)
+    let mut files = [store.shared().open_file().unwrap()];
+    store.shared().merge_tables(&mut files, everything)
 }
 
 /// Merges until there is nothing left to do.
@@ -117,13 +157,25 @@ fn merge_all(store: &Store, everything: bool) {
     while merge(store, everything).unwrap() {}
 }
 
-/// Commits, and saves a full memory table first if it has to.
+/// Commits like a program does: it writes large values first, and saves a full memory table
+/// if it has to.
 fn commit(store: &mut Store, group: &[Changes]) -> Result<CommitNo, Error> {
+    let mut group = group.to_vec();
+    let mut file = store.shared().open_file()?;
+    for changes in &mut group {
+        let written = store.shared().write_large(changes, &mut file)?;
+        if !written.is_empty() {
+            let flushed = store.shared().flush()?;
+            for (key, value) in written {
+                changes.set_large(&key, value.after(&flushed))?;
+            }
+        }
+    }
     if store.must_wait() && !store.shared().is_stopped() {
         let result = store.shared().save_full_table();
         result.map_err(|error| Error::NotSaved(Arc::new(error)))?;
     }
-    store.commit(group)
+    store.commit(&group)
 }
 
 /// How many sorted tables there are.
@@ -153,6 +205,12 @@ const RANDOM_KEYS: usize = 30;
 
 /// A few random changes. There are few keys, so they are often replaced and deleted.
 fn random_changes(random: &mut Random) -> Changes {
+    // Most values are saved in sorted tables. The others get slots of their own.
+    let most = if random.chance(20) { 30_000 } else { 3000 };
+    changes_up_to(random, most)
+}
+
+fn changes_up_to(random: &mut Random, most: usize) -> Changes {
     let types = ["block", "text/plain", "image/png"];
     let mut changes = Changes::new();
     for _ in 0..=random.below(3) {
@@ -164,7 +222,7 @@ fn random_changes(random: &mut Random) -> Changes {
                 0 => 0,
                 1 => random.below(20),
                 2 => random.below(700),
-                _ => random.below(3000),
+                _ => random.below(most),
             };
             let data_type = DataType::label(types[random.below(3)]).unwrap();
             changes.set(&key, random.bytes(size), data_type).unwrap();
@@ -176,10 +234,11 @@ fn random_changes(random: &mut Random) -> Changes {
 /// The simple model that the store has to agree with.
 fn after(objects: &Objects, group: &[Changes]) -> Objects {
     let mut objects = objects.clone();
-    for (key, object) in group.iter().flat_map(Changes::iter) {
-        match object {
-            Some(object) => objects.insert(key.to_owned(), object.clone()),
-            None => objects.remove(key),
+    for (key, change) in group.iter().flat_map(Changes::iter) {
+        match change {
+            KeyChange::Set(object) => objects.insert(key.to_owned(), object.clone()),
+            KeyChange::Delete => objects.remove(key),
+            KeyChange::SetLarge(..) => panic!("it is only used before the commit"),
         };
     }
     objects
@@ -188,25 +247,21 @@ fn after(objects: &Objects, group: &[Changes]) -> Objects {
 /// Reads the way a program does, and compares every key that ever existed.
 fn check_reads(store: &Store, expected: &Objects) {
     let shared = store.shared();
-    let mut reader = shared.reader().unwrap();
+    let mut file = shared.open_file().unwrap();
     let missing = ["{group1}key4", "missing"].map(str::to_owned);
     for key in (0..RANDOM_KEYS).map(random_key).chain(missing) {
-        let object = match shared.get(&key) {
-            Answer::Known(object) => object,
-            Answer::OnDisk(search) => shared.search(&search, &mut reader).unwrap(),
+        let value = match shared.get(&key) {
+            Answer::Known(value) => value,
+            Answer::OnDisk(search) => shared.search(&search, &mut file).unwrap(),
         };
+        let object = value.map(|value| read(value, &mut file));
         assert_eq!(object.as_ref(), expected.get(&key), "{key}");
     }
 }
 
-/// Every slot is either free or belongs to exactly one table.
+/// Every slot is either free or belongs to exactly one table or large value.
 fn check_slots(store: &Store) {
-    let shared = store.shared();
-    let slots = shared.pages.slots();
-    let tables = &shared.now().0.tables;
-    let parts = tables.levels.iter().flatten().chain(&tables.new);
-    let used = parts.map(|part| part.table.blocks().div_ceil(16));
-    assert_eq!(slots.total() - slots.free(), 1 + used.sum::<u32>());
+    assert_eq!(store.shared().unknown_slots(), 0);
 }
 
 /// One store that lives through many faults, crashes and restarts.
@@ -235,7 +290,34 @@ fn live(seed: u64) -> [u64; 8] {
                 assert!(possible.contains(&now), "a commit was lost or invented");
                 possible = vec![now.clone()];
                 check_slots(&store);
+                let mut file = store.shared().open_file().unwrap();
+                // Uploads that never end, and readers of values that are replaced meanwhile.
+                let mut uploads: Vec<Uploading> = Vec::new();
+                let mut reading: Vec<(Arc<Large>, Vec<u8>)> = Vec::new();
                 for _ in 0..random.below(20) {
+                    if random.chance(15) {
+                        let size = random.chance(50).then(|| 1 + random.below(200_000) as u64);
+                        if let Ok(mut upload) = store.shared().start_upload(size) {
+                            let part = random.bytes(4080 * 3);
+                            let _ = store.shared().write_upload(&mut upload, &mut file, &part);
+                            uploads.push(upload);
+                        }
+                    }
+                    if random.chance(20) {
+                        let values = store.shared().large.read().unwrap();
+                        let value = values.iter().next().cloned();
+                        reading.extend(value.map(|value| {
+                            let bytes = read_large(&value, &mut file);
+                            (value, bytes)
+                        }));
+                    }
+                    if random.chance(20) {
+                        uploads.clear();
+                        for (value, bytes) in reading.drain(..) {
+                            assert_eq!(read_large(&value, &mut file), bytes);
+                        }
+                        check_slots(&store);
+                    }
                     // Usually a full table is saved some time before it has to be.
                     if store.shared().has_full_table() && random.chance(30) {
                         match store.shared().save_full_table() {
@@ -250,7 +332,6 @@ fn live(seed: u64) -> [u64; 8] {
                             Err(_) => failed_merges += 1,
                         }
                         assert_eq!(objects(&store), now);
-                        check_slots(&store);
                     }
                     let group: Vec<_> = (0..=random.below(3))
                         .map(|_| random_changes(&mut random))
@@ -269,6 +350,9 @@ fn live(seed: u64) -> [u64; 8] {
                         }
                         Err(Error::Unavailable) => assert!(store.is_stopped()),
                         Err(error) => panic!("{error}"),
+                    }
+                    if uploads.is_empty() && reading.is_empty() && !store.is_stopped() {
+                        check_slots(&store);
                     }
                     assert_eq!(objects(&store), now);
                     check_reads(&store, &now);
@@ -337,7 +421,7 @@ fn power_cut_at_every_step() {
         let Ok((mut store, _)) = open(disk, SMALL) else {
             return (sure.clone(), sure);
         };
-        for _ in 0..25 {
+        for _ in 0..40 {
             let group = [random_changes(&mut random), random_changes(&mut random)];
             let next = after(&sure, &group);
             if commit(&mut store, &group).is_err() {
@@ -387,11 +471,11 @@ fn sample() -> (FakeDisk, Vec<u8>, usize, Objects, Objects) {
     let (mut store, _) = open(&disk, LARGE).unwrap();
     let mut random = Random(3);
     for _ in 0..4 {
-        store.commit(&[random_changes(&mut random)]).unwrap();
+        store.commit(&[changes_up_to(&mut random, 3000)]).unwrap();
     }
     let before = objects(&store);
     let start = disk.read(FIRST_WAL).len();
-    let mut last = random_changes(&mut random);
+    let mut last = changes_up_to(&mut random, 3000);
     last.set("empty", *b"", DataType::Block).unwrap();
     last.set("photo", *b"\x89PNG", DataType::label("image/png").unwrap())
         .unwrap();
@@ -641,15 +725,15 @@ fn a_damaged_block_leaves_other_keys_alone() {
     disk.overwrite("pages.dat", &bytes);
 
     let (store, _) = open(&disk, SMALL).unwrap();
-    let mut reader = store.shared().reader().unwrap();
+    let mut file = store.shared().open_file().unwrap();
     let mut damaged = 0;
     for (key, object) in &expected {
         let found = match store.shared().get(key) {
-            Answer::Known(object) => Ok(object),
-            Answer::OnDisk(search) => store.shared().search(&search, &mut reader),
+            Answer::Known(value) => Ok(value),
+            Answer::OnDisk(search) => store.shared().search(&search, &mut file),
         };
         match found {
-            Ok(found) => assert_eq!(found.as_ref(), Some(object)),
+            Ok(found) => assert_eq!(read(found.unwrap(), &mut file), *object),
             Err(Error::Damaged { file, position, .. }) => {
                 assert_eq!((&*file, position), ("pages.dat", 16 * 4096));
                 damaged += 1;
@@ -975,19 +1059,17 @@ fn readers_see_whole_commits() {
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
-                    let mut reader = shared.reader().unwrap();
+                    let mut file = shared.open_file().unwrap();
                     let mut checked = 0;
                     loop {
                         let (layers, limit) = shared.now();
                         let mut read = |key: &String| {
                             let layers = Arc::clone(&layers);
-                            let object = match shared.look(key, layers, limit) {
-                                Answer::Known(object) => object,
-                                Answer::OnDisk(search) => {
-                                    shared.search(&search, &mut reader).unwrap()
-                                }
+                            let stored = match shared.look(key, layers, limit) {
+                                Answer::Known(stored) => stored,
+                                Answer::OnDisk(search) => shared.find(&search, &mut file).unwrap(),
                             };
-                            u32::from_le_bytes(object.unwrap().bytes[..].try_into().unwrap())
+                            u32::from_le_bytes(small(stored.unwrap())[..].try_into().unwrap())
                         };
                         let first = read(&keys[0]);
                         assert_eq!(u64::from(first) + 1, limit.0);
@@ -1011,6 +1093,13 @@ fn readers_see_whole_commits() {
     check_slots(&store);
 }
 
+fn small(stored: Stored) -> Arc<[u8]> {
+    match stored {
+        Stored::Small(object) => object.bytes,
+        Stored::Large(_) => panic!("there are no large values here"),
+    }
+}
+
 /// Ends the other threads of a test, also when it fails.
 struct SetOnDrop<'a>(&'a AtomicBool);
 
@@ -1028,9 +1117,9 @@ fn save_tables_until(done: &AtomicBool, shared: &Shared) {
 }
 
 fn merge_tables_until(done: &AtomicBool, shared: &Shared) {
-    let mut readers = [(); 3].map(|()| shared.reader().unwrap());
+    let mut files = [(); 3].map(|()| shared.open_file().unwrap());
     while !done.load(Ordering::Relaxed) {
-        if !shared.merge_tables(&mut readers, false).unwrap() {
+        if !shared.merge_tables(&mut files, false).unwrap() {
             std::thread::yield_now();
         }
     }
@@ -1064,15 +1153,15 @@ fn layers_and_commits_always_fit_together() {
         for older in [0, 0, 0, 0, 3, 3] {
             let (shared, done) = (&shared, &done);
             scope.spawn(move || {
-                let mut reader = shared.reader().unwrap();
+                let mut file = shared.open_file().unwrap();
                 while !done.load(Ordering::Relaxed) {
                     let (layers, limit) = shared.now();
                     let mut read = |key: &str| {
-                        let object = match shared.look(key, Arc::clone(&layers), limit) {
-                            Answer::Known(object) => object,
-                            Answer::OnDisk(search) => shared.search(&search, &mut reader).unwrap(),
+                        let stored = match shared.look(key, Arc::clone(&layers), limit) {
+                            Answer::Known(stored) => stored,
+                            Answer::OnDisk(search) => shared.find(&search, &mut file).unwrap(),
                         };
-                        object.unwrap_or_else(|| panic!("{key} is missing")).bytes
+                        small(stored.unwrap_or_else(|| panic!("{key} is missing")))
                     };
                     assert_eq!(read("last")[..], limit.0.to_le_bytes());
                     for number in limit.0.saturating_sub(older).max(1)..limit.0 {

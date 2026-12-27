@@ -14,6 +14,12 @@ pub(crate) struct SlotRange {
     pub count: u32,
 }
 
+/// How many slots these are together, or `None` if there are far too many.
+pub(crate) fn count_slots(ranges: &[SlotRange]) -> Option<u32> {
+    let add = |sum: u32, range: &SlotRange| sum.checked_add(range.count);
+    ranges.iter().try_fold(0, add)
+}
+
 /// The slots of one page file.
 #[derive(Debug, Clone)]
 pub(crate) struct SlotMap(Arc<Mutex<Map>>);
@@ -113,11 +119,23 @@ impl SlotMap {
         }
     }
 
+    /// Removes the slots from this number on, if all of them are free.
+    pub fn shrink(&self, total: u32) -> bool {
+        let mut map = self.map();
+        if total >= map.total || map.find(total, true) < map.total {
+            return false;
+        }
+        map.free -= map.total - total;
+        map.total = total;
+        map.used.truncate(total.div_ceil(64) as usize);
+        map.lowest = map.lowest.min(total);
+        true
+    }
+
     pub fn total(&self) -> u32 {
         self.map().total
     }
 
-    #[cfg(test)]
     pub fn free(&self) -> u32 {
         self.map().free
     }
@@ -197,6 +215,11 @@ impl Slots {
 
     pub fn count(&self) -> u32 {
         self.ranges.iter().map(|range| range.count).sum()
+    }
+
+    /// Whether they are slots of this page file.
+    pub fn are_from(&self, map: &SlotMap) -> bool {
+        Arc::ptr_eq(&self.map.0, &map.0)
     }
 
     /// Adds more slots at the end.
