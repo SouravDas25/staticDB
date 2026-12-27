@@ -3,13 +3,15 @@
 //! Every commit also sets a key of its own in each of its stores. So it can be seen for each
 //! store whether the commit is there, and it has to be the same in all of them.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use tokio::sync::oneshot;
 
 use super::super::*;
 use crate::disk::fake::{FakeDisk, Fault, Random};
+use crate::handover::Handover;
 use crate::joint::Wake;
+use crate::mover::{Step, choose};
 use crate::object::DataType;
 use crate::store::tests::{NO_LIMIT, Objects, SMALL, check_slots, objects, read, waiting};
 use crate::store::{Answer, Store, Waiting};
@@ -37,7 +39,12 @@ struct Stores {
     /// The stores that are there, and which disk each of them is on.
     stores: Vec<(usize, Store)>,
     queues: Vec<VecDeque<Waiting>>,
-    map: Map,
+    /// A move changes it at the moment when readers can see it.
+    map: Arc<Mutex<Map>>,
+    /// The range that is moving, and how that ends.
+    moving: Option<(HashRange, oneshot::Receiver<Result<(), Error>>)>,
+    /// How many moves were finished.
+    moved: usize,
     last_joint: JointNo,
     /// All commits since the last check, in the order in which they were started.
     commits: Vec<Commit>,
@@ -79,7 +86,9 @@ impl Stores {
                 .map(|(store, _)| store)
                 .enumerate()
                 .collect(),
-            map: map.unwrap(),
+            map: Arc::new(Mutex::new(map.unwrap())),
+            moving: None,
+            moved: 0,
             last_joint: JointNo {
                 opening: opened.opening,
                 count: 0,
@@ -98,28 +107,45 @@ impl Stores {
 
     /// Which disk this key is on.
     fn place(&self, key: &str) -> Option<usize> {
-        let hasher = self.stores[0].1.shared().hasher();
-        let store = self.map.find(hasher.hash(key)).ok()?;
+        let store = lock(&self.map).find(self.hash(key)).ok()?;
         Some(self.stores[store].0)
     }
 
-    /// A key that is on this disk and was never used before.
-    fn new_key(&mut self, at: usize) -> String {
-        loop {
+    fn hash(&self, key: &str) -> KeyHash {
+        self.stores[0].1.shared().hasher().hash(key)
+    }
+
+    /// Whether commits to this key have to wait.
+    fn is_closed(&self, key: &str) -> bool {
+        let moving = self.moving.as_ref();
+        moving.is_some_and(|(range, _)| range.contains(self.hash(key)))
+    }
+
+    /// A key that is on this disk and was never used before, unless the store has too few keys.
+    fn new_key(&mut self, at: usize) -> Option<String> {
+        for _ in 0..500 {
             self.names += 1;
             let key = format!("mark{}", self.names);
-            if self.place(&key) == Some(at) {
-                return key;
+            if self.place(&key) == Some(at) && !self.is_closed(&key) {
+                return Some(key);
             }
         }
+        None
     }
 
     /// Starts a commit with random changes in these stores.
     fn start(&mut self, places: &[usize], random: &mut Random) {
+        let marks = places.iter().map(|&at| Some((at, self.new_key(at)?)));
+        let marks: Vec<_> = marks.collect::<Vec<_>>().into_iter().flatten().collect();
+        if marks.is_empty() {
+            return;
+        }
+        let places: Vec<_> = marks.iter().map(|(at, _)| *at).collect();
         let mut changes = Changes::new();
         for _ in 0..random.below(8) {
             let key = format!("key{}", random.below(60));
-            if !self.place(&key).is_some_and(|at| places.contains(&at)) {
+            let is_here = self.place(&key).is_some_and(|at| places.contains(&at));
+            if !is_here || self.is_closed(&key) {
                 continue;
             }
             let size = match random.below(10) {
@@ -134,7 +160,6 @@ impl Stores {
                 changes.set(&key, value, DataType::Block).unwrap();
             }
         }
-        let marks: Vec<_> = places.iter().map(|&at| (at, self.new_key(at))).collect();
         for (_, mark) in &marks {
             changes.set(mark, *b"here", DataType::Block).unwrap();
         }
@@ -158,22 +183,7 @@ impl Stores {
             let ticket = Ticket::Own(reply);
             self.queues[at].push_back(waiting(changes, ticket));
         } else if !written.is_empty() {
-            self.last_joint.count += 1;
-            let numbers = written.iter().map(|(at, _)| {
-                let mut stores = self.stores.iter();
-                let store = stores.find(|(disk, _)| disk == at);
-                store.unwrap().1.shared().store_no()
-            });
-            let head = JointHead {
-                number: self.last_joint,
-                stores: numbers.collect(),
-            };
-            let wake = written.iter().map(|_| Arc::new(|| {}) as Wake).collect();
-            let tickets = Joint::start(head, wake, reply, None);
-            for ((at, changes), ticket) in written.into_iter().zip(tickets) {
-                let ticket = Ticket::Part(ticket);
-                self.queues[at].push_back(waiting(changes, ticket));
-            }
+            self.start_joint(written, reply, None);
         }
         self.commits.push(Commit {
             changes: all,
@@ -181,6 +191,75 @@ impl Stores {
             result,
             told: Told::Unknown,
         });
+    }
+
+    fn start_joint(
+        &mut self,
+        parts: Vec<(usize, Changes)>,
+        reply: Reply,
+        then: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        self.last_joint.count += 1;
+        let numbers = parts.iter().map(|(at, _)| {
+            let mut stores = self.stores.iter();
+            let store = stores.find(|(disk, _)| disk == at);
+            store.unwrap().1.shared().store_no()
+        });
+        let head = JointHead {
+            number: self.last_joint,
+            stores: numbers.collect(),
+        };
+        let wake = parts.iter().map(|_| Arc::new(|| {}) as Wake).collect();
+        let tickets = Joint::start(head, wake, reply, then);
+        for ((at, changes), ticket) in parts.into_iter().zip(tickets) {
+            let ticket = Ticket::Part(ticket);
+            self.queues[at].push_back(waiting(changes, ticket));
+        }
+    }
+
+    /// Starts to move a random range from one store to another. Only one moves at a time.
+    fn start_move(&mut self, random: &mut Random) {
+        if self.moving.is_some() || self.stores.len() < 2 {
+            return;
+        }
+        let from = random.below(self.stores.len());
+        let to = (from + 1 + random.below(self.stores.len() - 1)) % self.stores.len();
+        let shared = |at: usize| Arc::clone(self.stores[at].1.shared());
+        let (old, new) = (shared(from), shared(to));
+        let share = if random.chance(20) { 1.0 } else { 0.02 };
+        let avoid = crate::ranges::Ranges::default();
+        let Some(range) = choose(&old.territory(), &new.territory(), &avoid, share) else {
+            return;
+        };
+        let Ok(mut step) = Step::new(&old, &new) else {
+            return;
+        };
+        let Ok((range, _)) = step.prepare(range, SMALL.moving) else {
+            return;
+        };
+        // Commits that were started before are done first.
+        for _ in 0..100 {
+            let (disk, store) = &self.stores[from];
+            if self.queues[*disk].is_empty() && !store.has_pending() {
+                break;
+            }
+            for at in 0..self.stores.len() {
+                self.work(self.stores[at].0, random);
+            }
+        }
+        let (disk, store) = &self.stores[from];
+        if !self.queues[*disk].is_empty() || store.has_pending() {
+            return;
+        }
+        let Ok(taken) = step.copy(range) else { return };
+        let give = Changes::handing_over(Handover::Give(range)).unwrap();
+        let take = Changes::handing_over(Handover::Take(Arc::new(taken))).unwrap();
+        let (reply, result) = oneshot::channel();
+        let map = Arc::clone(&self.map);
+        let then = move || lock(&map).change(range, to);
+        let parts = vec![(self.stores[from].0, give), (self.stores[to].0, take)];
+        self.start_joint(parts, reply, Some(Box::new(then)));
+        self.moving = Some((range, result));
     }
 
     /// Does one piece of the work of a store. The order is up to chance.
@@ -223,6 +302,9 @@ impl Stores {
     /// Starts commits in these stores and works on them, until the power goes off.
     fn random_work(&mut self, there: &[usize], steps: usize, random: &mut Random) {
         for _ in 0..steps {
+            if random.chance(5) {
+                self.start_move(random);
+            }
             if random.chance(25) {
                 let chosen = there.iter().copied().filter(|_| random.chance(60));
                 let mut places: Vec<_> = chosen.collect();
@@ -240,6 +322,14 @@ impl Stores {
 
     /// Notes what the callers were told.
     fn listen(&mut self) {
+        if let Some((_, result)) = &mut self.moving
+            && let Ok(result) = result.try_recv()
+        {
+            self.moved += usize::from(result.is_ok());
+            if !matches!(result, Err(Error::ResultUnknown(_))) {
+                self.moving = None;
+            }
+        }
         for commit in &mut self.commits {
             if let Ok(result) = commit.result.try_recv() {
                 assert_eq!(commit.told, Told::Unknown);
@@ -322,7 +412,9 @@ impl Stores {
         self.queues.iter_mut().for_each(VecDeque::clear);
         let opened = open(&disks, missing).unwrap();
         let shared = opened.stores.iter().map(|(store, _)| store.shared());
-        self.map = Map::new(shared, missing.is_none()).unwrap();
+        let map = Map::new(shared, missing.is_none()).unwrap();
+        self.map = Arc::new(Mutex::new(map));
+        self.moving = None;
         let there = (0..disks.len()).filter(|at| Some(*at) != missing);
         let stores = opened.stores.into_iter().map(|(store, _)| store);
         self.stores = there.zip(stores).collect();
@@ -334,43 +426,48 @@ impl Stores {
     }
 
     /// Checks what can be read while a store is missing. Whatever is in doubt gives an error,
-    /// and everything else is right. Gives how many keys are in doubt.
+    /// and everything else is right. Gives of how many commits a part is in doubt.
     fn check_without(&mut self) -> usize {
         let mut in_doubt = 0;
         let mut newest = self.objects.clone();
-        // Where nothing is in doubt, all commits that the store has are certain.
+        // Keys of commits about which nothing can be found out.
+        let mut unsure = HashSet::new();
         for commit in &self.commits {
-            let parts = commit.marks.iter();
-            let there: Vec<_> = parts
-                .filter(|(at, _)| self.stores.iter().any(|(disk, _)| disk == at))
-                .map(|(at, mark)| self.read(*at, mark))
-                .collect();
-            let is_there =
-                |found: &Result<Option<Object>, Error>| found.as_ref().map(Option::is_some).ok();
-            if let Some(first) = there.first() {
-                let first = is_there(first);
-                assert!(there.iter().all(|other| is_there(other) == first));
-                match first {
-                    None => in_doubt += 1,
-                    Some(true) => {
-                        assert_ne!(commit.told, Told::NotSaved);
-                        apply(&mut newest, &commit.changes);
+            // By now, a mark can be in another store, or in doubt because its range was moving.
+            let marks = commit.marks.iter().map(|(_, mark)| mark);
+            let there = marks.filter_map(|mark| Some(self.read(self.place(mark)?, mark)));
+            let there: Vec<_> = there.collect();
+            let certain = there.iter().flatten().map(Option::is_some);
+            let certain: Vec<_> = certain.collect();
+            assert!(certain.iter().all(|other| *other == certain[0]));
+            in_doubt += usize::from(certain.len() < there.len());
+            let keys = commit.changes.iter().map(|(key, _)| key.to_owned());
+            match certain.first() {
+                None => unsure.extend(keys),
+                Some(true) => {
+                    assert_ne!(commit.told, Told::NotSaved);
+                    apply(&mut newest, &commit.changes);
+                    for key in keys {
+                        unsure.remove(&key);
                     }
-                    Some(false) => assert_ne!(commit.told, Told::Saved),
                 }
+                Some(false) => assert_ne!(commit.told, Told::Saved),
             }
         }
-        let keys: Vec<_> = (0..60).map(|number| format!("key{number}")).collect();
-        let mut doubted_keys = 0;
-        for key in &keys {
-            let Some(at) = self.place(key) else { continue };
-            match self.read(at, key) {
-                Ok(found) => assert_eq!(found.as_ref(), newest.get(key), "{key}"),
-                Err(Error::Unavailable) => doubted_keys += 1,
+        for number in 0..60 {
+            let key = format!("key{number}");
+            let Some(at) = self.place(&key) else { continue };
+            match self.read(at, &key) {
+                Ok(_) if unsure.contains(&key) => {}
+                Ok(found) => assert!(found.as_ref() == newest.get(&key), "{key}"),
+                Err(Error::Unavailable) => {
+                    // Then nothing can be written there either.
+                    let (_, store) = self.stores.iter().find(|(disk, _)| *disk == at).unwrap();
+                    assert!(store.shared().is_stopped());
+                }
                 Err(error) => panic!("{error}"),
             }
         }
-        assert!(in_doubt > 0 || doubted_keys == 0);
         in_doubt
     }
 
@@ -439,8 +536,8 @@ fn end(disks: &[FakeDisk], random: &mut Random) -> Vec<FakeDisk> {
 }
 
 /// Lives of a few stores that end in a crash each time. In some of them, a disk breaks.
-fn random_lives(seeds: std::ops::Range<u64>) -> [usize; 8] {
-    let mut seen = [0; 8];
+fn random_lives(seeds: std::ops::Range<u64>) -> [usize; 9] {
+    let mut seen = [0; 9];
     for seed in seeds {
         let _seed = NameSeed(seed);
         let mut random = Random(seed);
@@ -493,6 +590,7 @@ fn random_lives(seeds: std::ops::Range<u64>) -> [usize; 8] {
             seen[6] += gone;
         }
         seen[7] += stores.objects.len();
+        seen[8] += stores.moved;
     }
     seen
 }
@@ -514,6 +612,6 @@ fn commits_are_all_or_nothing_in_every_life() {
         threads.map(|thread| thread.join().unwrap())
     });
     println!("{seen:?}");
-    let total = (0..8).map(|at| seen.iter().map(|seen| seen[at]).sum::<usize>());
+    let total = (0..9).map(|at| seen.iter().map(|seen| seen[at]).sum::<usize>());
     assert!(total.clone().all(|count| count > 50), "{seen:?}");
 }

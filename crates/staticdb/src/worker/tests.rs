@@ -13,6 +13,7 @@ use crate::compaction::Limits;
 use crate::database::Database;
 use crate::disk::fake::{FakeDisk, Fault, Random};
 use crate::disk::{Disk, RealDisk};
+use crate::mover::Pace;
 use crate::object::{DataType, Object, Upload};
 use crate::space::Reserve;
 use crate::store::tests::waiting;
@@ -39,6 +40,7 @@ const SMALL: Settings = Settings {
         merging: 0,
         smallest_limit: 0,
     },
+    moving: Pace::NORMAL,
 };
 
 /// A database that has only one store, as if it was nothing else.
@@ -129,7 +131,7 @@ fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<(), Error>>) {
     let (reply, result) = oneshot::channel();
     let ticket = Ticket::Own(reply);
     let place = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    (Job::Commit(waiting(changes, ticket), place), result)
+    (Job::Commit(waiting(changes, ticket), Some(place)), result)
 }
 
 /// Only the changes of a job.

@@ -25,7 +25,7 @@ const MOST_GROWTH: u32 = 1 << 14;
 const PIECE_BLOCKS: u32 = 4 * SLOT_BLOCKS;
 
 /// The number of a sorted table or a large value. None is ever used twice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct OwnerId(pub u64);
 
 pub(crate) struct Pages {

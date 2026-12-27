@@ -121,6 +121,10 @@ pub(crate) struct Uploading {
 }
 
 impl Uploading {
+    pub const fn owner(&self) -> OwnerId {
+        self.owner
+    }
+
     /// How many bytes of slots a value of this size takes at the start.
     pub fn first_size(size: Option<u64>) -> u64 {
         let first = u64::from(TAKEN_SLOTS) * SLOT as u64;
@@ -210,10 +214,6 @@ impl Flushed {
 pub(crate) struct LargeValues(HashMap<KeyId, (KeyHash, Arc<Large>)>);
 
 impl LargeValues {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub fn len(&self) -> usize {
         self.0.len()
     }

@@ -11,7 +11,7 @@ use crate::object::DataType;
 use crate::store::tests::{NO_LIMIT, SMALL};
 
 /// Opens a database on these disks, with small tables.
-async fn open(disks: &[FakeDisk], options: Options) -> Result<Database, Error> {
+pub(crate) async fn open(disks: &[FakeDisk], options: Options) -> Result<Database, Error> {
     let disks = disks.iter().map(|disk| {
         let disk = disk.clone();
         let open: OpenDisk = Box::new(move || Ok(Arc::new(disk) as Arc<dyn Disk>));
@@ -20,18 +20,18 @@ async fn open(disks: &[FakeDisk], options: Options) -> Result<Database, Error> {
     Database::open_disks(disks.collect(), SMALL, options).await
 }
 
-fn new_disks(count: u64) -> Vec<FakeDisk> {
+pub(crate) fn new_disks(count: u64) -> Vec<FakeDisk> {
     (1..=count).map(FakeDisk::new).collect()
 }
 
-fn set(key: &str, value: impl Into<Arc<[u8]>>) -> Changes {
+pub(crate) fn set(key: &str, value: impl Into<Arc<[u8]>>) -> Changes {
     let mut changes = Changes::new();
     changes.set(key, value, DataType::Block).unwrap();
     changes
 }
 
 /// A key that belongs to this store. Another number gives another key.
-fn key_in(database: &Database, store_no: u32, number: u32) -> String {
+pub(crate) fn key_in(database: &Database, store_no: u32, number: u32) -> String {
     let is_there = |key: &String| {
         let store = database.inner.store_of(key);
         store.is_ok_and(|store| store.number() == store_no)
@@ -40,7 +40,7 @@ fn key_in(database: &Database, store_no: u32, number: u32) -> String {
     keys.find(is_there).unwrap()
 }
 
-async fn value(database: &Database, key: &str) -> Option<Vec<u8>> {
+pub(crate) async fn value(database: &Database, key: &str) -> Option<Vec<u8>> {
     let object = database.get(key).await.unwrap();
     object.map(|object| object.bytes.to_vec())
 }
@@ -312,4 +312,38 @@ async fn nothing_is_shown_before_all_stores_have_it() {
         assert_eq!(value(&database, key).await.unwrap(), b"new");
     }
     database.close().await;
+}
+
+/// The map after many random moves is the same as a plain list says.
+#[test]
+fn the_map_follows_every_move() {
+    use crate::disk::fake::Random;
+    let mut random = Random(8);
+    let mut map = Map {
+        ranges: [(KeyHash(0), Some(0))].into(),
+        version: 0,
+    };
+    // Every hundredth hash of the first thousand, and the last one.
+    let hashes: Vec<_> = (0..1000).step_by(10).chain([u64::MAX]).collect();
+    let mut model = vec![0; hashes.len()];
+    for version in 1..=2000 {
+        let mut ends = [0, 1].map(|_| match random.below(20) {
+            0 => u64::MAX,
+            _ => random.below(1000) as u64,
+        });
+        ends.sort_unstable();
+        let [first, last] = ends.map(KeyHash);
+        let (range, store) = (HashRange { first, last }, random.below(4));
+        map.change(range, store);
+        assert_eq!(map.version, version);
+        for (hash, model) in hashes.iter().zip(&mut model) {
+            if range.contains(KeyHash(*hash)) {
+                *model = store;
+            }
+            assert_eq!(map.find(KeyHash(*hash)).unwrap(), *model);
+        }
+        // Neighbours are never the same.
+        let stores: Vec<_> = map.ranges.values().collect();
+        assert!(stores.windows(2).all(|two| two[0] != two[1]));
+    }
 }

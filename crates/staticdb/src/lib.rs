@@ -22,6 +22,7 @@ mod log;
 mod manifest;
 mod members;
 mod memtable;
+mod mover;
 mod object;
 mod pages;
 mod queue;

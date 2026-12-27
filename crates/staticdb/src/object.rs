@@ -112,15 +112,7 @@ impl Upload {
 
 /// The number of a commit. The first one is 1, and each one is 1 higher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CommitNo(pub(crate) u64);
-
-impl CommitNo {
-    /// The number itself.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
+pub(crate) struct CommitNo(pub u64);
 
 /// Changes that are saved together or not at all.
 ///

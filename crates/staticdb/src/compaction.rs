@@ -707,7 +707,7 @@ impl Slice {
 }
 
 /// Tables that follow each other in the sort order, read one after another.
-struct Run<'a> {
+pub(crate) struct Run<'a> {
     later: slice::Iter<'a, Part>,
     /// Nothing before this is read.
     start: &'a Bound,
@@ -716,7 +716,7 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    fn open(
+    pub fn open(
         parts: &'a [Part],
         start: &'a Bound,
         hasher: &KeyHasher,
@@ -742,7 +742,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    fn advance(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<(), Error> {
+    pub fn advance(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<(), Error> {
         if let Some(cursor) = &mut self.cursor
             && !cursor.advance(hasher, file)?
         {
@@ -751,7 +751,12 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    fn is_at_same_key(&self, other: &Self) -> bool {
+    /// The object that comes next.
+    pub const fn cursor(&self) -> Option<&Cursor> {
+        self.cursor.as_ref()
+    }
+
+    pub fn is_at_same_key(&self, other: &Self) -> bool {
         match (&self.cursor, &other.cursor) {
             (Some(a), Some(b)) => a.compare(b) == Ordering::Equal,
             _ => false,
@@ -761,7 +766,7 @@ impl<'a> Run<'a> {
 
 /// The run with the next key, or `None` at the end of all of them. If several have the
 /// same key, it is the one with the newest change.
-fn next_object(runs: &[Run<'_>]) -> Option<usize> {
+pub(crate) fn next_object(runs: &[Run<'_>]) -> Option<usize> {
     let mut best: Option<(usize, &Cursor)> = None;
     for (at, run) in runs.iter().enumerate() {
         let Some(cursor) = &run.cursor else { continue };

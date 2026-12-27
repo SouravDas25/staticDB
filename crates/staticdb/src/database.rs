@@ -5,7 +5,7 @@
 //! of its stores save together or not at all.
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -20,9 +20,10 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 use crate::disk::{Disk, RealDisk};
 use crate::error::Error;
 use crate::format::StoreFile;
-use crate::joint::{Joint, JointHead, JointNo, Lost, settle};
+use crate::joint::{Joint, JointHead, JointNo, Lost, Reply, settle};
 use crate::large::{Large, UnflushedValue, Uploading};
 use crate::members::{self, Member, Place};
+use crate::mover::Mover;
 use crate::object::{Changes, Object, Upload, Uploaded, check_key};
 use crate::pages::PageFile;
 use crate::queue::Place as QueuePlace;
@@ -60,6 +61,8 @@ const VALUE_TOO_LARGE: Error = Error::TooLarge("the value is too large");
 /// # }
 /// ```
 pub struct Database {
+    /// It uses `inner`, so it has to stop first.
+    mover: Option<Mover>,
     inner: Arc<Inner>,
 }
 
@@ -134,7 +137,7 @@ pub(crate) struct Inner {
     largest_value: u64,
     /// How many streams can still be opened, because each one takes some memory.
     streams: Arc<Semaphore>,
-    /// What the `STORE` file says.
+    /// What the `STORE` files say. Stores that are not in it any more are empty.
     file: Mutex<StoreFile>,
 }
 
@@ -156,7 +159,7 @@ pub(crate) struct Map {
 }
 
 /// The part of a commit for one store, as a place in the list of stores.
-type Part = (usize, Changes);
+pub(crate) type Part = (usize, Changes);
 
 impl Map {
     /// Puts together what each store has. Every hash needs exactly one store, unless one is
@@ -385,7 +388,87 @@ impl Inner {
         Ok(&self.stores[at])
     }
 
-    fn numbered(&self, store_no: u32) -> Result<&Arc<Store>, Error> {
+    pub fn stores(&self) -> &[Arc<Store>] {
+        &self.stores
+    }
+
+    /// Lets commits to these keys wait until the result is dropped.
+    pub fn close(&self, range: HashRange) -> impl Drop + '_ {
+        struct Closed<'a>(&'a Inner);
+        impl Drop for Closed<'_> {
+            fn drop(&mut self) {
+                let routing = self.0.routing.write();
+                routing.unwrap_or_else(PoisonError::into_inner).closed = None;
+                self.0.reopened.notify_waiters();
+            }
+        }
+        let routing = self.routing.write();
+        routing.unwrap_or_else(PoisonError::into_inner).closed = Some(range);
+        Closed(self)
+    }
+
+    /// Puts a commit into the queue of one store, whatever is closed.
+    pub fn send_alone(&self, at: usize, changes: Changes, reply: Reply) {
+        self.stores[at].send(changes, Ticket::Own(reply), None);
+    }
+
+    /// Lets this range move to another store with a joint commit. New commits go there from the
+    /// moment on when readers find it there.
+    pub fn hand_over(
+        self: &Arc<Self>,
+        parts: Vec<Part>,
+        range: HashRange,
+        to: usize,
+        reply: Reply,
+    ) {
+        let inner = Arc::clone(self);
+        let then = move || {
+            let routing = inner.routing.write();
+            let mut routing = routing.unwrap_or_else(PoisonError::into_inner);
+            routing.map.change(range, to);
+        };
+        self.start_joint(parts, Vec::new(), reply, Some(Box::new(then)));
+    }
+
+    /// Whether this store was emptied and taken off the list.
+    pub fn is_removed(&self, store_no: u32) -> bool {
+        let file = lock(&self.file);
+        let mut stores = file.members.stores.iter();
+        !stores.any(|(number, _)| *number == store_no)
+    }
+
+    /// Takes a store without keys off the list of all stores.
+    pub fn remove(&self, store_no: u32) -> Result<(), Error> {
+        // Every other store writes down how the last joint commits with this one ended. Nobody
+        // can ask it later. A commit without changes does that.
+        let others = || {
+            let stores = self.stores.iter().enumerate();
+            stores.filter(|(_, store)| store.number() != store_no)
+        };
+        let mut results = Vec::new();
+        for (at, _) in others().filter(|(_, store)| !self.is_removed(store.number())) {
+            let (reply, result) = oneshot::channel();
+            self.send_alone(at, Changes::new(), reply);
+            results.push(result);
+        }
+        for result in results {
+            result.blocking_recv().map_err(|_| writer_stopped())??;
+        }
+        let mut file = lock(&self.file);
+        let mut new = file.clone();
+        new.members.version += 1;
+        new.members.stores.retain(|(number, _)| *number != store_no);
+        for (_, store) in others() {
+            let is_there = |(number, _): &(u32, _)| *number == store.number();
+            if new.members.stores.iter().any(is_there) {
+                store.shared().write_store_file(&new)?;
+            }
+        }
+        *file = new;
+        Ok(())
+    }
+
+    pub fn numbered(&self, store_no: u32) -> Result<&Arc<Store>, Error> {
         let mut stores = self.stores.iter();
         let store = stores.find(|store| store.number() == store_no);
         store.ok_or(Error::Invalid("there is no store with this number"))
@@ -508,8 +591,8 @@ impl Inner {
     fn start_commit(
         &self,
         version: u64,
-        parts: Vec<Part>,
-        places: Vec<QueuePlace>,
+        mut parts: Vec<Part>,
+        mut places: Vec<QueuePlace>,
     ) -> Result<Started, Error> {
         // As long as this is locked, no keys can move, and none can be closed.
         let routing = self.routing();
@@ -525,11 +608,9 @@ impl Inner {
         }
         let (reply, result) = oneshot::channel();
         if parts.len() == 1 {
-            for ((at, changes), place) in parts.into_iter().zip(places) {
-                self.stores[at].send(changes, Ticket::Own(reply), place);
-                return Ok(Started::Waiting(result));
-            }
-            unreachable!("there is one part");
+            let (at, changes) = parts.remove(0);
+            self.stores[at].send(changes, Ticket::Own(reply), places.pop());
+            return Ok(Started::Waiting(result));
         }
         // The writers would notice it too, but only after others have saved their part.
         for (at, changes) in &parts {
@@ -552,7 +633,7 @@ impl Inner {
         &self,
         parts: Vec<Part>,
         places: Vec<QueuePlace>,
-        reply: crate::joint::Reply,
+        reply: Reply,
         then: Option<Box<dyn FnOnce() + Send>>,
     ) {
         let stores = || parts.iter().map(|(at, _)| &self.stores[*at]);
@@ -565,7 +646,12 @@ impl Inner {
             stores: numbers,
         };
         let tickets = Joint::start(head, wake, reply, then);
-        for (((at, changes), place), ticket) in parts.into_iter().zip(places).zip(tickets) {
+        // Only the mover comes without places.
+        let places = places
+            .into_iter()
+            .map(Some)
+            .chain(std::iter::repeat_with(|| None));
+        for (((at, changes), ticket), place) in parts.into_iter().zip(tickets).zip(places) {
             self.stores[at].send(changes, Ticket::Part(ticket), place);
         }
     }
@@ -751,16 +837,24 @@ impl Database {
         let (reply, result) = oneshot::channel();
         // It reads much from the disks, so it needs a thread of its own.
         let open = move || {
-            let inner = Inner::open(sources, settings, &options).map(Arc::new);
+            let open = || {
+                let inner = Arc::new(Inner::open(sources, settings, &options)?);
+                // Without all stores, nothing can move, and with only one, there is nowhere to
+                // move to.
+                let can_move = inner.missing.is_empty() && inner.stores.len() > 1;
+                let mover = can_move.then(|| Mover::start(Arc::clone(&inner), settings.moving));
+                let mover = mover.transpose()?;
+                Ok(Self { mover, inner })
+            };
+            let database = open();
             // If nobody waits for this any more, everything is closed again.
-            let _ = reply.send(inner);
+            let _ = reply.send(database);
         };
         thread::Builder::new()
             .name("staticdb-open".to_owned())
             .spawn(open)?;
         let stopped = |_| io::Error::other("the thread that opens the database stopped");
-        let inner = result.await.map_err(stopped)??;
-        Ok(Self { inner })
+        result.await.map_err(stopped)?
     }
 
     /// Saves all of these changes together or none of them, whichever folders they are in.
@@ -933,6 +1027,35 @@ impl Database {
             .collect()
     }
 
+    /// Moves everything out of the store with this number, and takes it off the list. Once this
+    /// returns `Ok`, the database can be opened without its folder, and has to be. The folder
+    /// can be deleted after the database is closed.
+    ///
+    /// Everything else goes on meanwhile. If the caller stops waiting, or the database is
+    /// closed, what has moved stays where it is. Data may then move back by itself.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::StoreFull`]: the others do not have enough room.
+    /// * [`Error::Invalid`]: there is no such store, or it is the last one.
+    /// * [`Error::Missing`]: this is not possible while a store is missing.
+    /// * [`Error::Damaged`], [`Error::Unavailable`] or [`Error::Io`]: something could not be
+    ///   read or written.
+    pub async fn drain(&self, store: u32) -> Result<(), Error> {
+        self.inner.numbered(store)?;
+        if let Some(missing) = self.inner.missing.first() {
+            return Err(Error::Missing(*missing));
+        }
+        let is_last = lock(&self.inner.file).members.stores.len() == 1;
+        let (Some(mover), false) = (&self.mover, is_last) else {
+            return Err(Error::Invalid("the last store cannot be removed"));
+        };
+        if self.inner.is_removed(store) {
+            return Ok(());
+        }
+        mover.signal().drain(store).await.map_err(no_answer)?
+    }
+
     /// The numbers of the stores that belong to the database, but were missing when it was
     /// opened.
     #[must_use]
@@ -957,7 +1080,19 @@ impl Database {
     /// Dropping the database does the same in the background. No confirmed commit is lost
     /// either way, but only after `close` is it certain that the folders can be opened
     /// again.
-    pub async fn close(self) {
+    pub async fn close(mut self) {
+        if let Some(mover) = self.mover.take() {
+            // It finishes the step that it is at.
+            let (ended, result) = oneshot::channel();
+            let end = move || {
+                mover.end();
+                let _ = ended.send(());
+            };
+            let thread = thread::Builder::new().name("staticdb-close".to_owned());
+            if thread.spawn(end).is_ok() {
+                let _ = result.await;
+            }
+        }
         let stores = self.inner.stores.iter();
         let closed: Vec<_> = stores.filter_map(|store| store.close()).collect();
         drop(self);

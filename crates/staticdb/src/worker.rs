@@ -85,8 +85,8 @@ type Answered<T> = oneshot::Sender<Result<T, Error>>;
 
 /// Something for the writer thread.
 enum Job {
-    /// It has a place in the queue until it is saved.
-    Commit(Waiting, Place),
+    /// It has a place in the queue until it is saved, unless it comes from the mover.
+    Commit(Waiting, Option<Place>),
     Compact(Answered<()>),
     /// Something was refused because there is too little room, so look for more.
     MakeRoom,
@@ -221,21 +221,13 @@ impl Store {
 
     /// Puts a commit into the queue. If the writer is gone, whoever waits for the commit gets
     /// an error.
-    pub fn send(&self, changes: Changes, ticket: Ticket, place: Place) {
+    pub fn send(&self, changes: Changes, ticket: Ticket, place: Option<Place>) {
         let waiting = Waiting {
             changes,
             ticket,
             refused: None,
         };
         let _ = self.jobs.send(Job::Commit(waiting, place));
-    }
-
-    /// Saves these changes, of which all have to be for this store, without a joint commit.
-    pub async fn commit(&self, changes: Changes) -> Result<(), Error> {
-        let place = self.place().await?;
-        let (reply, result) = oneshot::channel();
-        self.send(changes, Ticket::Own(reply), place);
-        result.await.map_err(|_| writer_stopped())?
     }
 
     /// Notes that something did not fit, and looks for room.
@@ -723,7 +715,7 @@ fn wake_others(store: &store::Store, background: &Background) {
 
 /// Takes the commits from the front of the queue that fit into one group. Those that need
 /// room in a full store will be refused.
-fn next_group(store: &store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waiting, Place)> {
+fn next_group(store: &store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waiting, Option<Place>)> {
     let mut group = Vec::new();
     let mut size = 0;
     while let Some(Job::Commit(waiting, _)) = jobs.front() {
@@ -785,7 +777,7 @@ fn commit(
     store: &mut store::Store,
     saver: &Signal,
     counters: &Counters,
-    group: Vec<(Waiting, Place)>,
+    group: Vec<(Waiting, Option<Place>)>,
 ) {
     // The places are free again at the end.
     let (group, _places): (Vec<_>, Vec<_>) = group.into_iter().unzip();

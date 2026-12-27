@@ -118,15 +118,6 @@ impl Ranges {
         }
         self.0 = rest;
     }
-
-    /// What is missing to have all hashes.
-    pub fn gaps(&self) -> Self {
-        let mut gaps = Self(vec![HashRange::ALL]);
-        for own in &self.0 {
-            gaps.remove(*own);
-        }
-        gaps
-    }
 }
 
 impl FromIterator<HashRange> for Ranges {
@@ -234,9 +225,8 @@ mod tests {
                 } else {
                     ranges.remove(one);
                 }
-                let gaps = ranges.gaps();
                 for (hash, has) in (0..).map(KeyHash).zip(model) {
-                    assert_eq!((ranges.contains(hash), gaps.contains(hash)), (has, !has));
+                    assert_eq!(ranges.contains(hash), has);
                 }
                 // They are in order, and never touch.
                 let pairs = ranges.0.windows(2);
@@ -251,12 +241,10 @@ mod tests {
     #[test]
     fn the_ends_of_all_hashes_are_ranges_too() {
         let mut ranges: Ranges = [HashRange::ALL].into_iter().collect();
-        assert!(ranges.gaps().is_empty());
         ranges.remove(range(u64::MAX, u64::MAX));
         ranges.remove(range(0, 0));
         assert_eq!(ranges.0, [range(1, u64::MAX - 1)]);
         let gaps = [range(0, 0), range(u64::MAX, u64::MAX)];
-        assert_eq!(ranges.gaps().0, gaps);
         ranges.add(gaps[0]);
         ranges.add(gaps[1]);
         assert_eq!(ranges.0, [HashRange::ALL]);

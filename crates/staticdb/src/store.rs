@@ -18,6 +18,7 @@
 pub(crate) mod tests;
 
 mod opening;
+mod scan;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -27,6 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use crate::compaction::{self, Failure, Goal, Limits};
 use crate::disk::{Disk, Lock, WriteError};
 use crate::error::Error;
+use crate::format::StoreFile;
 use crate::handover::{Handover, Taken};
 use crate::joint::{JointNo, JointPart, Reply, Settled, Verdict};
 pub(crate) use crate::large::Flushed;
@@ -35,8 +37,9 @@ use crate::levels::{Part, Tables};
 use crate::log::SaveError;
 use crate::manifest::{Change, MANIFEST, Manifest};
 use crate::memtable::Memtable;
+use crate::mover::Pace;
 use crate::object::{Change as KeyChange, Changes, CommitNo, DataType, MOST_SMALL, Object, Stored};
-use crate::pages::{PageFile, Pages, SLOT};
+use crate::pages::{OwnerId, PageFile, Pages, SLOT};
 use crate::ranges::{HashRange, Ranges, Territory};
 use crate::shard::{Bound, HashedKey, KeyHash, KeyHasher, KeyId};
 use crate::space::{Fill, Reserve, Space};
@@ -69,6 +72,8 @@ pub(crate) struct Settings {
     pub most_small: usize,
     /// How much space is kept free.
     pub reserve: Reserve,
+    /// How data moves between stores.
+    pub moving: Pace,
 }
 
 impl Settings {
@@ -80,6 +85,7 @@ impl Settings {
         merging: Limits::NORMAL,
         most_small: MOST_SMALL,
         reserve: Reserve::NORMAL,
+        moving: Pace::NORMAL,
     };
 }
 
@@ -405,6 +411,13 @@ impl Shared {
         Ok(None)
     }
 
+    /// Replaces the file that says which stores belong to the database.
+    pub fn write_store_file(&self, file: &StoreFile) -> Result<(), Error> {
+        self.check_running()?;
+        crate::members::write(&*self.disk, self.store_no, file)?;
+        Ok(())
+    }
+
     pub const fn store_no(&self) -> u32 {
         self.store_no
     }
@@ -485,6 +498,28 @@ impl Shared {
         self.freed.swap(false, Ordering::Relaxed)
     }
 
+    /// The large value of this key, unless it was replaced since.
+    pub fn large_value(&self, key: KeyId, owner: OwnerId) -> Option<Arc<Large>> {
+        let values = self.large.read().unwrap_or_else(PoisonError::into_inner);
+        values.get(key, owner)
+    }
+
+    /// For a sorted table that comes from another store.
+    pub fn builder(&self, first_commit: CommitNo) -> Builder<'_> {
+        Builder::new(&self.pages, first_commit, true)
+    }
+
+    /// How many tables are not merged yet, or came from other stores and are not even in the
+    /// manifest.
+    pub fn waiting_tables(&self) -> usize {
+        let tables = &self.now().0.tables;
+        tables.new.len() + tables.taken.len()
+    }
+
+    /// Whether merging also writes tables again only to get rid of what was given away. That
+    /// would be too early while more is being moved.
+    pub fn set_cleaning(&self, _is_wanted: bool) {}
+
     /// How many keys have a large value.
     pub fn large_values(&self) -> usize {
         let values = self.large.read();
@@ -504,7 +539,7 @@ impl Shared {
         self.check_disk();
         let _one_at_a_time = lock(&self.admission);
         self.check_room(Uploading::first_size(size))?;
-        Uploading::start(&self.pages, size).map_err(|error| self.not_uploaded(error))
+        Uploading::start(&self.pages, size).map_err(|error| self.not_written(error))
     }
 
     /// Writes the next part of a large value.
@@ -519,11 +554,11 @@ impl Shared {
             let _one_at_a_time = lock(&self.admission);
             self.check_room(u64::from(missing) * SLOT as u64)?;
             let result = upload.reserve(&self.pages, bytes.len());
-            result.map_err(|error| self.not_uploaded(error))?;
+            result.map_err(|error| self.not_written(error))?;
         }
         upload
             .write(file, bytes)
-            .map_err(|error| self.not_uploaded(error))
+            .map_err(|error| self.not_written(error))
     }
 
     fn check_room(&self, bytes: u64) -> Result<(), Error> {
@@ -536,7 +571,8 @@ impl Shared {
         }
     }
 
-    fn not_uploaded(&self, error: io::Error) -> Error {
+    /// The error if new data could not be written.
+    pub fn not_written(&self, error: io::Error) -> Error {
         match error.kind() {
             io::ErrorKind::StorageFull => Error::StoreFull(self.store_no),
             _ => Error::NotSaved(Arc::new(error)),

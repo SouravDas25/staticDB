@@ -240,7 +240,7 @@ async fn faults_during_an_upload_lose_nothing() {
 
 /// Polls a future this many times and then drops it. Gives its result if it was finished.
 async fn cancel_after<F: Future>(future: F, polls: usize) -> Option<F::Output> {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     for _ in 0..polls {
         let mut context = Context::from_waker(Waker::noop());
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {

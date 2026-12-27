@@ -479,6 +479,9 @@ impl State {
         if let Some(HandoverInfo::Give(range) | HandoverInfo::Take { range, .. }) = commit.handover
         {
             self.doubt.ranges.add(range);
+            // It must not claim the range either. It may have gone on to another store since,
+            // which then knows for certain that it has it.
+            self.territory.own.remove(range);
             self.large.retain(|_, (hash, _)| !range.contains(*hash));
         }
     }

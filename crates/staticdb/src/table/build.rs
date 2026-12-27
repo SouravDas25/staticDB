@@ -7,6 +7,7 @@ use super::filter::Filter;
 use super::index::Index;
 use super::{Entry, Head, Kind, NO_START, ObjectHead, START_SIZE, Table, write_labels};
 use crate::disk::WriteError;
+use crate::large::Flushed;
 use crate::manifest::TableInfo;
 use crate::object::{CommitNo, DataType};
 use crate::pages::{BLOCK, BLOCK_DATA, OwnerId, PageFile, Pages, SLOT_BLOCKS, write_block};
@@ -63,6 +64,11 @@ impl Unflushed {
             pages.flush()?;
         }
         Ok(tables.into_iter().map(|Self(table)| table).collect())
+    }
+
+    /// The flush has to be one that started after the table was finished.
+    pub fn after(self, _: &Flushed) -> Table {
+        self.0
     }
 }
 

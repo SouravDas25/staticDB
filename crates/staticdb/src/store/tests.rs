@@ -38,6 +38,11 @@ pub(crate) const SMALL: Settings = Settings {
         merging: 0,
         smallest_limit: 0,
     },
+    moving: Pace {
+        step: 5000,
+        large_step: 30_000,
+        check: std::time::Duration::from_millis(5),
+    },
 };
 /// Everything stays in one memory table.
 const LARGE: Settings = Settings {
