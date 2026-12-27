@@ -28,7 +28,7 @@ use crate::pages::PageFile;
 use crate::queue::Place as QueuePlace;
 use crate::ranges::HashRange;
 use crate::shard::{KeyHash, KeyHasher};
-use crate::store::{Found, Opening, Settings, Shared, Ticket, Value};
+use crate::store::{self, Found, Opening, Settings, Shared, Ticket, Value};
 use crate::stream::{ValueStream, no_answer, read_part, start_job};
 use crate::wal::Recovery;
 use crate::worker::{Status, Store, writer_stopped};
@@ -161,10 +161,13 @@ type Part = (usize, Changes);
 impl Map {
     /// Puts together what each store has. Every hash needs exactly one store, unless one is
     /// missing.
-    fn new(stores: &[Arc<Store>], is_complete: bool) -> Result<Self, Error> {
+    fn new<'a>(
+        stores: impl Iterator<Item = &'a Arc<Shared>>,
+        is_complete: bool,
+    ) -> Result<Self, Error> {
         let mut all: Vec<(HashRange, usize)> = Vec::new();
-        for (at, store) in stores.iter().enumerate() {
-            let territory = store.shared().territory();
+        for (at, store) in stores.enumerate() {
+            let territory = store.territory();
             all.extend(territory.own.iter().map(|range| (range, at)));
         }
         all.sort_by_key(|(range, _)| range.first);
@@ -279,66 +282,95 @@ pub(crate) struct Source {
     limit: Option<u64>,
 }
 
+/// All stores of a database, before their threads are started.
+struct Opened {
+    /// In the order of their numbers.
+    stores: Vec<(store::Store, Recovery)>,
+    missing: Vec<u32>,
+    /// The number of this opening.
+    opening: u64,
+    file: StoreFile,
+}
+
+/// Opens all stores, or makes a new database.
+fn open_stores(
+    sources: Vec<Source>,
+    settings: Settings,
+    without_missing: bool,
+) -> Result<Opened, Error> {
+    let mut places = Vec::new();
+    // One after another, so that the same folder twice is always noticed.
+    for source in sources {
+        let place = Place::open((source.open)()?, source.limit);
+        places.push(place.map_err(|error| name(error, &source.name))?);
+    }
+    let found = members::find(places, without_missing)?;
+
+    let secret = found.file.hash_secret;
+    let openings = for_each(found.stores, |member| {
+        let Member {
+            disk,
+            lock,
+            limit,
+            store_no,
+        } = member;
+        let opening = Opening::read(disk, lock, store_no, secret, settings, limit);
+        opening.map_err(|error| in_store(error, store_no))
+    })?;
+    let standings: Vec<_> = openings.iter().map(Opening::standing).collect();
+    let outcomes = settle(&standings).map_err(|Lost(store_no)| {
+        in_store(
+            wrong("a commit is missing that another store has"),
+            store_no,
+        )
+    })?;
+    // Every store writes down how it ended before anything else happens.
+    let mut stores = for_each(openings, |opening| {
+        let store_no = opening.store_no();
+        let result = opening.finish(&outcomes);
+        result.map_err(|error| in_store(error, store_no))
+    })?;
+
+    let is_complete = found.missing.is_empty();
+    let last = stores.iter().map(|(store, _)| store.last_opening()).max();
+    let opening = last.expect("there is at least one store") + 1;
+    if found.file.members.stores.len() > 1 {
+        for (store, _) in &mut stores {
+            store.start_opening(opening, is_complete.then_some(opening))?;
+        }
+    }
+    stores.iter().for_each(|(store, _)| store.start());
+    Ok(Opened {
+        stores,
+        missing: found.missing,
+        opening,
+        file: found.file,
+    })
+}
+
 impl Inner {
-    /// Opens all stores, or makes a new database.
+    /// Opens all stores and starts their threads.
     fn open(sources: Vec<Source>, settings: Settings, options: &Options) -> Result<Self, Error> {
-        let mut places = Vec::new();
-        // One after another, so that the same folder twice is always noticed.
-        for source in sources {
-            let place = Place::open((source.open)()?, source.limit);
-            places.push(place.map_err(|error| name(error, &source.name))?);
-        }
-        let found = members::find(places, options.without_missing)?;
-
-        let secret = found.file.hash_secret;
-        let openings = for_each(found.stores, |member| {
-            let Member {
-                disk,
-                lock,
-                limit,
-                store_no,
-            } = member;
-            let opening = Opening::read(disk, lock, store_no, secret, settings, limit);
-            opening.map_err(|error| in_store(error, store_no))
-        })?;
-        let standings: Vec<_> = openings.iter().map(Opening::standing).collect();
-        let outcomes = settle(&standings).map_err(|Lost(store_no)| {
-            in_store(
-                wrong("a commit is missing that another store has"),
-                store_no,
-            )
-        })?;
-        // Every store writes down how it ended before anything else happens.
-        let mut stores = for_each(openings, |opening| {
-            let store_no = opening.store_no();
-            let result = opening.finish(&outcomes);
-            result.map_err(|error| in_store(error, store_no))
-        })?;
-
-        let is_complete = found.missing.is_empty();
-        let last = stores.iter().map(|(store, _)| store.last_opening()).max();
-        let opening = last.expect("there is at least one store") + 1;
-        if found.file.members.stores.len() > 1 {
-            for (store, _) in &mut stores {
-                store.start_opening(opening, is_complete.then_some(opening))?;
-            }
-        }
-
-        let hasher = stores[0].0.shared().hasher().clone();
+        let opened = open_stores(sources, settings, options.without_missing)?;
+        let is_complete = opened.missing.is_empty();
+        let opening = opened.opening;
+        let shared = opened.stores.iter().map(|(store, _)| store.shared());
+        let map = Map::new(shared, is_complete)?;
+        let hasher = opened.stores[0].0.shared().hasher().clone();
         let start = |(store, recovery)| Store::start(store, recovery).map(Arc::new);
-        let stores: Vec<_> = stores.into_iter().map(start).collect::<io::Result<_>>()?;
-        let map = Map::new(&stores, is_complete)?;
+        let stores = opened.stores.into_iter().map(start);
+        let stores = stores.collect::<io::Result<_>>()?;
         let streams = (options.stream_memory / STREAM_MEMORY).clamp(1, Semaphore::MAX_PERMITS);
         Ok(Self {
             stores,
-            missing: found.missing,
+            missing: opened.missing,
             hasher,
             routing: RwLock::new(Routing { map, closed: None }),
             reopened: Notify::new(),
             last_joint: Mutex::new(JointNo { opening, count: 0 }),
             largest_value: options.largest_value,
             streams: Arc::new(Semaphore::new(streams)),
-            file: Mutex::new(found.file),
+            file: Mutex::new(opened.file),
         })
     }
 

@@ -69,6 +69,8 @@ struct State {
     name_changes: Vec<NameChange>,
     files: Vec<Contents>,
     fault: Fault,
+    /// Writing and flushing wait for a while.
+    is_held: bool,
     /// Files cannot be made longer with `set_size`, as on a full disk.
     is_full: bool,
     /// How much fits on the disk.
@@ -176,6 +178,7 @@ impl FakeDisk {
             name_changes: Vec::new(),
             files: Vec::new(),
             fault: Fault::None,
+            is_held: false,
             is_full: false,
             capacity: usize::MAX / 2,
             steps: 0,
@@ -222,6 +225,30 @@ impl FakeDisk {
         self.state().flushes
     }
 
+    /// Until this is dropped, writing and flushing wait.
+    pub fn hold(&self) -> impl Drop {
+        struct Held(FakeDisk);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.state().is_held = false;
+            }
+        }
+        self.state().is_held = true;
+        Held(self.clone())
+    }
+
+    /// The same, once the disk is not held.
+    fn state_for_step(&self) -> MutexGuard<'_, State> {
+        loop {
+            let state = self.state();
+            if !state.is_held {
+                return state;
+            }
+            drop(state);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     pub fn power_is_off(&self) -> bool {
         self.state().power_off
     }
@@ -237,6 +264,7 @@ impl FakeDisk {
             name_changes: state.name_changes.clone(),
             files: state.files.clone(),
             fault: Fault::None,
+            is_held: false,
             is_full: false,
             capacity: state.capacity,
             steps: 0,
@@ -278,6 +306,7 @@ impl FakeDisk {
             name_changes: Vec::new(),
             files,
             fault: Fault::None,
+            is_held: false,
             is_full: false,
             capacity: state.capacity,
             steps: 0,
@@ -540,7 +569,7 @@ impl DiskFile for FakeFile {
     }
 
     fn write_at(&self, bytes: &[u8], position: u64) -> io::Result<usize> {
-        let mut state = self.disk.state();
+        let mut state = self.disk.state_for_step();
         let end = usize::try_from(position).unwrap() + bytes.len();
         state.check_room(self.file, end)?;
         let step = state.step();
@@ -581,7 +610,7 @@ impl DiskFile for FakeFile {
     }
 
     fn flush(&self) -> io::Result<()> {
-        let mut state = self.disk.state();
+        let mut state = self.disk.state_for_step();
         let step = state.step();
         state.flushes += 1;
         let forget = matches!((&step, state.fault), (Step::Fail, Fault::Forget(_)));

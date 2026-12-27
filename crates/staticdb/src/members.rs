@@ -155,7 +155,7 @@ fn make(places: Vec<Place>) -> Result<Found, Error> {
 }
 
 /// Gives every store the share of all hashes that its limit has of all limits.
-fn divide(limits: &[u64]) -> Vec<Ranges> {
+pub(crate) fn divide(limits: &[u64]) -> Vec<Ranges> {
     let total: u128 = limits.iter().copied().map(u128::from).sum();
     let mut before = 0;
     let mut first = 0;

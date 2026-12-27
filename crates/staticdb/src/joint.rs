@@ -56,13 +56,11 @@ pub(crate) struct Notes {
 impl Notes {
     pub fn add(&mut self, settled: &Settled) {
         let up_to = settled.up_to;
-        if up_to.opening >= self.oldest && up_to != JointNo::default() {
+        if up_to != JointNo::default() {
             let last = self.settled.entry(up_to.opening).or_default();
             *last = up_to.count.max(*last);
         }
-        let given_up = settled.given_up.iter();
-        let given_up = given_up.filter(|number| number.opening >= self.oldest);
-        self.given_up.extend(given_up);
+        self.given_up.extend(&settled.given_up);
     }
 
     /// Notes that the database was opened again.
@@ -244,7 +242,7 @@ impl Joint {
         wake: Vec<Wake>,
         reply: Reply,
         then: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Vec<JointPart> {
+    ) -> Vec<Arc<JointPart>> {
         assert_eq!(head.stores.len(), wake.len());
         let count = wake.len();
         let joint = Arc::new(Self {
@@ -262,9 +260,9 @@ impl Joint {
                 is_visible: false,
             }),
         });
-        let part = |at| JointPart {
-            joint: Arc::clone(&joint),
-            at,
+        let part = |at| {
+            let joint = Arc::clone(&joint);
+            Arc::new(JointPart { joint, at })
         };
         (0..count).map(part).collect()
     }

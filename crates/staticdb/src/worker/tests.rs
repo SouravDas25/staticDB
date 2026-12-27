@@ -15,6 +15,7 @@ use crate::disk::fake::{FakeDisk, Fault, Random};
 use crate::disk::{Disk, RealDisk};
 use crate::object::{DataType, Object, Upload};
 use crate::space::Reserve;
+use crate::store::tests::waiting;
 use crate::store::{Settings, Value};
 use crate::stream::ValueStream;
 
@@ -128,7 +129,7 @@ fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<(), Error>>) {
     let (reply, result) = oneshot::channel();
     let ticket = Ticket::Own(reply);
     let place = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    (Job::Commit(Waiting { changes, ticket }, place), result)
+    (Job::Commit(waiting(changes, ticket), place), result)
 }
 
 /// Only the changes of a job.

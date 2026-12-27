@@ -15,11 +15,11 @@
 //! See `worker` for the part that programs use.
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 mod opening;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -149,10 +149,27 @@ struct Extra {
     moves: Vec<Move>,
     /// Tables that came from other stores.
     taken: Vec<Part>,
-    /// The last joint commit that is settled.
-    settled: JointNo,
+    /// The last joint commit that is settled, for each opening.
+    settled: BTreeMap<u64, u64>,
     /// Those that do not count. There is no part if it is from before a crash.
     given_up: Vec<(JointNo, Option<Arc<JointPart>>)>,
+}
+
+impl Extra {
+    /// Everything up to this one is settled. They always come in order.
+    fn settle(&mut self, number: JointNo) {
+        if number != JointNo::default() {
+            self.settled.insert(number.opening, number.count);
+        }
+    }
+
+    fn last_settled(&self) -> JointNo {
+        let last = self.settled.last_key_value();
+        last.map_or_else(JointNo::default, |(&opening, &count)| JointNo {
+            opening,
+            count,
+        })
+    }
 }
 
 /// The new large value of a key, or `None` if it no longer has one.
@@ -648,7 +665,10 @@ impl Shared {
             return Ok(());
         };
         self.check_running()?;
-        let last_saved = lock(&self.listed).last_commit;
+        let (last_saved, oldest) = {
+            let listed = lock(&self.listed);
+            (listed.last_commit, listed.oldest)
+        };
         let table = self
             .build(&full.recent.memory, CommitNo(last_saved.0 + 1))
             .map_err(|error| self.write_failed(error))?;
@@ -672,13 +692,16 @@ impl Shared {
         changes.push(Change::Saved(full.last_commit));
         let large = extra.large.iter();
         changes.extend(large.map(|(key, value)| Change::LargeValue(*key, value.clone())));
-        if extra.settled != JointNo::default() {
-            changes.push(Change::Settled(extra.settled));
+        // Older ones are settled in all stores, so nobody asks any more.
+        for (&opening, &count) in extra.settled.range(oldest..) {
+            changes.push(Change::Settled(JointNo { opening, count }));
         }
         let given_up = extra.given_up.iter();
         // Usually all stores have written down by now that it is over.
-        let given_up = given_up
-            .filter(|(_, part)| part.as_ref().is_none_or(|part| !part.is_noted_everywhere()));
+        let given_up = given_up.filter(|(number, part)| {
+            let is_over = |part: &Arc<JointPart>| part.is_noted_everywhere();
+            number.opening >= oldest && !part.as_ref().is_some_and(is_over)
+        });
         changes.extend(given_up.map(|(number, _)| Change::GivenUp(*number)));
         if !extra.moves.is_empty() {
             for step in &extra.moves {
@@ -786,7 +809,16 @@ impl Shared {
                 return Err(io::Error::new(error.kind(), error));
             }
             Err(Failure::Read(error)) => return Err(io::Error::other(error)),
-            Err(Failure::Write(error)) => return Err(self.write_failed(error)),
+            Err(Failure::Write(error)) => {
+                let error = self.write_failed(error);
+                let is_lowered = self.pages.limit() > self.space.most_pages();
+                if error.kind() == io::ErrorKind::StorageFull && is_lowered {
+                    // The room that was left after the limit was lowered is used up. Without
+                    // some more, nothing could ever be freed again.
+                    self.limit_pages(true);
+                }
+                return Err(error);
+            }
             Err(Failure::Interrupted) => return Err(io::ErrorKind::Interrupted.into()),
         };
         self.record(&step.changes(&merged), |layers, _| {
@@ -816,10 +848,18 @@ impl Shared {
 
     /// Whether another memory table can be saved. If not, merging makes room for it.
     pub fn has_room_for_table(&self) -> bool {
-        let tables = &self.now().0.tables;
+        let layers = self.now().0;
+        // Merging needs some room itself. If tables took the last of it, nothing could ever be
+        // freed again.
+        let table = layers
+            .full
+            .first()
+            .map_or(0, |full| full.recent.memory.memory());
+        let needed = table.div_ceil(SLOT) as u64 + u64::from(self.limits.most_room());
+        let has_room = u64::from(self.pages.room()) >= needed;
         // If damage keeps the tables from being merged, more of them are the lesser evil.
-        tables.new.len() < MOST_NEW_TABLES
-            || compaction::pick(tables, &self.limits, self.goal()).is_none()
+        (has_room && layers.tables.new.len() < MOST_NEW_TABLES)
+            || compaction::pick(&layers.tables, &self.limits, self.goal()).is_none()
     }
 
     /// How many tables came from memory and are not merged yet.
@@ -944,6 +984,8 @@ fn taken_part(taken: &Taken, number: CommitNo) -> Option<Part> {
 pub(crate) struct Waiting {
     pub changes: Changes,
     pub ticket: Ticket,
+    /// Set if it is certain already that it will not be saved.
+    pub refused: Option<Error>,
 }
 
 /// Who has to know what becomes of a commit.
@@ -951,7 +993,7 @@ pub(crate) enum Ticket {
     /// All of it is in this store.
     Own(Reply),
     /// Other stores have parts of it too.
-    Part(JointPart),
+    Part(Arc<JointPart>),
 }
 
 /// A commit that is saved, but not shown to readers yet.
@@ -963,7 +1005,7 @@ struct Pending {
     /// The WAL file that it is in, and where its changes go.
     file_no: u64,
     recent: Arc<Recent>,
-    /// It is written down that it was given up.
+    /// It is written down that it was given up, or it will be with the next group.
     is_noted: bool,
 }
 
@@ -1007,7 +1049,13 @@ impl Store {
     /// Whether that also has to wait for other stores, because the table has joint commits
     /// that are not settled.
     pub fn must_wait_for_others(&self) -> bool {
-        self.must_wait() && !self.shared.has_full_table()
+        if !self.memory_is_full() {
+            return false;
+        }
+        // Both have to be true at the same moment. Another thread may save the table right now,
+        // and after that, nobody wakes this one.
+        let full = &self.shared.now().0.full;
+        full.len() >= MOST_WAITING && !full[0].is_complete()
     }
 
     fn memory_is_full(&self) -> bool {
@@ -1039,35 +1087,46 @@ impl Store {
     ///
     /// Together they must fit in one group. See `format::MAX_ENTRIES`. Large values have to
     /// be on the disk already.
-    pub fn save(&mut self, mut group: Vec<Waiting>) {
-        // There is no point in saving a part if another one is missing.
-        for waiting in group.extract_if(.., |waiting| waiting.is_given_up()) {
-            self.skip(waiting);
+    pub fn save(&mut self, group: Vec<Waiting>) {
+        // Joint commits that are not saved stay in their place. See `Store::skip`.
+        let mut admitted: Vec<(Waiting, bool)> = Vec::with_capacity(group.len());
+        for mut waiting in group {
+            let refused = waiting.refused.take().or_else(|| {
+                let before = admitted.iter().map(|(before, _)| &before.changes);
+                let can_have = self.can_have(&waiting.changes, before);
+                let wrong = || Error::Invalid("the keys do not belong to this store");
+                (!can_have).then(wrong)
+            });
+            match (refused, &waiting.ticket) {
+                (Some(error), Ticket::Own(_)) => self.refuse_one(waiting, &error),
+                (Some(error), Ticket::Part(part)) => {
+                    part.failed(error);
+                    self.note_skipped(&Arc::clone(part));
+                    admitted.push((waiting, false));
+                }
+                // There is no point in saving a part if another one is missing.
+                (None, Ticket::Part(part)) if part.verdict() == Verdict::GivenUp => {
+                    self.note_skipped(&Arc::clone(part));
+                    admitted.push((waiting, false));
+                }
+                (None, _) => admitted.push((waiting, true)),
+            }
         }
-        if let Err(error) = self.prepare(&mut group) {
-            return self.refuse(group, &error);
-        }
-        if group.is_empty() {
-            return self.settle();
-        }
-
-        let first = self.last_commit.0 + 1;
-        let commits = (first..).map(CommitNo).zip(&group);
-        let commits = commits.map(|(number, waiting)| {
-            let joint = match &waiting.ticket {
-                Ticket::Own(_) => None,
-                Ticket::Part(part) => Some(part.head()),
-            };
-            (number, joint, &waiting.changes)
-        });
-        let size = self.wal.size();
-        let result = self.wal.save(self.note.as_ref(), commits);
-        if let Err(error) = self.check_wal(result) {
-            return self.refuse(group, &error);
-        }
-        self.shared.space.wal_grew(self.wal.size() - size);
-        self.note_is_saved();
-        for waiting in group {
+        let has_any = admitted.iter().any(|(_, is_saved)| *is_saved);
+        let result = if has_any {
+            self.write(&admitted)
+        } else {
+            Ok(())
+        };
+        for (waiting, is_saved) in admitted {
+            if !is_saved {
+                self.skip(waiting);
+                continue;
+            }
+            if let Err(error) = &result {
+                self.refuse_one(waiting, error);
+                continue;
+            }
             self.last_commit.0 += 1;
             if let Ticket::Part(part) = &waiting.ticket {
                 part.saved();
@@ -1078,35 +1137,43 @@ impl Store {
         self.settle();
     }
 
-    /// Checks whether the store can save something now.
-    fn prepare(&mut self, group: &mut Vec<Waiting>) -> Result<(), Error> {
+    /// Writes those that are to be saved to the WAL.
+    fn write(&mut self, group: &[(Waiting, bool)]) -> Result<(), Error> {
         if self.shared.is_stopped() {
             return Err(Error::Unavailable);
         }
-        let is_wrong = |waiting: &mut Waiting| !self.can_have(&waiting.changes);
-        let wrong: Vec<_> = group.extract_if(.., is_wrong).collect();
-        if !wrong.is_empty() {
-            self.refuse(
-                wrong,
-                &Error::Invalid("the keys do not belong to this store"),
-            );
-        }
-        if self.memory_is_full() && !group.is_empty() {
+        if self.memory_is_full() {
             assert!(!self.must_wait(), "a full table has to be saved first");
             self.start_memory_table()?;
         }
+        let first = self.last_commit.0 + 1;
+        let commits = group.iter().filter(|(_, is_saved)| *is_saved);
+        let commits = (first..).map(CommitNo).zip(commits);
+        let commits = commits.map(|(number, (waiting, _))| {
+            let joint = match &waiting.ticket {
+                Ticket::Own(_) => None,
+                Ticket::Part(part) => Some(part.head()),
+            };
+            (number, joint, &waiting.changes)
+        });
+        let size = self.wal.size();
+        let result = self.wal.save(self.note.as_ref(), commits);
+        self.check_wal(result)?;
+        self.shared.space.wal_grew(self.wal.size() - size);
+        self.note_is_saved();
         Ok(())
     }
 
     /// Checks whether these keys belong to this store, or can be given away or taken. The
     /// database makes sure of it, but if it was ever wrong, data would be lost.
-    fn can_have(&self, changes: &Changes) -> bool {
+    fn can_have<'a>(
+        &'a self,
+        changes: &Changes,
+        before: impl Iterator<Item = &'a Changes>,
+    ) -> bool {
         let territory = self.shared.territory();
-        let mut handovers = self
-            .pending
-            .iter()
-            .filter_map(|before| before.changes.handover());
-        let is_moving = handovers.next();
+        let pending = self.pending.iter().map(|pending| &pending.changes);
+        let is_moving = pending.chain(before).find_map(Changes::handover);
         if let Some(handover) = changes.handover() {
             // One after another.
             return is_moving.is_none()
@@ -1122,8 +1189,8 @@ impl Store {
             Some(Handover::Give(range)) => Some(*range),
             _ => None,
         };
-        let hashes = changes.iter().map(|(key, _)| self.shared.hasher.hash(key));
-        hashes.into_iter().all(|hash| {
+        let mut hashes = changes.iter().map(|(key, _)| self.shared.hasher.hash(key));
+        hashes.all(|hash| {
             territory.own.contains(hash) && gone.is_none_or(|gone| !gone.contains(hash))
         })
     }
@@ -1131,24 +1198,38 @@ impl Store {
     /// Tells everybody that their commit was not saved.
     pub fn refuse(&mut self, group: Vec<Waiting>, error: &Error) {
         for waiting in group {
-            match waiting.ticket {
-                Ticket::Own(reply) => {
-                    // The caller may have stopped waiting, here and below.
-                    let _ = reply.send(Err(error.clone()));
-                }
-                Ticket::Part(ref part) => {
-                    part.failed(error.clone());
-                    self.skip(waiting);
-                }
-            }
+            self.refuse_one(waiting, error);
         }
         self.settle();
     }
 
+    fn refuse_one(&mut self, waiting: Waiting, error: &Error) {
+        match waiting.ticket {
+            Ticket::Own(reply) => {
+                // The caller may have stopped waiting.
+                let _ = reply.send(Err(error.clone()));
+            }
+            Ticket::Part(ref part) => {
+                part.failed(error.clone());
+                self.note_skipped(&Arc::clone(part));
+                self.skip(waiting);
+            }
+        }
+    }
+
     /// Remembers to write down that this part will never be there. Otherwise it would later
-    /// look as if it had been settled like those before and after it.
+    /// look as if it had been settled like those before and after it. That is why it has to
+    /// be written at the latest together with the next part.
+    fn note_skipped(&mut self, part: &Arc<JointPart>) {
+        let note = self.note.get_or_insert_default();
+        note.given_up.push(part.number());
+        self.unnoted.push(Arc::clone(part));
+    }
+
+    /// Keeps the place of a part that is not saved in the order of all others.
     fn skip(&mut self, waiting: Waiting) {
-        let pending = self.pending(None, waiting);
+        let mut pending = self.pending(None, waiting);
+        pending.is_noted = true;
         self.pending.push_back(pending);
     }
 
@@ -1349,13 +1430,12 @@ impl Store {
     fn end_part(&mut self, number: JointNo, given_up: Option<bool>) {
         let first = self.pending.pop_front().expect("there is one");
         let mut extra = lock(&first.recent.extra);
-        extra.settled = number;
+        extra.settle(number);
         let note = self.note.get_or_insert_default();
         note.up_to = number;
         if let Some(is_noted) = given_up
             && let Ticket::Part(part) = first.ticket
         {
-            let part = Arc::new(part);
             extra.given_up.push((number, Some(Arc::clone(&part))));
             if !is_noted {
                 note.given_up.push(number);
@@ -1442,12 +1522,6 @@ impl Store {
     pub fn is_stopped(&self) -> bool {
         assert!(self.shared.is_stopped() || !self.wal.is_stopped());
         self.shared.is_stopped()
-    }
-}
-
-impl Waiting {
-    fn is_given_up(&self) -> bool {
-        matches!(&self.ticket, Ticket::Part(part) if part.verdict() == Verdict::GivenUp)
     }
 }
 

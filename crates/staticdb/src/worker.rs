@@ -222,7 +222,11 @@ impl Store {
     /// Puts a commit into the queue. If the writer is gone, whoever waits for the commit gets
     /// an error.
     pub fn send(&self, changes: Changes, ticket: Ticket, place: Place) {
-        let waiting = Waiting { changes, ticket };
+        let waiting = Waiting {
+            changes,
+            ticket,
+            refused: None,
+        };
         let _ = self.jobs.send(Job::Commit(waiting, place));
     }
 
@@ -420,17 +424,21 @@ fn start_saver(
         if !shared.has_full_table() || shared.is_closing() {
             return Ok(false);
         }
-        merger.wait_until(|| shared.has_room_for_table() || shared.is_closing())?;
-        let mut result = shared.save_full_table();
+        let attempt = || {
+            merger.wait_until(|| shared.has_room_for_table() || shared.is_closing())?;
+            shared.save_full_table().map_err(Arc::new)
+        };
+        let mut result = attempt();
         for _ in 0..MERGE_ROUNDS {
             match &result {
-                // Merging may be using the last room right now, and makes more of it.
+                // Merging may be using the last room right now, and makes more of it. It can also
+                // have failed itself, because this thread used that room just before.
                 Err(error) if error.kind() == io::ErrorKind::StorageFull => merger.wait_a_round(),
                 _ => break,
             }
-            result = shared.save_full_table();
+            result = attempt();
         }
-        result.map_err(Arc::new)?;
+        result?;
         merger.wake();
         Ok(true)
     };
@@ -676,7 +684,7 @@ fn run(store: &mut store::Store, background: &Background, counters: &Counters, q
     loop {
         // Other stores may have settled something.
         store.settle();
-        see_to_tables(store, background);
+        wake_others(store, background);
         // If a full memory table waits for another store, it cannot be saved yet, and nothing
         // can be added.
         if jobs.is_empty() || store.must_wait_for_others() {
@@ -692,8 +700,9 @@ fn run(store: &mut store::Store, background: &Background, counters: &Counters, q
         }
         let group = next_group(store, &mut jobs);
         if !group.is_empty() {
-            commit(store, &background.saver.signal, counters, group);
-            see_to_tables(store, background);
+            let saver = &background.saver.signal;
+            commit(store, saver, counters, group);
+            save_early_if_worth(store, saver);
         } else if let Some(job) = jobs.pop_front() {
             do_job(store, background, job);
         }
@@ -702,16 +711,19 @@ fn run(store: &mut store::Store, background: &Background, counters: &Counters, q
 }
 
 /// Wakes the threads that have something to do now.
-fn see_to_tables(store: &mut store::Store, background: &Background) {
+fn wake_others(store: &store::Store, background: &Background) {
     if store.shared().has_freed_slots() {
         background.merger.signal.wake();
     }
-    save_early_if_worth(store, &background.saver.signal);
+    // A full table may have waited for a joint commit.
+    if store.shared().has_full_table() {
+        background.saver.signal.wake();
+    }
 }
 
 /// Takes the commits from the front of the queue that fit into one group. Those that need
-/// room in a full store are refused.
-fn next_group(store: &mut store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waiting, Place)> {
+/// room in a full store will be refused.
+fn next_group(store: &store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waiting, Place)> {
     let mut group = Vec::new();
     let mut size = 0;
     while let Some(Job::Commit(waiting, _)) = jobs.front() {
@@ -719,13 +731,11 @@ fn next_group(store: &mut store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waitin
         if size > MAX_ENTRIES {
             break;
         }
-        let Some(Job::Commit(waiting, place)) = jobs.pop_front() else {
+        let Some(Job::Commit(mut waiting, place)) = jobs.pop_front() else {
             unreachable!("it was just there");
         };
         if waiting.changes.needs_room() && store.shared().is_full() {
-            let error = Error::StoreFull(store.shared().store_no());
-            store.refuse(vec![waiting], &error);
-            continue;
+            waiting.refused = Some(Error::StoreFull(store.shared().store_no()));
         }
         group.push((waiting, place));
     }

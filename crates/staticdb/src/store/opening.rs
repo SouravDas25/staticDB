@@ -191,8 +191,8 @@ impl Opening {
         }
     }
 
-    /// Gets ready for new commits, now that it is known what counts. If something is in
-    /// doubt, the store can only be read.
+    /// Gets ready for new commits, now that it is known what counts. [`Store::start`] has to
+    /// follow.
     pub fn finish(
         mut self,
         outcomes: &BTreeMap<JointNo, Outcome>,
@@ -279,16 +279,14 @@ impl Opening {
             unnoted: Vec::new(),
             _lock: self.lock,
         };
-        if is_in_doubt {
-            store.shared.stop();
-        } else if !was_settled {
+        if !is_in_doubt && !was_settled {
             // From now on, this store no longer needs the others to know what counts.
             let given_up = outcomes
                 .iter()
                 .filter(|(_, outcome)| **outcome == Outcome::GivenUp);
             let given_up = given_up.map(|(number, _)| *number);
             store.note = Some(Settled {
-                up_to: lock(&store.recent.extra).settled.max(last_settled(&store)),
+                up_to: last_settled(&store),
                 given_up: given_up.collect(),
             });
             store.save_note()?;
@@ -300,7 +298,8 @@ impl Opening {
 /// The last joint commit that was settled, whichever memory table it is in.
 fn last_settled(store: &Store) -> JointNo {
     let full = &store.shared.now().0.full;
-    let settled = full.iter().map(|full| lock(&full.recent.extra).settled);
+    let recents = full.iter().map(|full| &full.recent).chain([&store.recent]);
+    let settled = recents.map(|recent| lock(&recent.extra).last_settled());
     settled.max().unwrap_or_default()
 }
 
@@ -318,18 +317,26 @@ impl Store {
         lock(&self.shared.listed).opening
     }
 
-    /// Notes the number of this opening. No joint commit may get it before. If everything from
-    /// before `oldest` is settled in all stores, and written down, that is noted as well.
+    /// Notes the number of this opening, which no joint commit may get before. If everything
+    /// from before `oldest` is settled in all stores, and written down, that is noted as well.
+    ///
+    /// A store with something in doubt has to note it too. Otherwise the number could be used
+    /// again when others are missing, and two joint commits would look like one.
     pub fn start_opening(&mut self, opening: u64, oldest: Option<u64>) -> Result<(), Error> {
-        if self.shared.is_stopped() {
-            // Something is in doubt, so it takes part in nothing.
-            return Ok(());
-        }
         let oldest = oldest.unwrap_or(lock(&self.shared.listed).oldest);
         let change = Change::Opening(opening, oldest);
-        self.shared
-            .record(&[change], |_, listed| listed.opening = opening)?;
+        self.shared.record(&[change], |_, listed| {
+            listed.opening = opening;
+            listed.oldest = oldest;
+        })?;
         Ok(())
+    }
+
+    /// Lets the store be used. If something is in doubt, it can only be read.
+    pub fn start(&self) {
+        if !self.shared.now().0.doubt.is_empty() {
+            self.shared.stop();
+        }
     }
 }
 
@@ -338,7 +345,7 @@ impl State {
         self.notes.add(settled);
         // The manifest has to know it before the WAL file is deleted. Earlier does no harm.
         let extra = &mut self.recent.extra;
-        extra.settled = extra.settled.max(settled.up_to);
+        extra.settle(settled.up_to);
         let given_up = settled.given_up.iter();
         extra
             .given_up
@@ -370,7 +377,7 @@ impl State {
                         }
                         counts = outcome == Outcome::Counts;
                         let extra = &mut self.recent.extra;
-                        extra.settled = extra.settled.max(number);
+                        extra.settle(number);
                         if !counts {
                             extra.given_up.push((number, None));
                         }
@@ -462,14 +469,17 @@ impl State {
     /// Notes that nobody knows whether this commit counts.
     fn doubt(&mut self, commit: &Commit) {
         self.last_commit = commit.number;
-        let keys = commit.changes.iter();
-        let keys = keys.map(|(key, ..)| self.hasher.id(key));
-        self.doubt.keys.extend(keys);
-        match &commit.handover {
-            None => {}
-            Some(HandoverInfo::Give(range) | HandoverInfo::Take { range, .. }) => {
-                self.doubt.ranges.add(*range);
-            }
+        for (key, ..) in &commit.changes {
+            let id = self.hasher.id(key);
+            self.doubt.keys.insert(id);
+            // If it counts, the old value was replaced, and something else can have its slots.
+            // Nobody can read it now anyway, and the store writes nothing until this is clear.
+            self.large.remove(&id);
+        }
+        if let Some(HandoverInfo::Give(range) | HandoverInfo::Take { range, .. }) = commit.handover
+        {
+            self.doubt.ranges.add(range);
+            self.large.retain(|_, (hash, _)| !range.contains(*hash));
         }
     }
 }

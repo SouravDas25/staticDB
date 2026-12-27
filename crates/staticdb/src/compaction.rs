@@ -22,7 +22,7 @@ use crate::error::Error;
 use crate::levels::{Part, Tables};
 use crate::manifest::Change;
 use crate::object::CommitNo;
-use crate::pages::{PageFile, Pages};
+use crate::pages::{PageFile, Pages, SLOT_BLOCKS};
 use crate::shard::{Bound, KeyHash, KeyHasher};
 use crate::table::{Builder, Cursor, Kind, Unflushed};
 
@@ -52,6 +52,15 @@ impl Limits {
         new_together: 1 << 17,   // 512 MiB
         step: 1 << 16,           // 256 MiB
     };
+}
+
+impl Limits {
+    /// About the most slots that one step takes before it gives others back.
+    pub const fn most_room(&self) -> u32 {
+        let blocks = self.new_together + self.step;
+        // The last slot of each table is only partly used.
+        (blocks + self.table).div_ceil(SLOT_BLOCKS) + blocks / self.table
+    }
 }
 
 /// What merging is for.

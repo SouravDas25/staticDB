@@ -133,12 +133,12 @@ fn each_opening_has_its_own_last_commit() {
     notes.add(&settled(4, 2));
     // The order does not matter.
     notes.add(&settled(3, 8));
-    let counts = |opening, count| notes.counts(JointNo { opening, count });
-    assert_eq!(counts(3, 10), Some(true));
-    assert_eq!(counts(3, 11), None);
-    assert_eq!(counts(4, 2), Some(true));
-    assert_eq!(counts(4, 3), None);
-    assert_eq!(counts(5, 1), None);
+    let counts = |notes: &Notes, opening, count| notes.counts(JointNo { opening, count });
+    assert_eq!(counts(&notes, 3, 10), Some(true));
+    assert_eq!(counts(&notes, 3, 11), None);
+    assert_eq!(counts(&notes, 4, 2), Some(true));
+    assert_eq!(counts(&notes, 4, 3), None);
+    assert_eq!(counts(&notes, 5, 1), None);
 
     // Once everything before the last opening is settled everywhere, it is forgotten.
     notes.given_up.insert(JointNo {
@@ -147,9 +147,11 @@ fn each_opening_has_its_own_last_commit() {
     });
     notes.open(5, 4);
     assert_eq!((notes.settled.len(), notes.given_up.len()), (1, 0));
-    // What is still in the WAL does not bring it back.
+    // What is still in the WAL says it again, for the parts that are there too. Until it was
+    // read, nobody may think that they count.
+    assert_eq!(counts(&notes, 3, 4), None);
     notes.add(&settled(3, 12));
-    assert_eq!(notes.settled.len(), 1);
+    assert_eq!(counts(&notes, 3, 4), Some(true));
 }
 
 /// A copy of a store from long ago does not go together with the others.
@@ -163,7 +165,7 @@ fn a_store_that_went_back_in_time_is_noticed() {
     assert_eq!(settle(&[old, new]), Ok(BTreeMap::new()));
 }
 
-fn start(count: usize) -> (Vec<JointPart>, oneshot::Receiver<Result<(), Error>>) {
+fn start(count: usize) -> (Vec<Arc<JointPart>>, oneshot::Receiver<Result<(), Error>>) {
     let (reply, result) = oneshot::channel();
     let numbers: Vec<_> = (1..).take(count).collect();
     let wake = numbers.iter().map(|_| Arc::new(|| {}) as Wake).collect();

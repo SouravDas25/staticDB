@@ -13,13 +13,13 @@ use crate::table::Cursor;
 use crate::wal::Recovery;
 
 /// More than any test writes.
-const NO_LIMIT: Option<u64> = Some(1 << 40);
+pub(crate) const NO_LIMIT: Option<u64> = Some(1 << 40);
 
 const STORE: &str = "STORE";
 const FIRST_WAL: &str = "wal/000001.wal";
 /// Tables are full after a few commits, only some of their heads fit in memory, and the
 /// manifest is often written again.
-const SMALL: Settings = Settings {
+pub(crate) const SMALL: Settings = Settings {
     memory_table: 6000,
     heads: 1500,
     growth: 4,
@@ -45,7 +45,15 @@ const LARGE: Settings = Settings {
     ..SMALL
 };
 
-type Objects = BTreeMap<String, Object>;
+pub(crate) type Objects = BTreeMap<String, Object>;
+
+pub(crate) fn waiting(changes: Changes, ticket: Ticket) -> Waiting {
+    Waiting {
+        changes,
+        ticket,
+        refused: None,
+    }
+}
 
 impl Store {
     /// Opens a store that is a database of its own, and makes a new one if there is none.
@@ -64,7 +72,9 @@ impl Store {
         let secret = found.file.hash_secret;
         let opening = Opening::read(disk, lock, store_no, secret, settings, limit)?;
         let outcomes = settle(&[opening.standing()]).unwrap();
-        opening.finish(&outcomes)
+        let (store, recovery) = opening.finish(&outcomes)?;
+        store.start();
+        Ok((store, recovery))
     }
 
     /// Saves these commits together and gives the number of the first one.
@@ -75,7 +85,7 @@ impl Store {
                 let (reply, result) = tokio::sync::oneshot::channel();
                 let changes = changes.clone();
                 let ticket = Ticket::Own(reply);
-                (Waiting { changes, ticket }, result)
+                (waiting(changes, ticket), result)
             })
             .unzip();
         let count = results.len() as u64;
@@ -92,13 +102,16 @@ fn open(disk: &FakeDisk, settings: Settings) -> Result<(Store, Recovery), Error>
 }
 
 /// Every key and its object, read from everywhere. It also checks that everything is where
-/// it belongs.
-fn objects(store: &Store) -> Objects {
+/// it belongs. What is left of keys that were given away does not count.
+pub(crate) fn objects(store: &Store) -> Objects {
     let shared = store.shared();
     let layers = shared.now().0;
     let mut file = shared.open_file().unwrap();
     let mut newest = BTreeMap::new();
     let mut add = |key: String, commit_no: CommitNo, stored: Option<Stored>| {
+        if !layers.territory.own.contains(shared.hasher.hash(&key)) {
+            return;
+        }
         if let Some((older, _)) = newest.insert(key, (commit_no, stored)) {
             assert!(older < commit_no, "an older change is above a newer one");
         }
@@ -119,7 +132,7 @@ fn objects(store: &Store) -> Objects {
             }
         }
     }
-    for part in &layers.tables.new {
+    for part in layers.tables.taken.iter().chain(&layers.tables.new) {
         for (key, commit_no, stored) in scan(shared, part, &mut file) {
             add(key, commit_no, stored);
         }
@@ -153,7 +166,7 @@ fn objects(store: &Store) -> Objects {
 }
 
 /// The whole value.
-fn read(value: Value, file: &mut PageFile) -> Object {
+pub(crate) fn read(value: Value, file: &mut PageFile) -> Object {
     match value {
         Value::Small(object) => object,
         Value::Large(data_type, large) => Object {
@@ -313,7 +326,7 @@ fn here(found: Found) -> Option<Value> {
 }
 
 /// Every slot is either free or belongs to exactly one table or large value.
-fn check_slots(store: &Store) {
+pub(crate) fn check_slots(store: &Store) {
     assert_eq!(store.shared().unknown_slots(), 0);
 }
 
