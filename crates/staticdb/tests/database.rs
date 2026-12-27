@@ -69,7 +69,7 @@ async fn a_database_can_have_several_folders() {
                 for number in 0..5 {
                     let value = commit.to_le_bytes();
                     changes
-                        .set(&key(commit, number), value, DataType::Block)
+                        .set(key(commit, number), value, DataType::Block)
                         .unwrap();
                 }
                 database.commit(changes).await.unwrap();

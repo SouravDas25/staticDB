@@ -27,3 +27,20 @@ impl Random {
         (0..count).map(|_| self.next().to_le_bytes()[0]).collect()
     }
 }
+
+/// A key for each number, all of them different. They only have bytes that are easy to get
+/// wrong. Most are not text, many are the start of another one, and some have a group in braces.
+pub fn odd_key(mut number: usize) -> Vec<u8> {
+    const BYTES: [u8; 6] = [0x00, 0xFF, b'{', b'}', 0xC3, b'a'];
+    let mut key = Vec::new();
+    loop {
+        key.push(BYTES[number % BYTES.len()]);
+        match (number / BYTES.len()).checked_sub(1) {
+            Some(rest) => number = rest,
+            None => return key,
+        }
+    }
+}
+
+/// The start of a key in a group whose name is not text. No [`odd_key`] starts like this.
+pub const ODD_GROUP: &[u8] = b"{\xFE\0}";

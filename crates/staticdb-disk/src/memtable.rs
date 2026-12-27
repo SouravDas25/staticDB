@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use crate::stored::Stored;
-use staticdb_types::{CommitNo, HashRange, KeyHash};
+use staticdb_types::{CommitNo, HashRange, Key, KeyHash};
 
 /// How many changes are added before readers get a turn.
 const TURN: usize = 256;
@@ -16,13 +16,13 @@ const CHANGE_MEMORY: usize = 150;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Place {
     hash: KeyHash,
-    key: Box<str>,
+    key: Key,
     commit_no: Reverse<CommitNo>,
 }
 
 /// The newest change to each key, with the number of its commit. `None` means that the key
 /// was deleted.
-pub type Newest = BTreeMap<(KeyHash, Box<str>), (CommitNo, Option<Stored>)>;
+pub type Newest = BTreeMap<(KeyHash, Key), (CommitNo, Option<Stored>)>;
 
 /// Holds every change it was given, so that readers can ignore those that are newer
 /// than what they are looking for.
@@ -49,7 +49,7 @@ impl Memtable {
     pub fn add(
         &self,
         commit_no: CommitNo,
-        changes: impl IntoIterator<Item = (KeyHash, Box<str>, Option<Stored>)>,
+        changes: impl IntoIterator<Item = (KeyHash, Key, Option<Stored>)>,
     ) {
         let mut changes = changes.into_iter().peekable();
         while changes.peek().is_some() {
@@ -76,7 +76,7 @@ impl Memtable {
 
     /// The newest change to this key that is not newer than `limit`. It is `None` if
     /// there is none, and `Some(None)` if the key was deleted.
-    pub fn get(&self, hash: KeyHash, key: &str, limit: CommitNo) -> Option<Option<Stored>> {
+    pub fn get(&self, hash: KeyHash, key: &[u8], limit: CommitNo) -> Option<Option<Stored>> {
         let from = Place {
             hash,
             key: key.into(),
@@ -90,7 +90,7 @@ impl Memtable {
     /// Passes on the newest change to each key, in order.
     pub fn each_newest<E>(
         &self,
-        mut use_change: impl FnMut(&str, CommitNo, Option<&Stored>) -> Result<(), E>,
+        mut use_change: impl FnMut(&[u8], CommitNo, Option<&Stored>) -> Result<(), E>,
     ) -> Result<(), E> {
         let table = self.read();
         let mut last: Option<&Place> = None;
@@ -109,7 +109,7 @@ impl Memtable {
     pub fn newest_in(&self, range: HashRange, limit: CommitNo, newest: &mut Newest) {
         let from = Place {
             hash: range.first,
-            key: "".into(),
+            key: Key::default(),
             commit_no: Reverse(limit),
         };
         let table = self.read();
@@ -160,9 +160,9 @@ mod tests {
     fn readers_see_the_past() {
         let table = Memtable::default();
         let hash = KeyHash(5);
-        table.add(CommitNo(2), [(hash, "a".into(), object("old"))]);
-        table.add(CommitNo(4), [(hash, "a".into(), None)]);
-        table.add(CommitNo(6), [(hash, "a".into(), object("new"))]);
+        table.add(CommitNo(2), [(hash, (*b"a").into(), object("old"))]);
+        table.add(CommitNo(4), [(hash, (*b"a").into(), None)]);
+        table.add(CommitNo(6), [(hash, (*b"a").into(), object("new"))]);
 
         for (limit, expected) in [
             (1, None),
@@ -173,7 +173,7 @@ mod tests {
             (6, Some(object("new"))),
             (9, Some(object("new"))),
         ] {
-            assert_eq!(table.get(hash, "a", CommitNo(limit)), expected, "{limit}");
+            assert_eq!(table.get(hash, b"a", CommitNo(limit)), expected, "{limit}");
         }
     }
 
@@ -182,11 +182,11 @@ mod tests {
         let table = Memtable::default();
         assert!(table.is_empty());
         let (one, two) = (KeyHash(1), KeyHash(2));
-        table.add(CommitNo(1), [(two, "a".into(), object("old"))]);
-        table.add(CommitNo(2), [(one, "b".into(), object("b"))]);
-        table.add(CommitNo(3), [(two, "a".into(), None)]);
-        table.add(CommitNo(4), [(one, "a".into(), object("other"))]);
-        table.add(CommitNo(5), [(two, "ab".into(), object("ab"))]);
+        table.add(CommitNo(1), [(two, (*b"a").into(), object("old"))]);
+        table.add(CommitNo(2), [(one, (*b"b").into(), object("b"))]);
+        table.add(CommitNo(3), [(two, (*b"a").into(), None)]);
+        table.add(CommitNo(4), [(one, (*b"a").into(), object("other"))]);
+        table.add(CommitNo(5), [(two, (*b"ab").into(), object("ab"))]);
 
         let mut found = Vec::new();
         let result: Result<(), ()> = table.each_newest(|key, commit_no, object| {
@@ -195,10 +195,10 @@ mod tests {
         });
         assert_eq!(result, Ok(()));
         let expected = [
-            ("a", 4, object("other")),
-            ("b", 2, object("b")),
-            ("a", 3, None),
-            ("ab", 5, object("ab")),
+            (&b"a"[..], 4, object("other")),
+            (b"b", 2, object("b")),
+            (b"a", 3, None),
+            (b"ab", 5, object("ab")),
         ];
         assert_eq!(
             found,
@@ -211,9 +211,9 @@ mod tests {
     fn keys_with_the_same_hash_stay_apart() {
         let table = Memtable::default();
         let hash = KeyHash(5);
-        let changes = ["a", "ab", "c"].map(|key| (hash, key.into(), object(key)));
+        let changes = ["a", "ab", "c"].map(|key| (hash, key.as_bytes().into(), object(key)));
         table.add(CommitNo(1), changes);
-        let get = |hash, key| table.get(hash, key, CommitNo(1));
+        let get = |hash, key: &str| table.get(hash, key.as_bytes(), CommitNo(1));
         for key in ["a", "ab", "c"] {
             assert_eq!(get(hash, key), Some(object(key)));
         }

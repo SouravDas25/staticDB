@@ -179,7 +179,7 @@ impl Router {
     }
 
     /// The store that has this key now.
-    pub fn store_of(&self, key: &str) -> Result<&Arc<Store>, Error> {
+    pub fn store_of(&self, key: &[u8]) -> Result<&Arc<Store>, Error> {
         check_key(key)?;
         let at = self.routing().map.find(self.hasher.hash(key))?;
         Ok(&self.stores[at])
@@ -316,7 +316,7 @@ impl Router {
         if map.ranges.len() == 1 {
             return Ok((map.version, vec![(map.find(KeyHash(0))?, changes)]));
         }
-        let store = |key: &str| map.find(self.hasher.hash(key));
+        let store = |key: &[u8]| map.find(self.hasher.hash(key));
         let mut stores = changes.keys().map(store);
         let first = stores.next().expect("there are changes")?;
         let mut is_split = false;
@@ -344,7 +344,7 @@ impl Router {
             return Ok(Started::Moved(parts));
         }
         if let Some(closed) = routing.closed {
-            let is_closed = |key: &str| closed.contains(self.hasher.hash(key));
+            let is_closed = |key: &[u8]| closed.contains(self.hasher.hash(key));
             let has_closed = |part: &Changes| part.keys().any(is_closed);
             if parts.iter().any(|(_, part)| has_closed(part)) {
                 return Ok(Started::Closed(parts));
@@ -410,7 +410,7 @@ impl Router {
     }
 
     /// Starts to look for the store that has this key.
-    pub fn route(&self, key: &str) -> Result<Route, Error> {
+    pub fn route(&self, key: &[u8]) -> Result<Route, Error> {
         check_key(key)?;
         Ok(Route {
             hash: self.hasher.hash(key),

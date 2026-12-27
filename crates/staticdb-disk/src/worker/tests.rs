@@ -113,11 +113,12 @@ impl Store {
     }
 
     async fn get(&self, key: &str) -> Result<Option<Object>, Error> {
-        self.store.get(key).await.map(here)
+        self.store.get(key.as_bytes()).await.map(here)
     }
 
     async fn get_stream(&self, key: &str) -> Result<Option<ValueStream>, Error> {
-        self.store.get_stream(key, &self.streams).await.map(here)
+        let stream = self.store.get_stream(key.as_bytes(), &self.streams);
+        stream.await.map(here)
     }
 
     async fn compact(&self) -> Result<(), Error> {
@@ -238,7 +239,7 @@ fn waiting_commits_share_one_flush() {
     for i in 0..500 {
         let key = format!("key{i}");
         assert!(matches!(
-            store.shared().get(&key),
+            store.shared().get(key.as_bytes()),
             Ok(Answer::Known(Found::Here(Some(_))))
         ));
     }

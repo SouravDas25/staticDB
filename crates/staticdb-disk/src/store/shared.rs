@@ -21,7 +21,7 @@ use staticdb_files::{
 };
 use staticdb_joint::{JointNo, JointPart};
 use staticdb_types::{
-    Bound, CommitNo, DataType, Error, HashedKey, KeyHash, KeyHasher, KeyId, Object, Territory,
+    Bound, CommitNo, DataType, Error, HashedKey, Key, KeyHash, KeyHasher, KeyId, Object, Territory,
 };
 
 use super::commits::Half;
@@ -95,7 +95,7 @@ pub enum Answer<T = Value> {
 
 /// A read that needs the disk. It holds on to the tables that it has to look at.
 pub struct Search {
-    pub(super) key: Box<str>,
+    pub(super) key: Key,
     pub(super) hash: KeyHash,
     pub(super) whole: u64,
     pub(super) limit: CommitNo,
@@ -135,7 +135,7 @@ impl Shared {
     }
 
     /// The current value of a key.
-    pub fn get(&self, key: &str) -> Result<Answer, Error> {
+    pub fn get(&self, key: &[u8]) -> Result<Answer, Error> {
         self.get_after(key, None)
     }
 
@@ -152,7 +152,11 @@ impl Shared {
     }
 
     /// Looks for a key again if its large value was replaced after this commit.
-    pub(super) fn get_after(&self, key: &str, mut last: Option<CommitNo>) -> Result<Answer, Error> {
+    pub(super) fn get_after(
+        &self,
+        key: &[u8],
+        mut last: Option<CommitNo>,
+    ) -> Result<Answer, Error> {
         loop {
             let (layers, limit) = self.now();
             if last == Some(limit) {
@@ -176,7 +180,7 @@ impl Shared {
     /// already have other data. Then a newer commit is visible by now, so looking again
     /// helps.
     #[expect(clippy::option_option, reason = "there can be no value, or no answer")]
-    pub(super) fn resolve(&self, key: &str, stored: Option<Stored>) -> Option<Option<Value>> {
+    pub(super) fn resolve(&self, key: &[u8], stored: Option<Stored>) -> Option<Option<Value>> {
         Some(Some(match stored {
             None => return Some(None),
             Some(Stored::Small(object)) => Value::Small(object),
@@ -192,7 +196,7 @@ impl Shared {
     /// be in these layers.
     pub(super) fn look(
         &self,
-        key: &str,
+        key: &[u8],
         layers: Arc<Layers>,
         limit: CommitNo,
     ) -> Result<Answer<Stored>, Error> {
@@ -421,13 +425,13 @@ impl Shared {
         &self,
         changes: &Changes,
         file: &mut PageFile,
-    ) -> Result<Vec<(String, Unflushed)>, Error> {
-        let write = |(key, bytes): (&str, &[u8])| {
+    ) -> Result<Vec<(Key, Unflushed)>, Error> {
+        let write = |(key, bytes): (&[u8], &[u8])| {
             let mut upload = self.start_upload(Some(bytes.len() as u64))?;
             for part in bytes.chunks(MOST_SMALL) {
                 self.write_upload(&mut upload, file, part)?;
             }
-            Ok((key.to_owned(), upload.finish()))
+            Ok((key.into(), upload.finish()))
         };
         changes.large(self.most_small).map(write).collect()
     }

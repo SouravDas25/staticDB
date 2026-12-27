@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn hashes_between_two_places() {
         let bounds = (1..5).flat_map(|hash| {
-            [None, Some("a"), Some("c")].map(|key| Bound {
+            [None, Some(*b"a"), Some(*b"c")].map(|key| Bound {
                 hash: KeyHash(hash),
                 key: key.map(Into::into),
             })
@@ -304,7 +304,7 @@ mod tests {
         for (at, start) in bounds.iter().enumerate() {
             for end in bounds[at + 1..].iter().map(Some).chain([None]) {
                 let is_between = |hash| {
-                    ["", "b", "d"].iter().any(|key| {
+                    [&b""[..], b"b", b"d"].iter().any(|key| {
                         start.is_before(hash, key)
                             && end.is_none_or(|end| !end.is_before(hash, key))
                     })

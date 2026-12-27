@@ -6,7 +6,7 @@ use crate::handover::{Handover, HandoverInfo};
 use crate::stored::{Pointer, Stored};
 use staticdb_files::{Group, PlaceInfo};
 use staticdb_joint::{JointHead, Settled, read_joint_no, write_joint_no};
-use staticdb_types::{CommitNo, DataType, Input, Object, Problem};
+use staticdb_types::{CommitNo, DataType, Input, Key, Object, Problem};
 
 /// The most that the entries of one group can take. One commit always fits.
 pub const MAX_ENTRIES: usize = MAX_CHANGES + MOST_ENTRY_HEAD;
@@ -70,7 +70,7 @@ fn write_entry(out: &mut Vec<u8>, commit_no: CommitNo, kind: u8, write: impl FnO
     out[start - 4..start].copy_from_slice(&length);
 }
 
-fn write_change(out: &mut Vec<u8>, key: &str, change: &Change) {
+fn write_change(out: &mut Vec<u8>, key: &[u8], change: &Change) {
     let mut place = Vec::new();
     let (kind, data_type, value) = match change {
         Change::Delete => (DELETE, &DataType::Block, &[][..]),
@@ -89,7 +89,7 @@ fn write_change(out: &mut Vec<u8>, key: &str, change: &Change) {
     let key_length = u16::try_from(key.len()).expect("keys are checked by Changes");
     out.extend_from_slice(&key_length.to_le_bytes());
     out.extend_from_slice(&length(value.len()));
-    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(key);
     out.extend_from_slice(label.as_bytes());
     out.extend_from_slice(value);
 }
@@ -118,7 +118,7 @@ pub struct Commit {
     /// Set if other stores have a part of it too.
     pub joint: Option<JointHead>,
     /// What is saved for each key, and the place of a large value. `None` deletes the key.
-    pub changes: Vec<(String, Option<Stored>, Option<PlaceInfo>)>,
+    pub changes: Vec<(Key, Option<Stored>, Option<PlaceInfo>)>,
     pub handover: Option<HandoverInfo>,
 }
 
@@ -174,9 +174,7 @@ fn read_entry(input: &mut Input<'_>) -> Result<Entry, Problem> {
 }
 
 /// Gives the key, what is saved for it, and the place of a large value.
-fn read_change(
-    input: &mut Input<'_>,
-) -> Result<(String, Option<Stored>, Option<PlaceInfo>), Problem> {
+fn read_change(input: &mut Input<'_>) -> Result<(Key, Option<Stored>, Option<PlaceInfo>), Problem> {
     const SHORT: Problem = "a change is cut off";
     let [kind, label_length] = input.array().ok_or(SHORT)?;
     let key_length = u16::from_le_bytes(input.array().ok_or(SHORT)?);
@@ -185,7 +183,6 @@ fn read_change(
     let label = input.take(label_length.into()).ok_or(SHORT)?;
     let value = input.take(value_length).ok_or(SHORT)?;
 
-    let key = str::from_utf8(key).map_err(|_| "a key is not UTF-8")?;
     if key.is_empty() {
         return Err("a key is empty");
     }
@@ -214,7 +211,7 @@ fn read_change(
         }
         _ => return Err("a change is of an unknown kind"),
     };
-    Ok((key.to_owned(), stored, place))
+    Ok((key.into(), stored, place))
 }
 
 fn length(length: usize) -> [u8; 4] {
@@ -275,7 +272,7 @@ mod tests {
             owner: OwnerId(77),
             size: 200_000,
         });
-        let change = ("ab".to_owned(), Some(expected), Some(info));
+        let change = ((*b"ab").into(), Some(expected), Some(info));
         assert_eq!(commits[0].changes, [change]);
     }
 
@@ -339,7 +336,7 @@ mod tests {
         let commit = Commit {
             number: CommitNo(8),
             joint: Some(head),
-            changes: vec![("a".to_owned(), None, None)],
+            changes: vec![((*b"a").into(), None, None)],
             handover: None,
         };
         assert_eq!(entries, [Entry::Settled(settled), Entry::Commit(commit)]);
@@ -384,7 +381,7 @@ mod tests {
         assert_eq!([read[0].number, read[1].number], [CommitNo(5), CommitNo(6)]);
         let expected: Vec<_> = changes
             .iter()
-            .map(|(key, change)| (key.to_owned(), change.stored(), None))
+            .map(|(key, change)| (key.into(), change.stored(), None))
             .collect();
         assert_eq!(read[0].changes, expected);
         assert!(read[1].changes.is_empty());

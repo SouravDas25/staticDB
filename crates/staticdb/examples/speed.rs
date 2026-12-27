@@ -23,7 +23,7 @@ const FILLED: u64 = 5_000_000;
 fn objects(from: u64, count: u64) -> Result<Changes, Error> {
     let mut changes = Changes::new();
     for number in from..from + count {
-        changes.set(&key(number), [7; 100], DataType::Block)?;
+        changes.set(key(number), [7; 100], DataType::Block)?;
     }
     Ok(changes)
 }

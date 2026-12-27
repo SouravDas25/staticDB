@@ -530,13 +530,13 @@ impl Objects {
     }
 
     /// Looks for a key among the objects that start in the first block.
-    fn find(mut self, key: &str, file: &mut PageFile) -> Result<Option<Found>, Error> {
+    fn find(mut self, key: &[u8], file: &mut PageFile) -> Result<Option<Found>, Error> {
         let end = self.bytes.len();
         while self.at < end {
             let next = self.next_head(file)?;
             if next.key_length == key.len() {
                 self.need(file, key.len())?;
-                if self.bytes[self.at..self.at + key.len()] == *key.as_bytes() {
+                if self.bytes[self.at..self.at + key.len()] == *key {
                     self.at += key.len();
                     self.need(file, next.value_length)?;
                     return Ok(Some(Found {

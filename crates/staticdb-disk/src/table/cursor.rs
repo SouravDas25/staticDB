@@ -96,7 +96,6 @@ impl Cursor {
         let head = objects.next_head(file)?;
         objects.need(file, head.key_length + head.value_length)?;
         let key = &objects.bytes[objects.at..objects.at + head.key_length];
-        let key = str::from_utf8(key).map_err(|_| objects.damaged("a key is not UTF-8"))?;
         let HashedKey { hash, whole, .. } = hasher.with_hashes(key);
         Ok(Some(Now { head, hash, whole }))
     }
@@ -147,7 +146,6 @@ impl Cursor {
     }
 }
 
-fn key_of<'a>(objects: &'a Objects, now: &Now) -> &'a str {
-    let key = &objects.bytes[objects.at..objects.at + now.head.key_length];
-    str::from_utf8(key).expect("it was checked when it was read")
+fn key_of<'a>(objects: &'a Objects, now: &Now) -> &'a [u8] {
+    &objects.bytes[objects.at..objects.at + now.head.key_length]
 }

@@ -422,7 +422,7 @@ impl State {
                 // It has a new value now, so the one before no longer matters.
                 self.doubt.keys.remove(&id);
             }
-            changes.push((hash, key.into(), stored));
+            changes.push((hash, key, stored));
         }
         self.recent.memory.add(commit.number, changes);
         match commit.handover {

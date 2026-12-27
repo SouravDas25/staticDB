@@ -5,6 +5,9 @@ use std::sync::Arc;
 
 use crate::error::Error;
 
+/// A key that belongs to whoever has it. Everybody else uses `&[u8]`.
+pub type Key = Box<[u8]>;
+
 /// The longest key, in bytes.
 pub const MAX_KEY: usize = u16::MAX as usize;
 /// The longest name of a data type.
@@ -75,7 +78,7 @@ pub struct CommitNo(pub u64);
 
 /// Whether this can be a key.
 #[doc(hidden)]
-pub fn check_key(key: &str) -> Result<(), Error> {
+pub fn check_key(key: &[u8]) -> Result<(), Error> {
     if key.is_empty() {
         return Err(Error::Invalid("a key cannot be empty"));
     }
