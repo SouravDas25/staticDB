@@ -1,8 +1,8 @@
 # StaticDB in Rust: design
 
 Status: steps 1 to 5 are done: setup, the WAL with memory tables, sorted tables on disk, merging
-them, and large values with a space limit. That is a complete engine for one SSD.
-Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
+them, and large values with a space limit. That is a complete engine for one SSD. Step 6, several
+SSDs, is being built. Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
 
 ## Goal
 
@@ -11,10 +11,10 @@ a machine and machines to a cluster. A value is a block of bytes, stored exactly
 with a data type. Most data will come in and go out over HTTP. It keeps its simple
 query language, and it still works on one machine as a library, from a shell and from Python.
 
-Five promises:
+Six promises:
 
-- **Safe commits.** After a crash, each shard opens in either the state before its
-  last commit or the state after it.
+- **Safe commits.** A commit is saved completely or not at all, also if its keys are on several
+  SSDs. After a crash, no confirmed commit is missing.
 - **No fixed size.** Data is split into shards. A shard that grows too big is split
   again, and shards can move to new SSDs and machines.
 - **Streaming.** Values are read and written in small pieces, so a value never has to
@@ -23,11 +23,12 @@ Five promises:
   reused before any more is taken.
 - **Contained failures.** A dead SSD affects only the shards on it. Once
   replication exists, those shards are rebuilt from copies on other machines.
+- **Correct before available.** If something is missing or in doubt, the answer is an error, never
+  a wrong, old or incomplete value.
 
 Not in the first version:
 
 - Opening database files made by the C++ version.
-- All-or-nothing commits across several shards. See [Commits](#commits).
 - Looking inside values. Programs that store JSON read and check it themselves.
 - Reading keys in sorted order.
 - Encryption of stored data.
@@ -40,7 +41,8 @@ Not in the first version:
 |---|---|
 | Machine | One running StaticDB process with one or more SSDs |
 | Store | One data folder on one SSD, with its own engine and WAL |
-| Shard | A slice of the keys. It lives entirely in one store |
+| Shard | A range of key hashes. It lives entirely in one store |
+| Joint commit | A commit with keys in several stores. Each store saves its part |
 | Copy | The same shard held by another machine, for safety |
 | WAL | Write-ahead log: every change is written here first |
 | Page file | One file per store that holds all of its data |
@@ -57,9 +59,9 @@ Not in the first version:
 
 ```
 Machine
-├── Store 1 on SSD 1: engine + WAL → shards 1, 4, 7
-├── Store 2 on SSD 2: engine + WAL → shards 2, 5, 8
-└── Store 3 on SSD 3: engine + WAL → shards 3, 6, 9
+├── Store 1 on SSD 1: engine + WAL → its shards
+├── Store 2 on SSD 2: engine + WAL → its shards
+└── Store 3 on SSD 3: engine + WAL → its shards
 ```
 
 | Decision | Reason | Cost |
@@ -72,6 +74,7 @@ Machine
 | 4 KiB blocks | A small object costs one 4 KiB read. With 16 or more reads at once, the test machine did about twice as many per second as with 16 KiB blocks, for slightly less CPU per read | Slightly more space than 16 KiB blocks, about 0.5%, and later compression would save less |
 | Large values in their own slots | They can be streamed, and compaction does not rewrite them | Up to one slot is partly empty per value |
 | Shards are ranges of a key's hash | Keys spread evenly, and a shard can be split without rewriting data | Listing keys has to ask every shard |
+| A commit over several SSDs is all or nothing | No half-saved commits, ever | It is as slow as the slowest SSD in it |
 | Tokio for waiting, ordinary threads for disk work | Thousands of requests can wait without a thread each, and a slow SSD does not hold up the others | A read from disk has to pass between threads |
 
 CockroachDB also gives each store its own LSM engine and never puts two copies of
@@ -81,24 +84,22 @@ the same data on one machine
 ## Shards
 
 **Which shard a key belongs to.** Each key is hashed to a 64-bit number, and each
-shard owns a range of those numbers. The hash is SipHash-2-4 with a random secret
+shard is a range of those numbers. The hash is SipHash-2-4 with a random secret
 made when the database is created, so nobody can craft keys that all land on one
 shard. The hash can never change for an existing database.
 
 **Key groups.** If a key contains `{name}`, only the text inside the first pair of
 braces is hashed. `{user1}profile` and `{user1}orders` therefore always share a
-shard and can be committed together. If the braces are empty or never closed, the
-whole key is hashed as usual.
+shard. If the braces are empty or never closed, the whole key is hashed as usual.
 
 **How keys are stored.** Inside the engine, objects are sorted by their key's 8-byte hash and
-then by the key itself. Each shard is then one unbroken range of the engine's data. Splitting a
-shard changes only the manifest and rewrites no data. Both halves get new shard numbers and
-carry on from the old shard's last commit number. The hash is not saved with each object,
-because it can be calculated again from the key.
+then by the key itself. Each shard is then one unbroken range of the engine's data. The hash is not
+saved with each object, because it can be calculated again from the key.
 
-**How many.** A new database starts with 16 shards per SSD, and a shard is split
-when it passes 8 GiB, large values included. Both are starting values, to be tuned by
-measuring. Splitting helps a busy shard, but not a single busy key.
+**How many.** As few as possible. On one machine, a shard is simply a range of hashes that is on one
+SSD. A new database has one per SSD, as wide as the SSD's share of all size limits. More appear when
+data moves, and neighbours on the same SSD become one again. Shards have no numbers and no largest
+size yet. Both come with several machines, where whole shards are copied to other machines.
 
 ## Several SSDs
 
@@ -109,66 +110,107 @@ folders on the same SSD work but gain nothing.
 E:\staticdb\
 ├── STORE              which database and store this is
 ├── LOCK               stops a second program from opening the store
-├── MANIFEST           which sorted tables exist, and where reading the WAL starts
+├── MANIFEST           which sorted tables and shards it has, and where reading the WAL starts
 ├── wal\000012.wal     recent changes
 └── pages.dat          all data, in 64 KiB slots
 ```
 
 `STORE` holds the database ID, this store's number, the hash secret and a numbered
-list of all stores. If the lists differ after a crash, the highest-numbered one
+list of all stores. If the lists differ after a crash, the one with the highest version
 wins.
 
-**Adding an SSD.** Open the database with the extra folder. Once every store lists
-the new one, shards move to it until space and load are balanced. Space is compared as a
-share of each SSD's limit, so SSDs can have different sizes. A shard only moves to an SSD
-that stays below its warning level afterwards.
+**Who has which shard.** Each store knows its own ranges and checks every read and write against
+them. The database keeps a map of all stores in memory, only to find the right one quickly. When it
+opens, the ranges of all stores together have to cover every hash exactly once.
 
-**Removing an SSD.** Drain it first, which moves its shards to the others.
+**Moving data between SSDs** goes in small steps of about 64 MiB. Each step moves one range of hashes:
 
-**Moving a shard between SSDs:**
+1. Large values in the range are copied to the new store while everything stays in use.
+2. New writes to the range wait. Reads go on, and so do writes to all other keys.
+3. The range is read from the old store and written to the new one as one finished sorted table. The
+   new store flushes it.
+4. A joint commit hands the range over. The old store's part says that it gives the range away, and
+   the new store's part says that it takes it, with this table and these large values.
+5. Writes go on in the new store.
 
-1. Copy the shard, large values included, to the new store while it stays in use, then
-   copy the changes made since, until little is left. The data gets new slots there.
-2. Pause writes to that shard. The old store records that it is handing over.
-3. Copy the last changes and flush. The new store records that it owns the shard,
-   with a higher ownership number.
-4. Writes resume on the new store. The old one deletes its data and frees the slots of the
-   shard's large values. This cleanup carries on after a crash.
+A joint commit is all or nothing, so each key has exactly one owner at every moment, also after a
+crash at any point. Until then, nothing refers to the copy, so after a crash its slots are simply
+free.
 
-After a crash, the store with the highest ownership number wins. If the new store never took
-ownership, the old one carries on and the new one cleans up its partial copy. If the new store
-is missing, the shard is unavailable, because the old data may be out of date. A store does not
-accept a shard again until its earlier data for that shard is fully gone.
+All keys of a group have the same hash and have to move in one step. Writes to a very large group
+therefore wait longer.
 
-**A missing or damaged SSD.** The open shards must cover every hash, so a gap is
-always noticed. Opening then fails and names the store. The caller can choose to
-open without it. Keys on the missing shards then give an "unavailable" error, never
-"not found", and `$keys` fails instead of returning a partial list.
+**Cleaning up.** Whatever a store has outside its own ranges is dead data. Sorted tables that are
+completely outside are dropped at once, and the others are written again without it once the move is
+over. The manifest lists the ranges that were given away until none of their data is left. A store
+does not take a range again before that, so old values can never come back.
+
+**When data moves.** The fill level of a store is the space it uses, as a share of its limit. If the
+levels of two SSDs are more than 10 points apart, data moves from the fuller to the emptier one until
+they are about equal. Every part of the hash range counts as if it had some data already, together
+10% of all limits, so a new SSD gets its share of the keys even while there is little data. A store
+never gets so much that it would reach its warning level. In between, the mover rests as long as it
+has worked, so that it does not slow down everything else.
+
+**Adding an SSD.** Open the database with the extra folder. The new store is made complete first, and
+then every store lists it. Data then moves to it by itself.
+
+**Removing an SSD.** `drain` moves everything to the others and then takes the store off the list.
+Its folder can be deleted afterwards. If it is interrupted, call it again.
+
+**A missing or damaged SSD.** Opening fails and names the store. The caller can choose to open
+without it. Then:
+
+- Keys in the missing ranges give an "unavailable" error, never "not found", and `$keys` fails
+  instead of returning a partial list.
+- Nothing moves, and no SSD can be added or removed.
+- A joint commit from just before a crash can be in doubt, because only the missing SSD could tell
+  whether it was complete. Its keys give an error, and the stores that have a part of it accept no
+  commits until the missing one is back.
 
 **Until replication exists, a dead SSD means its shards are lost.** The only
-protection is a backup: close the database and copy all of its folders.
+protection is a backup: close the database and copy all of its folders together.
 
 ## Commits
 
 Changes wait in memory, in the session that made them, until `commit`. Only that
 session sees them. If two sessions change the same key, the later commit wins.
 
-**One shard: all or nothing.** All of a commit's changes to one shard are saved
-together or not at all.
+**All or nothing, everywhere.** All of a commit's changes are saved together or not at all, whichever
+SSDs they are on. Readers see all of them from the same moment on.
 
-**Several shards: each shard separately.** `commit` saves each shard's part on its
-own. If some fail, the error lists them and their changes stay pending, so the
-commit can be repeated safely. A crash can leave some parts saved and others not.
+**On one SSD,** a commit is one entry in the WAL. One flush saves it, together with all others that
+are waiting.
 
-An HTTP upload of one value is one key in one shard, so it is always all or nothing.
+**On several SSDs,** it is a joint commit:
 
-A caller that needs all-or-nothing for several keys uses `commit_atomic`, which refuses,
-before writing anything, if the keys are in different shards. Key groups are how to keep
-related keys together.
+1. Each store writes its part to its WAL and flushes. All of them do so at the same time. Every part
+   says which stores have the others.
+2. **The commit counts once every store has its part, and no store has given it up.** There is no
+   further mark to write, so it takes one round of flushes, like any other commit.
+3. Readers see it on all stores at once, and the caller gets the answer.
+4. With its next group, or after a tenth of a second without one, each store notes that the
+   commit is settled. After that, it no longer has to ask the others about it.
 
-This is weaker than the C++ version, which had one file and one commit for
-everything. Doing better needs a two-phase commit across shards, which can be added
-later.
+**When a part fails:**
+
+| What happened to the parts | Result |
+|---|---|
+| One was certainly not saved | The commit is given up. It can never count, because a part is missing |
+| A flush failed, so nobody knows whether that part is saved | A store that has its part writes down that the commit is given up, and flushes. Only then is the caller told that nothing was saved |
+| That cannot be written either | The result is unknown until the database is opened again. The stores that have a part stop |
+
+**After a crash,** the stores compare what they have before the database opens. If every store has its
+part, the commit counts. If one never got it or has given it up, it is dropped everywhere. If a store
+says that a commit was settled and another one has lost its part, that is damage, and the database
+does not open.
+
+**Order.** The commits of one store become visible in the order of its WAL. A later commit therefore
+waits for a joint commit before it, until that is settled. Joint commits are put into the queues of
+all their stores in the same order, so two of them can never wait for each other. The cost is that a
+slow SSD holds up others, as far as they have commits together.
+
+An HTTP upload of one value is one key, so it never needs a joint commit.
 
 ## Streaming
 
@@ -378,11 +420,11 @@ later the number and size of shards.
 
 **Write.** One writer per store:
 
-1. Collects the commits that are waiting, from any shard, into one group of up to
-   64 MiB.
-2. Gives each commit its shard's next commit number.
+1. Collects the commits that are waiting into one group of up to 64 MiB.
+2. Gives each commit the store's next commit number.
 3. Appends the group to the WAL and flushes once.
-4. Puts the changes in the memory table and answers the callers.
+4. Puts the changes in the memory table and answers the callers, in order. A joint commit first has
+   to be saved by its other stores too, and whatever comes after it waits for that.
 
 The next group is not written until the flush has finished. Recovery relies on this.
 
@@ -391,7 +433,8 @@ one and a new WAL file are then started, and the full one is saved like this:
 
 1. It is written to free slots as a sorted table, and the page file is flushed.
 2. The manifest records the new table, the last commit number in it, which keys got or lost a large
-   value, and that reading the WAL now starts with the next file. That is one change with one flush.
+   value, what changed about ranges and joint commits, and that reading the WAL now starts with the
+   next file. That is one change with one flush.
 3. Reads switch from the memory table to the sorted table.
 4. The WAL file is deleted.
 
@@ -404,7 +447,7 @@ room, and the next one tries again.
 **Read.** Look in the memory tables, then in the new sorted tables from newest to oldest, then in
 one table of each level. Filters skip most tables that do not hold the key.
 
-Each read uses a snapshot: the tables in use and the shard's last finished commit when the read
+Each read uses a snapshot: the ranges and tables in use and the store's last visible commit when the read
 started. Newer changes are ignored, so a read never sees half a commit, and it never waits for a
 flush. There is one exception: if a large value is replaced while a read is still looking for
 it, the read looks again and gives the newer value. A read holds on to its tables until it ends,
@@ -490,7 +533,7 @@ Every file except `LOCK` starts with these 40 bytes:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Signature: `89 53 44 42 0D 0A 1A 0A` |
-| 8 | 2 | Format version, `1` |
+| 8 | 2 | Format version, `2`. Stores from before step 6 have `1` and cannot be opened |
 | 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
@@ -515,11 +558,19 @@ After the header, `STORE` holds:
 |---|---|---|
 | 0 | 16 | Database ID, random |
 | 16 | 16 | Hash secret, random |
-| 32 | 4 | Checksum of the 32 bytes before it |
+| 32 | 8 | Version of the list of stores. `0` means that the database is still being made |
+| 40 | 4 | Number for the next store that is added. No number is used twice |
+| 44 | 4 | Number of stores |
+| 48 | | For each store its number (4) and a random ID (16) |
+| | 4 | Checksum of everything after the header |
 
-The numbered list of all stores is added in step 6. A new store writes `STORE` after its other
-files. A store that has a `STORE` file is therefore complete, and one without it starts over,
-unless its WAL shows that there were commits. That is damage.
+A new store writes `STORE` after its other files. A store that has a `STORE` file is therefore
+complete, and one without it starts over, unless its WAL shows that there were commits. That is
+damage.
+
+A new database with several stores first makes all of them with version `0`, and then writes every
+`STORE` again with version `1`. If it is interrupted before any store has version `1`, there was
+never a commit, and it starts over.
 
 ### WAL
 
@@ -538,22 +589,34 @@ value in a half-written commit could look like a real group, and the store would
 open after a harmless crash. A random marker for each file prevents that. A copy of the same
 file does no harm either, because its group numbers are lower.
 
-Each entry is one commit to one shard:
+Each entry is one commit, or a note about joint commits:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 8 | Shard number |
-| 8 | 8 | Commit number within the shard, up by one each time |
-| 16 | 1 | Kind: `1` changes. `2` is kept for replicated changes |
-| 17 | 3 | Reserved, `0` |
-| 20 | 4 | Length of the changes |
-| 24 | | Changes |
+| 0 | 8 | Commit number within the store, up by one each time. `0` for a note |
+| 8 | 1 | Kind |
+| 9 | 3 | Reserved, `0` |
+| 12 | 4 | Length of the rest |
+| 16 | | The rest, depending on the kind |
+
+| Kind | The rest |
+|---|---|
+| `1` Commit | Changes |
+| `2` Part of a joint commit | Its joint number (16), number of stores (4), their numbers (4 each), changes |
+| `3` Settled | A joint number (16): all parts in this store up to it are settled. Then the joint numbers (16 each) of those that were given up |
+
+A joint number is the number of the opening (8) and a counter (8) that starts again each time the
+database is opened. Every opening has a higher number than the ones before, so no joint number is
+used twice. Parts are in the order of their joint numbers in every WAL.
+
+A part that was given up keeps its commit number, but its changes do not count. A store also notes
+those that it was asked to save but never wrote. Otherwise its next note would count them as saved.
 
 And each change:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 1 | Kind: `1` Put, `2` Delete, `3` Put large |
+| 0 | 1 | Kind: `1` Put, `2` Delete, `3` Put large, `4` Give, `5` Take |
 | 1 | 1 | Data type length. `0` means `block`. Always `0` for Delete |
 | 2 | 2 | Key length |
 | 4 | 4 | Value length, `0` for Delete |
@@ -570,6 +633,16 @@ bytes are:
 
 A commit holds each key at most once, with its last value. Which slots it frees is not written
 down, because it follows from the commits before it.
+
+Give and Take have no key and no data type. They are only in joint commits that move a range of
+hashes to another store. For Give, the value is the first and the last hash (8 each). For Take:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 16 | First and last hash |
+| 16 | 4 | Length of the next field, `0` if there are no objects |
+| 20 | | The sorted table with the objects, as in the manifest |
+| | | For each large value its length here (4), then the same as in the manifest |
 
 ### Page file
 
@@ -661,13 +734,17 @@ change, so for example a finished compaction happens entirely or not at all. Its
 
 | Kind | The rest |
 |---|---|
-| `1` Table added | Owner number (8), number of blocks (4), of keys (4) and of deletes among them (4), lowest commit number (8), level (1), reserved (1), start, slot ranges in order: first slot (4) and count (4) |
+| `1` Table added | Owner number (8), number of blocks (4), of keys (4) and of deletes among them (4), lowest commit number (8), cleaned commit number (8), level (1), reserved (1), start, slot ranges in order: first slot (4) and count (4) |
 | `2` Table removed | Owner number (8) |
 | `3` WAL start | Number of the first WAL file that is still needed (8), number of its first group (8) |
-| `4` Shard | Shard number (8), last commit number in sorted tables (8) |
+| `4` Saved | Last commit number in sorted tables (8) |
 | `5` Table start | Owner number (8), start |
-| `6` Large value | Hash of the key (16), owner number (8), size (8), slot ranges as for a table |
-| `7` No large value | Hash of the key (16) |
+| `6` Large value | Long hash of the key (16), its hash (8), owner number (8), size (8), slot ranges as for a table |
+| `7` No large value | Long hash of the key (16) |
+| `8` Ranges | Number of own ranges (4), first and last hash of each (8 each). Then for each range that was given away: first and last hash (8 each) and the commit number of that (8) |
+| `9` Opening | Number of the opening (8), the oldest one that can still have commits in doubt (8) |
+| `10` Settled | A joint number (16). There is one for each opening |
+| `11` Given up | A joint number (16) |
 
 A start says from which place in the sort order on a table counts: the length of a key (2), a hash
 (8) and the key. Without a key, it is before all keys with that hash. In a level, a table ends where
@@ -675,9 +752,16 @@ the next one starts, so a key is only needed where a large key group is split be
 
 The deepest level is `1`. New tables have level `0`, and are listed from oldest to newest.
 
-The hash of a key is SipHash-2-4 with 128 bits and the store's secret. Large values are recorded
-when their memory table is saved. Until then, they are only in the WAL. Later steps add more kinds,
-for shards that are split or moved.
+The long hash of a key is SipHash-2-4 with 128 bits and the store's secret. Large values are recorded
+when their memory table is saved. Until then, they are only in the WAL. The same goes for ranges,
+for tables that came with them, and for the notes about joint commits.
+
+A table is clean up to a commit number if it has nothing from ranges that were given away up to
+then. A range that was given away stays listed until every table is clean up to that commit, or
+cannot have anything from that range.
+
+At every opening with all stores, all joint commits from before are settled first. What was noted
+about older openings is then no longer needed.
 
 When a manifest grows large, it is read back, and a new one with only the current list is
 written, flushed and renamed over it. The list itself is not kept in memory. A crash leaves
@@ -688,9 +772,6 @@ saved a memory table, its WAL file is gone by then, so the store notices that so
 and does not open. If it was a merge, the store can open with the tables from before, which hold the
 same data. If their slots have new data by then, that is noticed as damage.
 
-A shard that was split or moved away stays in the manifest, marked as closed, until no
-WAL file mentions it. Replay needs that to know which of its commits to skip.
-
 ### Limits
 
 | Item | Limit |
@@ -698,15 +779,14 @@ WAL file mentions it. Replay needs that to know which of its commits to skip.
 | Key | 1 to 65,535 bytes |
 | Data type | 1 to 255 characters of printable ASCII |
 | Value | 0 bytes to 1 GiB. The upper limit is a setting, not part of the format |
-| One commit to one shard | 64 MiB, keys included. A large value counts as its pointer |
+| The part of a commit in one store | 64 MiB, keys included. A large value counts as its pointer |
 | One store | The size limit it is given, from 4 GiB to 256 TiB |
 
-A 1 GiB value still has to be sent to every copy, and it keeps a shard from being split
-into parts smaller than itself.
+A 1 GiB value will still have to be sent to every copy.
 
 ## Recovery
 
-**Open.** Each store reads its manifest, then replays its WAL from the file where the manifest
+**Open.** All stores are opened at the same time. Each one reads its manifest, then replays its WAL from the file where the manifest
 says to start. Startup time depends on the WAL and the number of large values, not on the size
 of the database. Older WAL files and unfinished files that a crash left behind are deleted.
 
@@ -727,11 +807,17 @@ system can still show a commit that is not on the disk yet. Without this, reader
 commit, and a power cut could then take it away. Writing it again matters because Linux may not
 repeat a flush that failed.
 
+Joint commits that the WAL does not say are settled are held back, with everything after them. Once
+all stores have read their WAL, they are settled as described under [Commits](#commits), and each
+store notes that in its WAL before it accepts anything new. The same function decides this every time
+from the same facts, so another crash in between changes nothing.
+
 One flush per group is enough. The checksum covers the whole group, so a half-written
 group is never valid, and the next group is only written after the flush.
 
 One case cannot be told apart: damage to the very last group looks like a crash. It
-is ignored and reported as unfinished.
+is ignored and reported as unfinished. If there was a joint commit in it that another store knows to
+be settled, it is noticed.
 
 **A commit that fails without a crash:**
 
@@ -756,7 +842,8 @@ have flushed it, large value included, so a shard survives losing one machine. I
 down, it stops accepting writes instead of risking wrong data.
 
 **One log, not two.** Raft needs its own ordered log for each shard. The store's WAL
-serves as that log for all of its shards, so a change is logged once per copy. TiKV's
+serves as that log for all of its shards, so a change is logged once per copy. Shards get numbers for
+this, and entries say which shard they belong to. TiKV's
 [Raft Engine](https://github.com/tikv/raft-engine) also shares one log among many
 shards. This has three effects:
 
@@ -791,11 +878,11 @@ storage and network to us. Neither has been tried yet.
 ## Library API
 
 A sketch of the operations, not final signatures. Everything that may need the disk is
-`async`. `session`, `rollback`, `shards` and `stores` only look at memory, so they are not.
+`async`. `session`, `rollback` and `stores` only look at memory, so they are not.
 
 | Operation | Result |
 |---|---|
-| `open(stores)` | Opens the database, creating it if needed. Each store is a folder and a size limit |
+| `open(folders)` | Opens the database, creating it if needed. Each folder has a size limit |
 | `session()` | A set of pending changes, separate from other sessions |
 | `get(key)` | The whole value in memory with its data type, or nothing if the key is missing |
 | `get_stream(key)` | The value as a Tokio `AsyncRead` that also knows its data type and size, or nothing if the key is missing |
@@ -803,14 +890,12 @@ A sketch of the operations, not final signatures. Everything that may need the d
 | `set_stream(key, input, type, size)` | Same, reading the value from any Tokio `AsyncRead`. Only the size is optional |
 | `remove(key)` | Whether the key existed |
 | `keys()` | All keys, one at a time and in no useful order |
-| `commit()` | Saves pending changes, shard by shard |
-| `commit_atomic()` | Saves all pending changes together, or refuses |
+| `commit()` | Saves all pending changes, or none of them |
 | `rollback()` | Discards pending changes |
 | `compact()` | Forces a full compaction, and waits for it |
-| `shards()` | Each shard with its store and size |
-| `stores()` | Each store's limit, used and free space, and state |
+| `stores()` | Each store's limit, used and free space, share of the hash range, and state |
 | `set_limit(store, size)` | Changes a store's size limit |
-| `drain(store)` | Moves all shards off an SSD |
+| `drain(store)` | Moves everything off an SSD and takes it off the list |
 | `execute(query)` | Runs a query and returns its result |
 | `close()` | Finishes the commits that are waiting, stops the threads and unlocks the folders |
 
@@ -873,12 +958,12 @@ A last record of 12 zero bytes marks the end, so a file that was cut off is noti
 | `key = <text>` | Store the rest of the line as the value | Takes any text, and replaces an existing value |
 | `key` | Read a value | `key.attr[0]` no longer reads part of a value |
 | `del key` | Delete a key | Now works |
-| `commit` | Save changes, shard by shard | Weaker across shards |
+| `commit` | Save all changes or none | Same |
 | `commit atomic` | Save all changes together, or refuse | New |
 | `rollback` | Discard changes | New |
 | `compact` | Force a full compaction | New |
 | `$keys` | List keys | Same |
-| `$shards` | List shards with their store and size | New |
+| `$stores` | List the stores and how full they are | New |
 | `$stores` | List stores with their limit, space and state | New |
 | `help` | Show help | Same |
 
@@ -915,7 +1000,10 @@ The `staticdb` crate, roughly from the top layer down:
 |---|---|---|
 | `query` | Reads and runs the query language | Step 7 |
 | `session` | Pending changes, commit and rollback | Step 7 |
-| `database` | Finds the shard and store for a key. Splits and moves shards | Step 6 |
+| `database` | The whole database: finds the store for each key, and splits commits | Step 6 |
+| `mover` | Moves ranges between stores, and decides when | Step 6 |
+| `members` | Which stores belong to a database. Makes, adds and removes them | Step 6 |
+| `joint` | Decides whether a joint commit counts, while running and after a crash | Step 6 |
 | `stream` | Values as streams, for upload and download | Step 5 |
 | `large` | Large values in slots of their own, and which key has which | Step 5 |
 | `space` | How much space a store may take, and when it is full | Step 5 |
@@ -930,7 +1018,7 @@ The `staticdb` crate, roughly from the top layer down:
 | `log` | A file of groups with one flush each, used for the WAL and the manifest | Step 3 |
 | `slots` | Which slots are free | Step 3 |
 | `pages` | Reads and writes checked blocks in `pages.dat` | Step 3 |
-| `shard` | Key hash, key groups and hash ranges | Step 2 |
+| `shard` | Key hash, key groups and hash ranges | Steps 2 and 6 |
 | `format` | Turns bytes into types and back | Step 2 |
 | `object` | Objects, data types and changes | Step 2 |
 | `disk` | The only module that touches files. Tests swap in a fake one | Step 2 |
@@ -952,6 +1040,7 @@ and one writer can save many commits with one flush.
 | Flushing uploads | 1 thread per store. All uploads that wait at the same time share one flush |
 | Saving full memory tables | 1 thread per store |
 | Merging sorted tables | 1 thread per store, which uses up to 4 more during a step |
+| Moving data between stores | 1 thread per database |
 
 The thread counts are starting values, to be tuned by measuring. On Windows, reads through one
 open file run one at a time. In a test, 16 threads sharing one were no faster than a single
@@ -990,8 +1079,9 @@ Rules that keep the two sides apart:
 - **Locks that async code takes cover only short work in memory,** and are never held across an
   `.await`. Clippy warns about that with the settings this repository already has. Some locks
   between the disk threads are held during disk work, such as the one for the manifest.
-- **Splits and handovers go through the writer's queue,** so they happen exactly between two
-  commits. A job that arrives after its shard has moved is sent back and routed again.
+- **A range is handed over by a commit,** which goes through the queues of both writers like any
+  other. The store is chosen under a lock while a commit is put into the queue, so none can arrive
+  after its range has moved.
 - **One manifest change at a time.** Several threads can ask for one, so a lock guards it.
 - **Logic and threads are separate.** `store` is plain code, and `worker` only calls it. Tests
   can run the same code on one thread and repeat a failed random test exactly.
@@ -1068,7 +1158,7 @@ There is one error type. The server turns it into HTTP codes:
 
 | Error | HTTP | Meaning |
 |---|---|---|
-| `Invalid` | 400 | Bad key, data type, query or import, a size that does not match, or `commit_atomic` across shards |
+| `Invalid` | 400 | Bad key, data type, query or import, or a size that does not match |
 | `Input` | none | The value could not be read from its stream, usually because the client is gone |
 | `TooLarge` | 413 | The key, value or commit is over its limit |
 | `Damaged` | 500 | A checksum is wrong. The error names the file and position |
@@ -1205,10 +1295,15 @@ the disk that the folder is on.
 
 **Shards and SSDs**
 
-- **Crash during a split or move.** Stop at every step. Each key must still have exactly
-  one owner and its latest value.
-- **Missing SSD.** Remove a folder. Its keys must give "unavailable", and all others must
+- **Joint commits.** Cut the power of all SSDs at every step, let single ones fail, and leave some
+  out when opening. Every commit must be there completely or not at all, and no confirmed one may be
+  missing.
+- **Deciding.** Try all combinations of what a few stores can have saved, against a simple model.
+- **Crash during a move.** Stop at every step. Each key must still have exactly one owner and its
+  latest value, and data that was left behind must never come back.
+- **Missing SSD.** Leave a folder out. Its keys must give "unavailable", and all others must
   still work.
+- **Adding and removing.** Stop at every step. The database must open again with all of its data.
 - **Balance.** Fill one SSD past its warning level. Shards must move to the others until it is
   below it again.
 - **Speed.** Measure writes with one, two and more SSDs. This is the check that several
@@ -1229,7 +1324,7 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 
 | Question | Needed before |
 |---|---|
-| Is saving each shard separately acceptable for `commit`, or is all-or-nothing across shards required? | Step 6 |
+| Should every key also be kept on two SSDs of the same machine? That survives a dead SSD before replication exists, but takes twice the space | After step 6 |
 | Is an own cache for objects worth it? On Windows, 16 callers get about 180,000 to 240,000 objects per second out of the system's cache | After step 6 |
 | Which memory allocator should the server use? On Windows, the tests with many threads ran about eight times faster with `mimalloc` than with the system's own | Step 9 |
 | How do programs log in to the server? | Step 9 |
