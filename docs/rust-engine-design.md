@@ -427,29 +427,45 @@ db.delete_collection("orders").await?;   // takes no longer with ten million obj
 
 ### Buffers for streams
 
-Each stream has two buffers, as today: one is filled while the other one is written, then they swap.
-The buffers come from one pool for the whole database:
+Each upload or download of a large value has two buffers: one is filled while the other one is written
+or sent, then they swap. The buffers come from one pool for the whole database:
 
 ```rust
-let pair = pool.take_pair().await;   // waits if all buffers are in use
+let [part, spare] = buffers.take_pair().await;   // waits if fewer than two are free
 // ... fill, write, swap ...
-drop(pair);                          // back into the pool, for the next stream
+drop([part, spare]);                             // back into the pool, for the next stream
 ```
 
-- **The pool is the limit.** However many streams there are, they never use more memory than the pool
-  may have. The next ones wait until a stream has ended. Downloads take their buffers from it too.
+- **The pool is the limit.** However many streams there are, their buffers never take more memory than
+  the pool may have. The next ones wait in the order in which they came.
 - **Both buffers are taken at once.** If each stream took one and then waited for its second, all of
-  them could wait for each other for ever.
-- **Buffers are made when they are first needed,** with their full capacity, and then used again. No
-  buffer grows while it is filled.
-- **Settings:** how much memory the pool may have, 256 MiB by default, and how large a buffer is, about
-  256 KiB by default. A buffer always holds whole blocks.
-- **Checksums** need one more buffer while a piece is written. Each disk thread keeps one of its own,
-  instead of making a new one for each piece.
+  them could wait for each other for ever. There is always room for at least two.
+- **Buffers are made when they are first needed,** with their full size, and then used again until the
+  database is closed. None ever grows. The old bytes are not wiped, so each buffer knows how many of
+  its bytes are new, and gives out only those.
+- **A buffer goes back by itself** when it is dropped. If a request is cancelled while a disk thread
+  still works with a buffer, it goes back when that thread is done.
+- **Small values** hardly need the pool. A download reads them as a whole, as `get` does. An upload
+  whose size is given only takes as much memory as that. If it is not given, nobody can tell that the
+  value is small, so the upload waits for two buffers.
+- **Settings:** `stream_memory` is how much memory the pool may have, 256 MiB by default, and
+  `stream_buffer` is how large a buffer is, 255 KiB by default. A buffer always holds whole pieces of
+  4,080 bytes, so that blocks are never split. It is at least as large as the largest small value,
+  because an upload only knows that a value is small if it ends before the first buffer is full.
+  Settings that do not fit are rounded or limited.
+- **Checksums** need one more buffer while a piece is written. Each disk thread keeps one of its own.
 - **A flush every 64 MiB** during an upload, so that the operating system never holds much that is not
-  on the SSD yet.
-- **Slow senders** keep their buffers as long as they are connected. The HTTP server has to end streams
+  on the SSD yet. The upload goes on writing meanwhile, but waits for that flush before it starts the
+  next one. So at most about 128 MiB of an upload are not flushed. If a flush fails, so does the
+  upload, and the store accepts nothing more until it is opened again.
+- **Copies.** A commit that copies a large value to another SSD needs one buffer from the pool. At that
+  point, it holds nothing that a stream waits for. The mover has a buffer of its own, because commits
+  wait for the mover, and it must not wait for a slow client.
+- **Slow clients** keep their buffers as long as they are connected. The HTTP server has to end streams
   that stand still, or a few hundred of them could make all others wait.
+- **Passing a download on to an upload** takes four buffers. If all buffers belong to tasks that do
+  this and have only two yet, they wait for each other for ever. The server must not do this without
+  a limit of its own.
 
 Everywhere in the code, a `Vec` is made with its capacity if the size is known or can be estimated.
 
@@ -501,7 +517,7 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
 
 3. **Done.** Keys are bytes instead of text.
 4. **Done.** The memory as a cache with a size limit, instead of only the newest objects.
-5. The pool of buffers.
+5. **Done.** The pool of buffers for streams, and a flush every 64 MiB during an upload.
 6. Checking versions. The store can offer it only after step 9, because only the new way of moving keeps
    the versions of objects.
 7. What a disk has to do when a partition moves: copy it out and in, give it away, own it and drop it.
@@ -675,13 +691,13 @@ so nothing is visible until the last byte has arrived. Until then, readers see t
 
 1. The key, login and declared size are checked before the body is read. The key gives
    the shard, and so the SSD. If the size is known
-   and over 256 KiB, its slots are reserved now, so an upload that cannot fit is refused at once.
+   and the value is large, its slots are reserved now, so an upload that cannot fit is refused at once.
 2. The body is read in small pieces through a [stream reader](#stream-readers). If the size is
    known, it has to match.
-3. If it ends before the first 256 KiB piece is full, it is saved as a normal commit.
+3. If it has less than 255 KiB, it is saved as a normal commit.
 4. If it is larger, it is written to free slots as it arrives. An upload of unknown size
-   takes 16 slots (1 MiB) at a time. At the end the page file is flushed, and then a WAL
-   entry listing the slots makes the value live.
+   takes 16 slots (1 MiB) at a time. The page file is flushed after every 64 MiB and at the end. Then a
+   WAL entry listing the slots makes the value live.
 5. The client is answered after the WAL flush.
 
 If the upload fails, its slots go back to being free and the key keeps its old value. After
@@ -700,18 +716,22 @@ tell that the download is incomplete.
 batches. If the import stops, finished batches stay saved. Running the same import again
 is safe unless something else has changed those keys since.
 
-**Slow and many clients.** Each upload or download holds at most two pieces of 256 KiB: one
-on the network side and one on the SSD side. When both are full, the server stops reading
-from the client, or from the SSD for a download.
+**Slow and many clients.** Each upload or download of a large value has two
+[buffers](#buffers-for-streams) of 255 KiB: one on the network side and one on the SSD side. When both
+are full, the server stops reading from the client, or from the SSD for a download.
 
-Total memory for uploads and downloads is capped, at 256 MiB unless set otherwise. Each one
-reserves 512 KiB before it starts, so one that has started can always finish. Without that,
-many half-finished uploads could fill the cap and all wait for each other.
+Total memory for these buffers is capped, at 256 MiB unless set otherwise. That is enough for 514
+streams at a time. Each one takes both of its buffers before it starts, so one that has started can
+always finish. Without that, many half-finished uploads could fill the cap and all wait for each other.
 
-In a test, one 1 GiB value was uploaded at about 1 GB/s and downloaded at about 1.3 GB/s, and the
-program never used more than 8 MB of memory. All uploads share one page file, and a flush writes
-what others have written so far too. That is fast enough: small commits did not get slower while
-four large uploads were running, and saving a value of 300 KiB took 59 ms instead of 13 ms.
+On the test machine, one 1 GiB value was uploaded at about 1.7 GB/s and downloaded at about 2.8 GB/s.
+With values of 300 KB and 16 callers, there were about 1,000 uploads and 43,000 downloads per second,
+however large the cache was. Without a cache, the whole program never used more than 23 MiB of memory
+for all of that, and 280 MiB with 1,000 callers.
+
+All uploads share one page file, and a flush writes what others have written so far too. That is fast
+enough: small commits did not get slower while four large uploads were running, and saving a value of
+300 KiB took 59 ms instead of 13 ms. This was measured before uploads were flushed in between.
 
 Connections that stop moving are closed, so an old download cannot hold on to replaced
 slots forever.
@@ -1501,6 +1521,7 @@ Roughly from the top layer down:
 | `staticdb-disk` | `worker` | A store's threads and queues. This is the store that others use |
 | | `transfer` | Copies a range of keys to another store, and prepares the handover |
 | | `stream` | Values as streams, for upload and download |
+| | `buffers` | The pool of buffers for streams |
 | | `store` | A store's logic: `opening` and recovery, `commits`, and in `shared` reading, saving tables and merging |
 | | `compaction` | Chooses and merges sorted tables |
 | | `levels` | Which sorted tables there are, and which of them can hold a key |
@@ -1590,8 +1611,8 @@ implements `AsyncRead`, and `get_stream` returns something that does. HTTP bodie
 sockets and test data then all work the same way.
 
 ```
-upload     HTTP body → StreamReader → set_stream → 256 KiB piece → disk thread → slots
-download   slots → disk thread → 256 KiB piece → get_stream → ReaderStream → HTTP body
+upload     HTTP body → StreamReader → set_stream → buffer → disk thread → slots
+download   slots → disk thread → buffer → get_stream → ReaderStream → HTTP body
 ```
 
 [`StreamReader`](https://docs.rs/tokio-util/latest/tokio_util/io/struct.StreamReader.html) and
@@ -1608,9 +1629,12 @@ let value = session.get_stream(key).await?;
 let body = ReaderStream::with_capacity(value, 64 * 1024);
 ```
 
-- **Large pieces.** The disk is read and written about 256 KiB at a time, which is four slots.
+- **Large pieces.** The disk is read and written one buffer at a time, 255 KiB, which is four slots.
   `ReaderStream` reads only 4 KiB at a time by default, so the server sets a larger size.
-- **Reading ahead.** While one piece is being sent, the next is already being read.
+- **Reading ahead.** While one buffer is being sent, the other one is already being filled.
+- **An honest reader.** The buffers are not wiped before they are used again. A reader that claims to
+  have written more bytes than it did would get old bytes of other values into its own. Tokio's own
+  readers do not do that.
 - **A broken connection is an error, not the end.** `StreamReader` passes the network error on,
   so the upload is dropped. In a download, a damaged block gives a read error, and the server
   cuts the connection.
@@ -1623,8 +1647,8 @@ let body = ReaderStream::with_capacity(value, 64 * 1024);
 When a client disconnects or a request times out, Tokio drops the request at whatever
 `.await` it had reached. Disk work that has started still carries on. So:
 
-- A disk job owns everything it uses, including a share of its slots. Slots become free only
-  when the last job and the last reader are done with them.
+- A disk job owns everything it uses, including its buffer and a share of its slots. Slots become free
+  only when the last job and the last reader are done with them, and a buffer when its job is.
 - Giving slots back changes only memory, because code that runs on a drop cannot wait.
 - A commit that is already queued is not taken back. It may still be saved, the caller does not
   learn the result, and the session no longer holds those changes.
@@ -1809,6 +1833,17 @@ These need nothing above them:
 - **Slow uploads.** Leave an upload hanging. Other writes to the same SSD must not slow down.
 - **Memory.** Send and fetch values far larger than the memory allowed, many at once. Memory
   use must stay under the cap, and every upload must finish.
+- **The pool alone.** Many tasks share a few buffers. There are never too many, nobody else touches one
+  that is in use, and whoever waits gets them in order. Every setting that is too small, too large or
+  not a whole number of pieces.
+- **All buffers come back.** Almost every test of streams checks this at its end: after cancelled
+  requests, also while a disk thread works on them, broken inputs, damaged values and closed stores.
+- **Nothing old in a value.** Values of every size are uploaded and read right after larger ones, with
+  only two buffers.
+- **Flushes during an upload.** Their number, that writing goes on meanwhile but no second one starts,
+  and one that fails in the middle.
+- **Deliberate breaks.** Seventeen rules were broken, one at a time. The tests noticed all of them, but
+  one only by chance. It has a test of its own now.
 - **Damaged large values.** Flip single bytes. The download must be cut off before the damaged
   block is sent.
 - **Replaced while downloading.** The download must finish with the complete old value.
@@ -1876,7 +1911,7 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 
 | Question | Needed before |
 |---|---|
-| Which memory allocator should the server use? On Windows, the tests with many threads ran about eight times faster with `mimalloc` than with the system's own. With 1 GiB of small objects in the cache, 16 downloads at once were a quarter slower with the system's own, and no slower with `mimalloc` | Step 9 |
+| Which memory allocator should the server use? On Windows, the tests with many threads ran about eight times faster with `mimalloc` than with the system's own. The system's own one also gets slow with large blocks: with 1 GiB of small objects in the cache, it needs about 30 µs to give out and take back 255 KiB, for one thread at a time. Small blocks alone do not cause that, but holes between them do. Streams take their buffers from the pool, so this does not matter to them any more: 16 callers got 43,000 downloads of 300 KB per second instead of 15,000. `get` still needs a new block for each large value | Step 9 |
 | How do programs log in to the server? | Step 9 |
 | Which HTTP library? It has to run on Tokio, for example `axum` | Step 9 |
 | Which Raft library? | Step 11 |
