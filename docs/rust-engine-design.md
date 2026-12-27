@@ -85,7 +85,7 @@ the same data on one machine
 
 ## Planned: collections and partition keys
 
-Decided on 2026-12-27. The first three steps are built, the rest is not, see
+Decided on 2026-12-27. The first four steps are built, the rest is not, see
 [Order of work](#order-of-work). The goal is the simplest logic that is still safe, with little
 CPU and memory. Where this section says something else than the ones below it, this one is the plan
 and the others describe the code as it is now.
@@ -138,7 +138,7 @@ outside. Only what moves a partition is added to this, see below.
 
 | Part | What it is |
 |---|---|
-| Memory | The cache: one map from key to object, for all collections. It serves the reads, see [Memory](#memory) |
+| Memory | The newest changes, and a cache of other objects, for all collections. It serves the reads, see [Memory](#memory) |
 | Log | Adds to the end of a file. The WAL and the manifest use it. Each save is there completely or not at all |
 | Pages | `pages.dat`, the real store of all objects |
 
@@ -294,30 +294,48 @@ the indexes and filters of the tables are in memory, which say where to look on 
 4. A thread in the background writes the objects from memory to `pages.dat` and flushes it. After
    that is in the manifest, the WAL file is deleted. The WAL is only read again after a crash.
 
-Each disk has one map in memory, from key to object, for all collections. There are two kinds of
-objects in it:
+Each disk has two parts in memory, for all collections:
 
-| Objects | How long they stay |
-|---|---|
-| Not in `pages.dat` yet, deletes included | They have to stay, because otherwise only the WAL would have them. Once they take 128 MiB, they are written. If the next 128 MiB are full before that is done, commits wait |
-| In `pages.dat` already | They can go at any time. The ones used least recently go first, once memory has reached its limit |
+| Part | What is in it | How long it stays |
+|---|---|---|
+| Memory tables | What is not in `pages.dat` yet, deletes included, sorted | It has to stay, because otherwise only the WAL would have it. Once a table takes 128 MiB, it is written. If the next 128 MiB are full before that is done, commits wait |
+| Cache | Objects that are in `pages.dat` already | They can go at any time, and do once the cache has reached its limit |
 
-- A read looks in memory first. If the key is not there, it reads the object from `pages.dat` and puts
-  it in memory, unless a commit has changed that key meanwhile.
+- A read looks in the memory tables first, then in the cache, and then in the sorted tables. What it
+  finds there is put in the cache. An object that is in memory needs no disk thread and is not copied.
+- **What is used stays.** Each object in the cache has a mark, which a read sets. When there is no more
+  room, a hand goes round over all objects. It removes those without the mark, and takes the mark off
+  the others. New objects start without it, so writing or reading many objects once does not push out
+  those that are read often. This needs no list in the exact order of use, which every read would have
+  to change.
+- After a memory table is written, its objects go to the cache, and keys that it deleted leave it. The
+  values are not copied for that.
 - **An old object must not get back into memory.** While a slow read is on its way, a newer version can be
-  saved, written to `pages.dat` and dropped from memory again. So each disk has a counter that goes up
-  when objects have been written to `pages.dat`, and when a partition comes or goes. If it has changed
-  since the read began, the object is returned, but not kept.
-- After the background thread has written an object, it stays in memory as one that can go. If it was
-  saved again meanwhile, the newer version still has to stay.
-- Values over 256 KiB are not kept in memory, only where they are. They are streamed from the SSD.
-- When a partition was given away, its objects are dropped from memory together with its data, after the
-  last read that still uses them.
-- The limit is a setting for each disk. With 0, only the first kind is kept.
+  saved, written to `pages.dat` and dropped from memory again. So each disk has a counter. A read notes
+  it before it looks where the data is, and what it finds only gets into the cache if the counter is
+  still the same. Whoever writes a memory table raises the counter first, then changes the cache, and
+  only then drops the memory table.
+- **A range that was given away** leaves the cache before the disk notes that none of its data is left.
+  It cannot come back earlier. So nothing has to be done while it is given or taken, when all reads
+  have to wait.
+- Merging does not change what a key has, so it does not matter to the cache.
+- Values over 256 KiB are not kept in memory, only where they are. They are streamed from the SSD. Keys
+  that do not exist are not remembered.
+- The cache is split into up to 64 parts with a lock each, so that reads rarely wait for each other.
+- **The limit is a setting for each disk,** `cache_memory`, 256 MiB by default. It covers keys, values and
+  about 170 bytes more for each object. With 0, there is no cache. The memory tables come on top.
 
-Only the first kind exists today. Everything else comes from the SSD, or from the cache of the
-operating system. That one saves reading from the SSD, but the block still has to be fetched, checked
-and searched each time.
+On the test machine, with 5 million objects of 100 bytes and 256 callers:
+
+| Limit | Objects in the cache | Written per second | Read at random | 9 of 10 reads from the same 1% |
+|---|---|---|---|---|
+| 0 | None | 940,000 | 290,000 | 280,000 |
+| 256 MiB | 900,000 | 910,000 | 370,000 | 4,600,000 |
+| 1 GiB | 3,600,000 | 890,000 | 5,400,000 | 6,600,000 |
+
+Without the cache, nearly all of these reads come from the cache of the operating system. That one saves
+reading from the SSD, but the block still has to be fetched by a disk thread, checked and searched each
+time. Each number was measured once, and they differ by about 5% from run to run.
 
 ### Two saves at the same time
 
@@ -482,7 +500,7 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
 **The disk.** The store goes on using it as today, so what only the old store needs stays until step 9.
 
 3. **Done.** Keys are bytes instead of text.
-4. The memory as a cache with a size limit, instead of only the newest objects.
+4. **Done.** The memory as a cache with a size limit, instead of only the newest objects.
 5. The pool of buffers.
 6. Checking versions. The store can offer it only after step 9, because only the new way of moving keeps
    the versions of objects.
@@ -514,11 +532,6 @@ A review on 2026-12-27 left these to be decided:
 - **One limit for all memory.** The limits are for each disk today. `get` also reads a large value whole,
   the queue of commits is limited by number and not by size, and each large value takes about 150
   bytes of memory.
-
-To be measured:
-
-- **How much memory for objects by default?** This includes how much faster it makes reads than the cache
-  of the operating system alone.
 
 ## Shards
 
@@ -880,7 +893,8 @@ one and a new WAL file are then started, and the full one is saved like this:
 2. The manifest records the new table, the last commit number in it, which keys got or lost a large
    value, what changed about ranges and joint commits, and that reading the WAL now starts with the
    next file. That is one change with one flush.
-3. Reads switch from the memory table to the sorted table.
+3. Reads switch from the memory table to the sorted table. By then, its objects are in the
+   [cache](#memory).
 4. The WAL file is deleted.
 
 Each memory table has a WAL file of its own, so a file never holds anything that is still
@@ -889,8 +903,8 @@ before the save has finished, commits wait for it. If saving fails, for example 
 is full, nothing is lost: the table stays in memory, commits are refused once there is no more
 room, and the next one tries again.
 
-**Read.** Look in the memory tables, then in the new sorted tables from newest to oldest, then in
-one table of each level. Filters skip most tables that do not hold the key.
+**Read.** Look in the memory tables, then in the [cache](#memory), then in the new sorted tables from
+newest to oldest, then in one table of each level. Filters skip most tables that do not hold the key.
 
 Each read uses a snapshot: the ranges and tables in use and the store's last visible commit when the read
 started. Newer changes are ignored, so a read never sees half a commit, and it never waits for a
@@ -912,9 +926,8 @@ In a test, 60 million objects with 20-byte keys and 100-byte values took 127 byt
 They were written at about 810,000 objects per second and then replaced in random order at about
 590,000, merging included. No commit took longer than 0.13 seconds, and the program never used
 more than 360 MB of memory. For 1 billion objects that means about 127 GB on disk, and an
-estimated 0.4 GB of memory for indexes and filters. Today only the newest objects are kept in memory,
-and the operating system keeps recently read blocks. The [plan](#memory) is one map for both new and
-often read objects.
+estimated 0.4 GB of memory for indexes and filters. That was before there was a [cache](#memory) for
+objects, which comes on top.
 
 **Large values.** A value over 256 KiB is stored in its own slots, and the sorted tables hold
 only a pointer to it. At that size at most 20% of the space is wasted in the last slot. The
@@ -1492,6 +1505,7 @@ Roughly from the top layer down:
 | | `compaction` | Chooses and merges sorted tables |
 | | `levels` | Which sorted tables there are, and which of them can hold a key |
 | | `memtable` | Recent changes in memory |
+| | `cache` | Objects in memory that are in sorted tables too |
 | | `table` | Builds and reads sorted tables. Keeps their indexes and filters in memory |
 | | `large` | Which key has which large value |
 | | `space` | How much space a store may take, and when it is full |
@@ -1521,7 +1535,7 @@ and one writer can save many commits with one flush.
 | WAL | 1 writer thread per store |
 | Reading slots, and writing uploads | 16 disk threads per store, each with `pages.dat` opened for itself |
 | Flushing uploads | 1 thread per store. All uploads that wait at the same time share one flush |
-| Saving full memory tables | 1 thread per store |
+| Saving full memory tables | 1 thread per store. A second one puts the objects in the cache meanwhile |
 | Merging sorted tables | 1 thread per store, which uses up to 4 more during a step |
 | Moving data between stores | 1 thread per database |
 
@@ -1766,6 +1780,21 @@ These need nothing above them:
 - **Slots still being read.** Free data while it is being read. Its slots must not be reused until
   the read ends.
 
+**Memory**
+
+- **The cache alone.** Random use against a simple model, in which it may never have anything but the
+  newest version. Its limit is never passed, and what is read often survives a flood of other objects.
+- **Slow reads.** A read begins and ends at every possible moment while its key is changed, saved,
+  merged, given away and taken back. It must never give or leave behind something old.
+- **Failures.** Fail at every step of saving a memory table and of forgetting a range. The cache has to
+  change before anything else does.
+- **Never back in time.** Threads read numbers that only go up, while tables are saved and merged and
+  ranges move. Nobody may ever see a lower number than before.
+- **Different limits.** The random tests of a disk and of the whole database run with no cache, a tiny
+  one and one with room for everything. After each step, all that is in it is compared with the tables.
+- **Deliberate breaks.** Seventeen rules were broken, one at a time. The tests noticed sixteen at once, and
+  the last one after a test for it was added.
+
 **Space limits**
 
 - **Fill it up.** Write until refused. The limit must never be passed, and reads and deletes must
@@ -1847,8 +1876,7 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 
 | Question | Needed before |
 |---|---|
-| How much [memory](#memory) does a disk use for objects by default? On Windows, 16 callers get about 180,000 to 240,000 objects per second out of the system's cache | When it is built |
-| Which memory allocator should the server use? On Windows, the tests with many threads ran about eight times faster with `mimalloc` than with the system's own | Step 9 |
+| Which memory allocator should the server use? On Windows, the tests with many threads ran about eight times faster with `mimalloc` than with the system's own. With 1 GiB of small objects in the cache, 16 downloads at once were a quarter slower with the system's own, and no slower with `mimalloc` | Step 9 |
 | How do programs log in to the server? | Step 9 |
 | Which HTTP library? It has to run on Tokio, for example `axum` | Step 9 |
 | Which Raft library? | Step 11 |
