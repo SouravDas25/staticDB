@@ -1,12 +1,13 @@
 //! Measures the database on a real disk. It takes about a minute and 4 GB.
 //!
 //! ```text
-//! cargo run --release --example speed -- <new folder> [<another one> ...]
+//! cargo run --release --example speed -- [cache=<MiB>] <new folder> [<another one> ...]
 //! ```
 //!
 //! The folders decide which disks are measured. They must not exist yet, and are deleted
 //! at the end. The operating system keeps recently used data in memory, so most of the
-//! reads here do not reach the disk itself.
+//! reads here do not reach the disk itself. `cache` is how much memory each folder can take for
+//! saved objects.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +20,8 @@ use tokio::io::AsyncReadExt;
 const RUN: Duration = Duration::from_secs(2);
 /// How many objects are read back at random.
 const FILLED: u64 = 5_000_000;
+/// One of this many objects is read much more often than the others.
+const OFTEN: u64 = 100;
 
 fn objects(from: u64, count: u64) -> Result<Changes, Error> {
     let mut changes = Changes::new();
@@ -35,22 +38,30 @@ fn key(number: u64) -> String {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let folders: Vec<_> = std::env::args().skip(1).collect();
+    let mut folders: Vec<_> = std::env::args().skip(1).collect();
+    let mut options = Options::default();
+    if let Some(size) = folders
+        .first()
+        .and_then(|first| first.strip_prefix("cache="))
+    {
+        options.cache_memory = size.parse::<usize>()? << 20;
+        folders.remove(0);
+    }
     if folders.is_empty() {
         return Err("which new folder?".into());
     }
     if folders.iter().any(|folder| Path::new(folder).exists()) {
         return Err("a folder already exists".into());
     }
-    let result = measure(&folders).await;
+    let result = measure(&folders, options).await;
     for folder in &folders {
         std::fs::remove_dir_all(folder)?;
     }
     Ok(result?)
 }
 
-async fn measure(folders: &[String]) -> Result<(), Error> {
-    let open = || Database::open_with(folders.iter().map(Folder::new), Options::default());
+async fn measure(folders: &[String], options: Options) -> Result<(), Error> {
+    let open = || Database::open_with(folders.iter().map(Folder::new), options.clone());
     let database = Arc::new(open().await?);
     println!("objects of 100 bytes with keys of 20 bytes\n");
     println!("callers  objects per commit  commits/s  objects/s  average wait");
@@ -92,10 +103,14 @@ async fn measure(folders: &[String]) -> Result<(), Error> {
     let rate = per_second(filled.await?, start.elapsed());
     println!("\n{FILLED} objects written without a break: {rate:.0}/s");
 
-    println!("\ncallers  reads/s of random objects  of missing keys");
+    println!("\ncallers  reads/s of random objects  of missing keys  9 of 10 from the same 1%");
     for callers in [1, 16, 256, 4096] {
-        let mut rates = [0.0; 2];
-        for (rate, first) in rates.iter_mut().zip([0, 1 << 40]) {
+        let mut rates = [0.0; 3];
+        for (rate, (first, often)) in
+            rates
+                .iter_mut()
+                .zip([(0, false), (1 << 40, false), (0, true)])
+        {
             let start = Instant::now();
             let seed = AtomicU64::new(0);
             let reads = run(callers, || {
@@ -105,7 +120,10 @@ async fn measure(folders: &[String]) -> Result<(), Error> {
                     let mut reads = 0;
                     while start.elapsed() < RUN {
                         random = random.wrapping_add(1);
-                        let number = random.wrapping_mul(0x9E37_79B9_7F4A_7C15) % FILLED;
+                        let mut number = random.wrapping_mul(0x9E37_79B9_7F4A_7C15) % FILLED;
+                        if often && random % 10 != 0 {
+                            number -= number % OFTEN;
+                        }
                         let object = database.get(&key(first + number)).await?;
                         assert_eq!(object.is_some(), first == 0);
                         reads += 1;
@@ -115,7 +133,10 @@ async fn measure(folders: &[String]) -> Result<(), Error> {
             });
             *rate = per_second(reads.await?, start.elapsed());
         }
-        println!("{callers:>7}  {:>25.0}  {:>15.0}", rates[0], rates[1]);
+        println!(
+            "{callers:>7}  {:>25.0}  {:>15.0}  {:>24.0}",
+            rates[0], rates[1], rates[2]
+        );
     }
 
     measure_large_values(&database).await?;
