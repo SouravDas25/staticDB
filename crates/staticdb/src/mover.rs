@@ -61,6 +61,9 @@ const MANY_TABLES: usize = 6;
 /// After this many steps, both stores save what they have in memory. Before that, the new
 /// tables cannot be merged, and the old data cannot be dropped.
 const STEPS_UNTIL_SAVED: u32 = 4;
+/// How often the mover waits for old data to be cleaned up. A damaged table is never cleaned, and
+/// must not keep everything else from moving.
+const MOST_WAITS: u32 = 20;
 
 /// The thread that moves data.
 pub(crate) struct Mover {
@@ -288,6 +291,7 @@ fn run(inner: &Arc<Inner>, pace: Pace, signal: &Signal) {
         signal,
         plan: None,
         avoid: Ranges::default(),
+        waits: 0,
         steps: 0,
     };
     loop {
@@ -328,6 +332,8 @@ struct Work<'a> {
     plan: Option<Plan>,
     /// Ranges that could not be moved.
     avoid: Ranges,
+    /// How often it has waited for old data to be cleaned up.
+    waits: u32,
     /// How many steps were done since the stores saved their memory.
     steps: u32,
 }
@@ -367,9 +373,12 @@ impl Work<'_> {
                 // What was moved still takes up space for a while. Until that is over, nobody
                 // knows how full the stores really are.
                 let is_clean = |store: &Arc<Store>| store.shared().territory().given.is_empty();
-                if drained.is_none() && !self.stores().iter().all(is_clean) {
+                let is_clean = self.stores().iter().all(is_clean);
+                if drained.is_none() && !is_clean && self.waits < MOST_WAITS {
+                    self.waits += 1;
                     return Ok(Progress::Nothing);
                 }
+                self.waits = 0;
                 match plan(&weights) {
                     Some(plan) => *self.plan.insert(plan),
                     None if drained.is_some() => {
