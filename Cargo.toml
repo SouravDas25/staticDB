@@ -13,6 +13,17 @@ publish = false
 
 [workspace.dependencies]
 staticdb = { path = "crates/staticdb" }
+staticdb-disk = { path = "crates/staticdb-disk" }
+staticdb-engine = { path = "crates/staticdb-engine" }
+staticdb-joint = { path = "crates/staticdb-joint" }
+staticdb-types = { path = "crates/staticdb-types" }
+
+crc32fast = "1.5.6"
+fs4 = "1.1.1"
+getrandom = "0.4.4"
+mimalloc = "3.7.3"
+siphasher = "1.0.6"
+tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
 
 # The tests go through thousands of crashes. This makes them ten times faster.
 [profile.test]

@@ -3,15 +3,15 @@
 //! Every store has a `STORE` file with the list of all of them. If the lists differ after a
 //! crash, the one with the highest version is right.
 
+mod file;
+
 use std::io;
 use std::sync::Arc;
 
-use crate::disk::{Disk, Lock, create_complete, random};
-use crate::error::Error;
-use crate::format::{Members, StoreFile};
-use crate::ranges::{HashRange, Ranges};
-use crate::shard::KeyHash;
-use crate::store::create;
+pub(crate) use file::{Members, StoreFile};
+use staticdb_disk::{Disk, Lock, create_complete, random};
+use staticdb_engine::create;
+use staticdb_types::{Error, HashRange, KeyHash, Ranges};
 
 const STORE: &str = "STORE";
 const LOCK: &str = "LOCK";

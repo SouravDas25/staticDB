@@ -1,0 +1,122 @@
+//! What a joint commit says when a range of hashes moves from one store to another.
+
+use std::sync::Arc;
+
+use crate::large::{Large, LargeInfo, read_large, write_large};
+use crate::table::{Table, TableInfo, read_table, write_table};
+use staticdb_types::{Bound, HashRange, Input, KeyHash, KeyId, Problem, read_range, write_range};
+
+const SHORT: Problem = "a handover is cut off";
+
+/// The part of the old or the new store.
+#[derive(Clone)]
+pub enum Handover {
+    Give(HashRange),
+    Take(Arc<Taken>),
+}
+
+/// What the new store gets. All of it is on its disk already.
+pub struct Taken {
+    pub range: HashRange,
+    /// The objects in the range, unless there are none.
+    pub table: Option<Arc<Table>>,
+    pub large: Vec<(KeyId, KeyHash, Arc<Large>)>,
+}
+
+/// The same, read back from the WAL.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HandoverInfo {
+    Give(HashRange),
+    Take {
+        range: HashRange,
+        table: Option<TableInfo>,
+        large: Vec<(KeyId, KeyHash, LargeInfo)>,
+    },
+}
+
+impl std::fmt::Debug for Handover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Give(range) => write!(f, "Give({range:?})"),
+            Self::Take(taken) => write!(f, "Take({:?})", taken.range),
+        }
+    }
+}
+
+impl Handover {
+    pub const GIVE: u8 = 4;
+    pub const TAKE: u8 = 5;
+
+    pub const fn kind(&self) -> u8 {
+        match self {
+            Self::Give(_) => Self::GIVE,
+            Self::Take(_) => Self::TAKE,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let range = match self {
+            Self::Give(range) => range,
+            Self::Take(taken) => &taken.range,
+        };
+        write_range(&mut out, *range);
+        if let Self::Take(taken) = self {
+            with_length(&mut out, |out| {
+                if let Some(table) = &taken.table {
+                    // It gets its place when it is in the manifest.
+                    write_table(out, &table.info(0, Bound::START));
+                }
+            });
+            for (key, hash, large) in &taken.large {
+                with_length(&mut out, |out| write_large(out, *key, *hash, &large.info()));
+            }
+        }
+        out
+    }
+}
+
+impl HandoverInfo {
+    pub fn read(kind: u8, bytes: &[u8]) -> Result<Self, Problem> {
+        let mut input = Input(bytes);
+        let range = read_range(&mut input)?;
+        if kind == Handover::GIVE {
+            return match input.0 {
+                [] => Ok(Self::Give(range)),
+                _ => Err("a handover is too long"),
+            };
+        }
+        let mut table = next(&mut input)?;
+        let table = match table.0 {
+            [] => None,
+            _ => Some(read_table(&mut table)?),
+        };
+        let mut large = Vec::new();
+        while !input.0.is_empty() {
+            let value = read_large(&mut next(&mut input)?)?;
+            if !range.contains(value.1) {
+                return Err("a large value is outside of the range that it came with");
+            }
+            large.push(value);
+        }
+        Ok(Self::Take {
+            range,
+            table,
+            large,
+        })
+    }
+}
+
+/// Writes how long the next field is, and then the field.
+fn with_length(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]);
+    write(out);
+    let length = u32::try_from(out.len() - start - 4).expect("the list of slots is short");
+    out[start..start + 4].copy_from_slice(&length.to_le_bytes());
+}
+
+fn next<'a>(input: &mut Input<'a>) -> Result<Input<'a>, Problem> {
+    let length = input.u32().ok_or(SHORT)?;
+    input.take(length as usize).map(Input).ok_or(SHORT)
+}

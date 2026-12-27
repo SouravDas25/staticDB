@@ -4,17 +4,22 @@
 //! store whether the commit is there, and it has to be the same in all of them.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Mutex;
 
 use tokio::sync::oneshot;
 
 use super::super::*;
-use crate::disk::fake::{FakeDisk, Fault, Random};
-use crate::handover::Handover;
-use crate::joint::Wake;
-use crate::mover::{Step, choose};
-use crate::object::DataType;
-use crate::store::tests::{NO_LIMIT, Objects, SMALL, check_slots, objects, read, waiting};
-use crate::store::{Answer, Store, Waiting};
+use crate::mover::choose;
+use crate::opening::{Opened, open_stores};
+use crate::router::{Map, lock};
+use staticdb_disk::fake::{FakeDisk, Fault};
+use staticdb_engine::testing::{
+    Answer, Change, NO_LIMIT, Objects, SMALL, Waiting, check_slots, objects, read, waiting,
+};
+use staticdb_engine::{OpenStore, Ticket, Transfer};
+use staticdb_joint::{JointHead, JointNo, Reply, Then, Wake};
+use staticdb_types::testing::Random;
+use staticdb_types::{DataType, HashRange, KeyHash};
 
 /// What the caller of a commit was told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +42,7 @@ struct Commit {
 struct Stores {
     disks: Vec<FakeDisk>,
     /// The stores that are there, and which disk each of them is on.
-    stores: Vec<(usize, Store)>,
+    stores: Vec<(usize, OpenStore)>,
     queues: Vec<VecDeque<Waiting>>,
     /// A move changes it at the moment when readers can see it.
     map: Arc<Mutex<Map>>,
@@ -77,7 +82,10 @@ impl Stores {
             .map(|at| FakeDisk::new(seed + at))
             .collect();
         let opened = open(&disks, None).unwrap();
-        let map = Map::new(opened.stores.iter().map(|(store, _)| store.shared()), true);
+        let map = Map::new(
+            opened.stores.iter().map(|(store, _)| store.territory()),
+            true,
+        );
         Self {
             queues: disks.iter().map(|_| VecDeque::new()).collect(),
             stores: opened
@@ -100,7 +108,7 @@ impl Stores {
         }
     }
 
-    fn store(&mut self, at: usize) -> Option<&mut Store> {
+    fn store(&mut self, at: usize) -> Option<&mut OpenStore> {
         let mut stores = self.stores.iter_mut();
         stores.find(|(disk, _)| *disk == at).map(|(_, store)| store)
     }
@@ -193,12 +201,7 @@ impl Stores {
         });
     }
 
-    fn start_joint(
-        &mut self,
-        parts: Vec<(usize, Changes)>,
-        reply: Reply,
-        then: Option<Box<dyn FnOnce() + Send>>,
-    ) {
+    fn start_joint(&mut self, parts: Vec<(usize, Changes)>, reply: Reply, then: Option<Then>) {
         self.last_joint.count += 1;
         let numbers = parts.iter().map(|(at, _)| {
             let mut stores = self.stores.iter();
@@ -210,9 +213,8 @@ impl Stores {
             stores: numbers.collect(),
         };
         let wake = parts.iter().map(|_| Arc::new(|| {}) as Wake).collect();
-        let tickets = Joint::start(head, wake, reply, then);
+        let tickets = Ticket::joint(head, wake, reply, then);
         for ((at, changes), ticket) in parts.into_iter().zip(tickets) {
-            let ticket = Ticket::Part(ticket);
             self.queues[at].push_back(waiting(changes, ticket));
         }
     }
@@ -227,14 +229,14 @@ impl Stores {
         let shared = |at: usize| Arc::clone(self.stores[at].1.shared());
         let (old, new) = (shared(from), shared(to));
         let share = if random.chance(20) { 1.0 } else { 0.02 };
-        let avoid = crate::ranges::Ranges::default();
+        let avoid = staticdb_types::Ranges::default();
         let Some(range) = choose(&old.territory(), &new.territory(), &avoid, share) else {
             return;
         };
-        let Ok(mut step) = Step::new(&old, &new) else {
+        let Ok(mut step) = Transfer::new(&old, &new) else {
             return;
         };
-        let Ok((range, _)) = step.prepare(range, SMALL.moving) else {
+        let Ok((range, _)) = step.prepare(range, 5000, 30_000) else {
             return;
         };
         // Commits that were started before are done first.
@@ -251,9 +253,9 @@ impl Stores {
         if !self.queues[*disk].is_empty() || store.has_pending() {
             return;
         }
-        let Ok(taken) = step.copy(range) else { return };
-        let give = Changes::handing_over(Handover::Give(range)).unwrap();
-        let take = Changes::handing_over(Handover::Take(Arc::new(taken))).unwrap();
+        let Ok([give, take]) = step.copy(range) else {
+            return;
+        };
         let (reply, result) = oneshot::channel();
         let map = Arc::clone(&self.map);
         let then = move || lock(&map).change(range, to);
@@ -411,7 +413,7 @@ impl Stores {
         self.stores.clear();
         self.queues.iter_mut().for_each(VecDeque::clear);
         let opened = open(&disks, missing).unwrap();
-        let shared = opened.stores.iter().map(|(store, _)| store.shared());
+        let shared = opened.stores.iter().map(|(store, _)| store.territory());
         let map = Map::new(shared, missing.is_none()).unwrap();
         self.map = Arc::new(Mutex::new(map));
         self.moving = None;
@@ -487,7 +489,7 @@ impl Stores {
     }
 }
 
-fn write_large(store: &Store, part: &mut Changes) -> Result<(), Error> {
+fn write_large(store: &OpenStore, part: &mut Changes) -> Result<(), Error> {
     let shared = store.shared();
     let mut file = shared.open_file()?;
     let written = shared.write_large(part, &mut file)?;
@@ -503,13 +505,13 @@ fn write_large(store: &Store, part: &mut Changes) -> Result<(), Error> {
 fn apply(objects: &mut Objects, changes: &Changes) {
     for (key, change) in changes.iter() {
         match change {
-            crate::object::Change::Set(object) => {
+            Change::Set(object) => {
                 objects.insert(key.to_owned(), object.clone());
             }
-            crate::object::Change::Delete => {
+            Change::Delete => {
                 objects.remove(key);
             }
-            crate::object::Change::SetLarge(..) => panic!("the test keeps the whole value"),
+            Change::SetLarge(..) => panic!("the test keeps the whole value"),
         }
     }
 }

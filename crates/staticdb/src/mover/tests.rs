@@ -1,12 +1,14 @@
 //! Tests for deciding what to move, and for moving while everything else goes on.
 
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
 use crate::database::tests::{key_in, new_disks, open, set, value};
 use crate::database::{Database, Options};
-use crate::disk::fake::{FakeDisk, Random};
-use crate::object::DataType;
+use staticdb_disk::fake::FakeDisk;
+use staticdb_types::DataType;
+use staticdb_types::testing::Random;
 
 fn range(first: u64, last: u64) -> HashRange {
     HashRange {
@@ -124,14 +126,16 @@ fn ranges_stay_together() {
     assert_eq!(choose(&to, &avoid, 10.0), Some(range(300, 309)));
     assert_eq!(choose(&to, &avoid, 1000.0), Some(range(300, 399)));
     // It still has old data in a part of it.
-    to.given.push((range(250, 320), crate::object::CommitNo(1)));
+    to.given
+        .push((range(250, 320), staticdb_types::CommitNo(1)));
     to.own = Ranges::default();
     assert_eq!(choose(&to, &avoid, 10.0), Some(range(100, 109)));
     let avoid = [range(90, 150)].into_iter().collect();
     assert_eq!(choose(&to, &avoid, 100.0), Some(range(151, 199)));
     let avoid = [range(90, 199)].into_iter().collect();
     assert_eq!(choose(&to, &avoid, 100.0), Some(range(321, 399)));
-    to.given.push((range(321, 500), crate::object::CommitNo(1)));
+    to.given
+        .push((range(321, 500), staticdb_types::CommitNo(1)));
     assert_eq!(choose(&to, &avoid, 100.0), None);
 }
 
@@ -329,7 +333,7 @@ async fn emptying_can_fail() {
     let database = open(&disks, Options::default()).await.unwrap();
     let key = key_in(&database, 1, 0);
     database.commit(set(&key, *b"value")).await.unwrap();
-    disks[0].plan(crate::disk::fake::Fault::Fail(2));
+    disks[0].plan(staticdb_disk::fake::Fault::Fail(2));
     let error = database.commit(set(&key, *b"new")).await.unwrap_err();
     assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
     let error = database.drain(1).await.unwrap_err();

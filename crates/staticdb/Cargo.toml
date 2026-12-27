@@ -12,12 +12,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-crc32fast = "1.5.6"
-fs4 = "1.1.1"
-getrandom = "0.4.4"
-siphasher = "1.0.6"
-tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
+crc32fast.workspace = true
+staticdb-disk.workspace = true
+staticdb-engine.workspace = true
+staticdb-joint.workspace = true
+staticdb-types.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-mimalloc = "3.7.3"
-tokio = { version = "1.55.0", features = ["io-util", "macros", "rt-multi-thread", "time"] }
+mimalloc.workspace = true
+staticdb-disk = { workspace = true, features = ["testing"] }
+staticdb-engine = { workspace = true, features = ["testing"] }
+staticdb-types = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

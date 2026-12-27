@@ -1,7 +1,7 @@
 //! Which folders belong to a database, and what happens if some are missing, new or wrong.
 
 use super::*;
-use crate::disk::fake::Random;
+use staticdb_types::testing::Random;
 
 const STORE: &str = "STORE";
 
@@ -216,9 +216,9 @@ fn larger_disks_get_more_keys() {
     let share = |limits: &[u64]| -> Vec<f64> {
         let all = divide(limits);
         let ranges = all.iter().flat_map(|own| own.iter());
-        let together: crate::ranges::Ranges = ranges.collect();
-        assert!(together.covers(HashRange::ALL));
-        all.iter().map(crate::ranges::Ranges::share).collect()
+        let together: staticdb_types::Ranges = ranges.collect();
+        assert!(together.covers(staticdb_types::HashRange::ALL));
+        all.iter().map(staticdb_types::Ranges::share).collect()
     };
     let is_near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
     assert!(is_near(&share(&[7]), &[1.0]));
@@ -226,4 +226,17 @@ fn larger_disks_get_more_keys() {
     assert!(is_near(&share(&[1 << 50, 1 << 48]), &[0.8, 0.2]));
     let huge = [1 << 60; 3];
     assert!(is_near(&share(&huge), &[1.0 / 3.0; 3]));
+}
+
+#[tokio::test]
+async fn a_damaged_store_file_is_noticed() {
+    let (disks, _) = filled(2).await;
+    let bytes = disks[1].read(STORE);
+    for at in 0..bytes.len() {
+        let mut bad = bytes.clone();
+        bad[at] ^= 1;
+        disks[1].overwrite(STORE, &bad);
+        let error = error(open(&disks, Options::default()).await);
+        assert!(matches!(error, Error::Damaged { .. }), "byte {at}: {error}");
+    }
 }

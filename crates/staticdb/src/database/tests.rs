@@ -3,12 +3,25 @@
 mod crashes;
 mod folders;
 
+use std::pin::pin;
 use std::time::Duration;
 
 use super::*;
-use crate::disk::fake::{FakeDisk, Fault};
-use crate::object::DataType;
-use crate::store::tests::{NO_LIMIT, SMALL};
+use crate::opening::OpenDisk;
+use staticdb_disk::Disk;
+use staticdb_disk::fake::{FakeDisk, Fault};
+use staticdb_engine::testing::{NO_LIMIT, SMALL};
+use staticdb_types::DataType;
+
+/// Everything small, so that much happens with little data.
+pub(crate) const SMALL_STEPS: Settings = Settings {
+    engine: SMALL,
+    moving: Pace {
+        step: 5000,
+        large_step: 30_000,
+        check: Duration::from_millis(5),
+    },
+};
 
 /// Opens a database on these disks, with small tables.
 pub(crate) async fn open(disks: &[FakeDisk], options: Options) -> Result<Database, Error> {
@@ -17,7 +30,7 @@ pub(crate) async fn open(disks: &[FakeDisk], options: Options) -> Result<Databas
         let open: OpenDisk = Box::new(move || Ok(Arc::new(disk) as Arc<dyn Disk>));
         (open, NO_LIMIT)
     });
-    Database::open_disks(disks.collect(), SMALL, options).await
+    Database::open_disks(disks.collect(), SMALL_STEPS, options).await
 }
 
 pub(crate) fn new_disks(count: u64) -> Vec<FakeDisk> {
@@ -33,7 +46,7 @@ pub(crate) fn set(key: &str, value: impl Into<Arc<[u8]>>) -> Changes {
 /// A key that belongs to this store. Another number gives another key.
 pub(crate) fn key_in(database: &Database, store_no: u32, number: u32) -> String {
     let is_there = |key: &String| {
-        let store = database.inner.store_of(key);
+        let store = database.router.store_of(key);
         store.is_ok_and(|store| store.number() == store_no)
     };
     let mut keys = (0..).map(|try_no: u32| format!("key{number}-{try_no}"));
@@ -312,38 +325,4 @@ async fn nothing_is_shown_before_all_stores_have_it() {
         assert_eq!(value(&database, key).await.unwrap(), b"new");
     }
     database.close().await;
-}
-
-/// The map after many random moves is the same as a plain list says.
-#[test]
-fn the_map_follows_every_move() {
-    use crate::disk::fake::Random;
-    let mut random = Random(8);
-    let mut map = Map {
-        ranges: [(KeyHash(0), Some(0))].into(),
-        version: 0,
-    };
-    // Every hundredth hash of the first thousand, and the last one.
-    let hashes: Vec<_> = (0..1000).step_by(10).chain([u64::MAX]).collect();
-    let mut model = vec![0; hashes.len()];
-    for version in 1..=2000 {
-        let mut ends = [0, 1].map(|_| match random.below(20) {
-            0 => u64::MAX,
-            _ => random.below(1000) as u64,
-        });
-        ends.sort_unstable();
-        let [first, last] = ends.map(KeyHash);
-        let (range, store) = (HashRange { first, last }, random.below(4));
-        map.change(range, store);
-        assert_eq!(map.version, version);
-        for (hash, model) in hashes.iter().zip(&mut model) {
-            if range.contains(KeyHash(*hash)) {
-                *model = store;
-            }
-            assert_eq!(map.find(KeyHash(*hash)).unwrap(), *model);
-        }
-        // Neighbours are never the same.
-        let stores: Vec<_> = map.ranges.values().collect();
-        assert!(stores.windows(2).all(|two| two[0] != two[1]));
-    }
 }

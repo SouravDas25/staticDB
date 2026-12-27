@@ -8,26 +8,16 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::io;
-use std::ops::ControlFlow;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
-use crate::database::Inner;
-use crate::error::Error;
-use crate::handover::{Handover, Taken};
-use crate::large::{Large, UnflushedValue};
-use crate::object::{Changes, Pointer, Stored};
-use crate::pages::{OwnerId, PageFile};
-use crate::ranges::{HashRange, Ranges, Territory};
-use crate::shard::{KeyHash, KeyId};
-use crate::store::Shared;
-use crate::table::Entry;
-use crate::worker::{Status, Store, writer_stopped};
+use crate::router::{Router, no_answer};
+use staticdb_engine::{Changes, Status, Store, Transfer};
+use staticdb_types::{Error, HashRange, KeyHash, Ranges, Territory};
 
 /// Sizes that tests make small.
 #[derive(Debug, Clone, Copy)]
@@ -141,12 +131,12 @@ impl Signal {
 }
 
 impl Mover {
-    pub fn start(inner: Arc<Inner>, pace: Pace) -> io::Result<Self> {
+    pub fn start(router: Arc<Router>, pace: Pace) -> io::Result<Self> {
         let signal = Arc::<Signal>::default();
         let own = Arc::clone(&signal);
         let thread = thread::Builder::new()
             .name("staticdb-mover".to_owned())
-            .spawn(move || run(&inner, pace, &own))?;
+            .spawn(move || run(&router, pace, &own))?;
         Ok(Self {
             signal,
             thread: Some(thread),
@@ -284,9 +274,9 @@ pub(crate) fn choose(
     Some(best)
 }
 
-fn run(inner: &Arc<Inner>, pace: Pace, signal: &Signal) {
+fn run(router: &Arc<Router>, pace: Pace, signal: &Signal) {
     let mut work = Work {
-        inner,
+        router,
         pace,
         signal,
         plan: None,
@@ -326,7 +316,7 @@ enum Progress {
 }
 
 struct Work<'a> {
-    inner: &'a Arc<Inner>,
+    router: &'a Arc<Router>,
     pace: Pace,
     signal: &'a Signal,
     plan: Option<Plan>,
@@ -340,24 +330,24 @@ struct Work<'a> {
 
 impl Work<'_> {
     fn stores(&self) -> &[Arc<Store>] {
-        self.inner.stores()
+        self.router.stores()
     }
 
     /// Does the next step of the plan, or makes a new one.
     fn go_on(&mut self, drained: Option<u32>) -> Result<Progress, Error> {
         if let Some(store_no) = drained {
-            let store = self.inner.numbered(store_no)?;
-            if store.shared().is_stopped() {
+            let store = self.router.numbered(store_no)?;
+            if store.is_stopped() {
                 return Err(Error::Unavailable);
             }
-            if store.shared().territory().own.is_empty() {
+            if store.territory().own.is_empty() {
                 self.stop();
-                let result = self.inner.remove(store_no);
+                let result = self.router.remove(store_no);
                 self.signal.answer(store_no, &result);
                 return Ok(Progress::MustWait);
             }
         }
-        let is_leaving = |store_no| drained == Some(store_no) || self.inner.is_removed(store_no);
+        let is_leaving = |store_no| drained == Some(store_no) || self.router.is_removed(store_no);
         let statuses: Vec<_> = self.stores().iter().map(|store| store.status()).collect();
         let weights = weights(&statuses, is_leaving);
         let is_drain = |plan: &Plan| weights[plan.from].is_leaving;
@@ -372,7 +362,7 @@ impl Work<'_> {
             None => {
                 // What was moved still takes up space for a while. Until that is over, nobody
                 // knows how full the stores really are.
-                let is_clean = |store: &Arc<Store>| store.shared().territory().given.is_empty();
+                let is_clean = |store: &Arc<Store>| store.territory().given.is_empty();
                 let is_clean = self.stores().iter().all(is_clean);
                 if drained.is_none() && !is_clean && self.waits < MOST_WAITS {
                     self.waits += 1;
@@ -392,7 +382,7 @@ impl Work<'_> {
 
         let store = |at: usize| Arc::clone(&self.stores()[at]);
         let (from, to) = (store(plan.from), store(plan.to));
-        if to.shared().waiting_tables() >= MANY_TABLES {
+        if to.waiting_tables() >= MANY_TABLES {
             if self.steps > 0 {
                 self.save_both(plan);
             }
@@ -407,7 +397,7 @@ impl Work<'_> {
             };
         }
         let share = share_for(&weights, plan);
-        let (own, theirs) = (from.shared().territory(), to.shared().territory());
+        let (own, theirs) = (from.territory(), to.territory());
         let Some(range) = choose(&own, &theirs, &self.avoid, share) else {
             // The new store still has old data there, or it cannot be read.
             self.save_both(plan);
@@ -421,7 +411,7 @@ impl Work<'_> {
         for store in [&from, &to] {
             store.set_cleaning(false);
         }
-        match move_range(self.inner, plan.from, plan.to, range, self.pace) {
+        match move_range(self.router, plan.from, plan.to, range, self.pace) {
             Ok((range, bytes)) => {
                 let assumed = assumed(&weights) * range.share();
                 #[expect(clippy::cast_precision_loss, reason = "it is only an estimate")]
@@ -488,164 +478,27 @@ fn share_for(weights: &[Weight], plan: Plan) -> f64 {
     (plan.amount / weight).min(1.0)
 }
 
-/// Copies of large values that are on the new disk already.
-type Copies = HashMap<(KeyId, OwnerId), (UnflushedValue, OwnerId)>;
-
 /// Moves the first part of this range that is not too large for one step. Gives the range that
 /// was moved, and how many bytes it had.
-pub(crate) fn move_range(
-    inner: &Arc<Inner>,
+fn move_range(
+    router: &Arc<Router>,
     from: usize,
     to: usize,
     range: HashRange,
     pace: Pace,
 ) -> Result<(HashRange, u64), Error> {
-    let (old, new) = (&inner.stores()[from], &inner.stores()[to]);
-    let mut step = Step::new(old.shared(), new.shared())?;
-    let (range, bytes) = step.prepare(range, pace)?;
+    let mut transfer = Transfer::between(&router.stores()[from], &router.stores()[to])?;
+    let (range, bytes) = transfer.prepare(range, pace.step, pace.large_step)?;
     // From here on, commits to these keys wait.
-    let _closed = inner.close(range);
+    let _closed = router.close(range);
     // Those that were started before are done after this. A commit without changes does it.
     let (reply, result) = oneshot::channel();
-    inner.send_alone(from, Changes::new(), reply);
-    result.blocking_recv().map_err(|_| writer_stopped())??;
+    router.send_alone(from, Changes::new(), reply);
+    result.blocking_recv().map_err(|_| no_answer())??;
 
-    let taken = step.copy(range)?;
-    let give = Changes::handing_over(Handover::Give(range))?;
-    let take = Changes::handing_over(Handover::Take(Arc::new(taken)))?;
+    let [give, take] = transfer.copy(range)?;
     let (reply, result) = oneshot::channel();
-    inner.hand_over(vec![(from, give), (to, take)], range, to, reply);
-    result.blocking_recv().map_err(|_| writer_stopped())??;
+    router.hand_over(vec![(from, give), (to, take)], range, to, reply);
+    result.blocking_recv().map_err(|_| no_answer())??;
     Ok((range, bytes))
-}
-
-/// The work of one step.
-pub(crate) struct Step<'a> {
-    old: &'a Arc<Shared>,
-    new: &'a Arc<Shared>,
-    old_file: PageFile,
-    new_file: PageFile,
-    copies: Copies,
-    most_small: usize,
-}
-
-impl<'a> Step<'a> {
-    pub fn new(old: &'a Arc<Shared>, new: &'a Arc<Shared>) -> io::Result<Self> {
-        Ok(Self {
-            old,
-            new,
-            old_file: old.open_file()?,
-            new_file: new.open_file()?,
-            copies: Copies::new(),
-            most_small: old.most_small(),
-        })
-    }
-
-    /// Decides how much this step can move, and copies the large values in it. Everything can
-    /// still change meanwhile.
-    pub fn prepare(&mut self, mut range: HashRange, pace: Pace) -> Result<(HashRange, u64), Error> {
-        let mut large = Vec::new();
-        let (mut small_bytes, mut large_bytes) = (0, 0);
-        let mut last = None;
-        let hasher = self.old.hasher();
-        let next = self.old.scan(range, &mut self.old_file, |key, entry| {
-            // All keys with the same hash have to move together.
-            let is_enough = small_bytes >= pace.step || large_bytes >= pace.large_step;
-            if is_enough && last != Some(key.hash) {
-                return Ok(ControlFlow::Break(()));
-            }
-            last = Some(key.hash);
-            small_bytes += (key.key.len() + entry.bytes.len()) as u64;
-            if let Some(pointer) = pointer(entry) {
-                large_bytes += pointer.size;
-                large.push((hasher.id(key.key), pointer.owner));
-            }
-            Ok(ControlFlow::Continue(()))
-        })?;
-        if let Some(next) = next {
-            range.last = KeyHash(next.0 - 1);
-        }
-        for (key, owner) in large {
-            // It may have been replaced since.
-            if let Some(value) = self.old.large_value(key, owner) {
-                let copy = self.copy_large(&value)?;
-                self.copies.insert((key, owner), copy);
-            }
-        }
-        Ok((range, small_bytes + large_bytes))
-    }
-
-    fn copy_large(&mut self, value: &Large) -> Result<(UnflushedValue, OwnerId), Error> {
-        let mut writing = self.new.start_upload(Some(value.size()))?;
-        let mut part = Vec::new();
-        let mut done = 0;
-        while done < value.size() {
-            part.clear();
-            value.read(&mut self.old_file, done, self.most_small, &mut part)?;
-            self.new
-                .write_upload(&mut writing, &mut self.new_file, &part)?;
-            done += part.len() as u64;
-        }
-        let owner = writing.owner();
-        Ok((writing.finish(), owner))
-    }
-
-    /// Writes everything in this range to the new store. Nothing in it can change now.
-    pub fn copy(&mut self, range: HashRange) -> Result<Taken, Error> {
-        let (old, new) = (self.old, self.new);
-        let hasher = old.hasher();
-        // These objects are older than anything that the new store will ever have for their
-        // keys. The number only has to be one that its readers can see.
-        let commit_no = new.last_commit();
-        let mut builder = None;
-        let mut large = Vec::new();
-        let mut scan_file = old.open_file()?;
-        old.scan(range, &mut scan_file, |key, entry| {
-            let builder = builder.get_or_insert_with(|| new.builder(commit_no));
-            let mut place = [0; _];
-            let stored;
-            let mut entry = *entry;
-            if let Some(pointer) = pointer(&entry) {
-                let id = hasher.id(key.key);
-                let copy = match self.copies.remove(&(id, pointer.owner)) {
-                    Some(copy) => copy,
-                    // It is a new one, or the one from before was gone too soon.
-                    None => {
-                        let value = old.large_value(id, pointer.owner);
-                        let problem = "a large value is not listed";
-                        let value = value.ok_or_else(|| Error::damaged("MANIFEST", 0, problem))?;
-                        self.copy_large(&value)?
-                    }
-                };
-                stored = Stored::Large(Pointer {
-                    owner: copy.1,
-                    ..pointer
-                });
-                large.push((id, key.hash, copy.0));
-                entry = Entry::new(Some(&stored), &mut place);
-            }
-            let result = builder.add(key, commit_no, entry);
-            result.map_err(|error| new.not_written(error))?;
-            Ok(ControlFlow::Continue(()))
-        })?;
-        let table = builder.map(|builder| builder.finish()).transpose();
-        let table = table.map_err(|error| new.not_written(error))?;
-        // One flush for everything.
-        let flushed = new.flush()?;
-        let large = large.into_iter();
-        let large = large.map(|(id, hash, value)| (id, hash, value.after(&flushed)));
-        Ok(Taken {
-            range,
-            table: table.map(|table| Arc::new(table.after(&flushed))),
-            large: large.collect(),
-        })
-    }
-}
-
-/// Where a large value is, if the entry is one.
-fn pointer(entry: &Entry<'_>) -> Option<Pointer> {
-    match entry.stored() {
-        Some(Stored::Large(pointer)) => Some(pointer),
-        _ => None,
-    }
 }
