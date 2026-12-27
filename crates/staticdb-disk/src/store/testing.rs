@@ -45,6 +45,7 @@ pub const SMALL: Settings = Settings {
         step: 6,
     },
     most_small: 2 * 4080,
+    most_unflushed: 5 * 4080,
     reserve: Reserve {
         logs: 0,
         merging: 0,

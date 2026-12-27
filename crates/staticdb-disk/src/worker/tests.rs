@@ -38,6 +38,7 @@ const SMALL: Settings = Settings {
         step: 100,
     },
     most_small: 10 * 4080,
+    most_unflushed: 3 * 10 * 4080,
     reserve: Reserve {
         logs: 0,
         merging: 0,

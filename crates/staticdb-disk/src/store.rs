@@ -52,6 +52,9 @@ pub struct Settings {
     pub merging: Limits,
     /// Larger values get a place of their own.
     pub most_small: usize,
+    /// An upload starts a flush whenever this many bytes have been written since the last one, so
+    /// that the operating system never holds much that is not on the disk yet.
+    pub most_unflushed: u64,
     /// How much space is kept free.
     pub reserve: Reserve,
 }
@@ -65,6 +68,7 @@ impl Settings {
         manifest: 1 << 20,
         merging: Limits::NORMAL,
         most_small: MOST_SMALL,
+        most_unflushed: 64 << 20,
         reserve: Reserve::NORMAL,
     };
 }

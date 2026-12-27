@@ -251,6 +251,7 @@ impl Opening {
             manifest: Mutex::new(self.manifest),
             large: RwLock::new(values),
             most_small: self.settings.most_small,
+            most_unflushed: self.settings.most_unflushed,
             space: self.space,
             admission: Mutex::default(),
             saving: Mutex::default(),

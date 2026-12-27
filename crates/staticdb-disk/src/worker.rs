@@ -86,6 +86,8 @@ struct Counters {
 }
 
 type Answered<T> = oneshot::Sender<Result<T, Error>>;
+/// A flush of the page file that was started.
+type Flush = oneshot::Receiver<Result<Flushed, Error>>;
 
 /// Something for the writer thread.
 enum Job {
@@ -237,10 +239,15 @@ impl Store {
     /// Makes sure that everything written to the page file so far stays there. Everybody who
     /// waits at the same time shares one flush.
     async fn flush(&self) -> Result<Flushed, Error> {
+        finish_flush(self.start_flush()).await
+    }
+
+    /// The same, but the caller can do something else until it is done.
+    fn start_flush(&self) -> Flush {
         let (reply, result) = oneshot::channel();
         // If the thread is gone, nobody answers.
         let _ = self.flushes.send(reply);
-        result.await.map_err(no_answer)?
+        result
     }
 
     /// Waits for a place in the queue for commits.
@@ -436,6 +443,8 @@ impl Store {
             None => None,
         };
         let mut total = 0;
+        let mut unflushed = 0;
+        let mut flush = None;
         part.fill(input.as_mut()).await.map_err(from_input)?;
         let (writing, pair) = loop {
             total += part.bytes().len() as u64;
@@ -467,12 +476,25 @@ impl Store {
             if is_last {
                 break (writing, [used, spare]);
             }
+            unflushed += used.bytes().len() as u64;
+            if unflushed >= self.shared.most_unflushed() {
+                // Writing goes on while a flush runs, but only until it is time for the next one.
+                if let Some(flush) = flush.take() {
+                    finish_flush(flush).await?;
+                }
+                flush = Some(self.start_flush());
+                unflushed = 0;
+            }
             upload = Some(writing);
             (part, spare) = (spare, used);
         };
         // Others may wait for them.
         drop(pair);
         let value = writing.finish();
+        if let Some(flush) = flush {
+            // If it fails, this says why. The next one would only say that the store has stopped.
+            finish_flush(flush).await?;
+        }
         let flushed = self.flush().await?;
         Ok(Upload(Uploaded::Large(Arc::new(value.after(&flushed)))))
     }
@@ -510,6 +532,10 @@ impl Store {
         self.jobs.close();
         lock(&self.closed).take()
     }
+}
+
+async fn finish_flush(flush: Flush) -> Result<Flushed, Error> {
+    flush.await.map_err(no_answer)?
 }
 
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {

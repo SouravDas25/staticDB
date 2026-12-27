@@ -1,6 +1,10 @@
 //! Streams share a limited number of buffers, and always give them back.
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use std::pin::Pin;
+use std::sync::atomic::AtomicUsize;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::time::timeout;
 
 use super::streams::{Input, PART, cancel_after, put, read_all, uploaded};
@@ -45,6 +49,22 @@ async fn run_until(what: &str, request: &mut (impl Future + Unpin), is_true: imp
 
 async fn wait_for_buffers(store: &Store) {
     wait_for("free buffers", || store.buffers.in_use() == 0).await;
+}
+
+/// Counts how many bytes were taken from it.
+struct Counted<'a>(&'a [u8], &'a AtomicUsize);
+
+impl AsyncRead for Counted<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = self.0.len();
+        let result = Pin::new(&mut self.0).poll_read(context, out);
+        self.1.fetch_add(before - self.0.len(), Ordering::Relaxed);
+        result
+    }
 }
 
 /// All of them end, and every byte is right, although only three can go on at a time.
@@ -358,6 +378,56 @@ async fn slow_clients_share_the_buffers() {
     Arc::into_inner(store).unwrap().close().await;
 }
 
+/// `SMALL` starts a flush after three full parts, and there is always one at the end.
+#[tokio::test]
+async fn an_upload_is_flushed_again_and_again() {
+    let disk = FakeDisk::new(1);
+    let store = start_with(&disk, 2, PART).await;
+    let step = usize::try_from(SMALL.most_unflushed).unwrap();
+    for (size, expected) in [
+        (PART - 1, 0),
+        (2 * PART, 1),
+        (step - 1, 1),
+        (step, 2),
+        (step + 1, 2),
+        (2 * step - 1, 2),
+        (2 * step + PART, 3),
+        (5 * step + 1, 6),
+    ] {
+        let bytes = Random(1).bytes(size);
+        for known in [None, Some(size as u64)] {
+            let before = disk.flushes();
+            let value = store.upload(&bytes[..], known).await.unwrap();
+            assert_eq!(disk.flushes() - before, expected, "{size}");
+            drop(value);
+        }
+    }
+    store.close().await;
+}
+
+/// The next parts are written while a flush runs, but no second one is started meanwhile.
+#[tokio::test]
+async fn an_upload_waits_only_for_the_flush_before() {
+    let disk = FakeDisk::new(1);
+    let store = start_with(&disk, 2, PART).await;
+    let bytes = Random(1).bytes(10 * PART + 5);
+    let read = AtomicUsize::new(0);
+    let before = disk.flushes();
+    let held = disk.hold_only(&[Work::Flush]);
+    let mut upload = Box::pin(store.upload(Counted(&bytes, &read), None));
+    // Six parts are written, and the seventh was read meanwhile.
+    let is_there = || disk.waiting() == 1 && read.load(Ordering::Relaxed) >= 7 * PART;
+    run_until("the seventh part", &mut upload, is_there).await;
+    assert_eq!(read.load(Ordering::Relaxed), 7 * PART);
+    assert_eq!(disk.waiting(), 1);
+    drop(held);
+    let value = upload.await.unwrap();
+    assert_eq!(disk.flushes() - before, 4);
+    store.commit(uploaded("key", value)).await.unwrap();
+    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    store.close().await;
+}
+
 /// Once everything is written, others can have the buffers.
 #[tokio::test]
 async fn no_buffers_are_kept_during_the_last_flush() {
@@ -374,4 +444,46 @@ async fn no_buffers_are_kept_during_the_last_flush() {
         assert_eq!(upload.await.unwrap().size(), size as u64);
     }
     store.close().await;
+}
+
+/// The upload fails with it, wherever it is by then, and so does everything after it.
+#[tokio::test]
+async fn a_flush_fails_during_an_upload() {
+    let old = Random(1).bytes(2 * PART);
+    // The upload is still going on, or has written everything and waits for the flush.
+    for (parts, read_by_then) in [(10, 7), (4, 4)] {
+        let disk = FakeDisk::new(1);
+        let store = start_with(&disk, 2, PART).await;
+        put(&store, "key", &old).await;
+        let bytes = Random(2).bytes(parts * PART);
+        let read = AtomicUsize::new(0);
+        let held = disk.hold_only(&[Work::Flush]);
+        let mut upload = Box::pin(store.upload(Counted(&bytes, &read), None));
+        let is_read = || read.load(Ordering::Relaxed) >= read_by_then * PART;
+        let is_there = || disk.waiting() == 1 && is_read();
+        run_until("the last part", &mut upload, is_there).await;
+        // Everything else is done, so this is the next step.
+        disk.plan(Fault::Fail(1));
+        let before = disk.flushes();
+        drop(held);
+        let error = upload.await.unwrap_err();
+        assert!(matches!(error, Error::NotSaved(_)), "{error}");
+        assert_eq!(read.load(Ordering::Relaxed), read_by_then * PART);
+        assert_eq!(disk.flushes() - before, 1);
+
+        assert!(store.status().is_stopped);
+        let error = store.upload(&bytes[..], None).await.unwrap_err();
+        assert!(matches!(error, Error::Unavailable), "{error}");
+        let error = store.commit(set("other", vec![1])).await.unwrap_err();
+        assert!(matches!(error, Error::Unavailable), "{error}");
+        assert!(store.get("key").await.unwrap().unwrap().bytes[..] == old);
+        store.close().await;
+        for seed in 0..5 {
+            let store = start(&disk.after_power_cut(seed), SMALL).await.unwrap();
+            assert!(store.get("key").await.unwrap().unwrap().bytes[..] == old);
+            assert_eq!(store.shared.unknown_slots(), 0);
+            put(&store, "key", &bytes).await;
+            store.close().await;
+        }
+    }
 }
