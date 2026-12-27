@@ -8,6 +8,7 @@ use crate::disk::{Disk, WriteError};
 use crate::log::SaveError;
 use crate::manifest::{Change, Manifest};
 use crate::pages::{BLOCK, Pages};
+use crate::ranges::Ranges;
 use crate::shard::{KeyHash, KeyHasher};
 
 const FIRST: CommitNo = CommitNo(1000);
@@ -446,7 +447,7 @@ fn use_slots(seed: u64) -> [usize; 5] {
     let mut random = Random(seed);
     let mut disk = FakeDisk::new(seed);
     Pages::create(&disk, 1).unwrap();
-    Manifest::create(&disk, 1).unwrap();
+    Manifest::create(&disk, 1, Ranges::default()).unwrap();
     // The contents of every table that was ever made.
     let mut contents = HashMap::new();
     // The tables that have to be there, and those that may be there instead.

@@ -75,6 +75,7 @@ impl Bench {
         self.tables.new.push(Part {
             table: Arc::new(table),
             start: Bound::START,
+            clean: CommitNo(0),
         });
     }
 
@@ -541,6 +542,7 @@ fn overlapping_parts_are_found() {
         .map(|start| Part {
             table: Arc::clone(&part.table),
             start: bound(start),
+            clean: CommitNo(0),
         })
         .into();
     for start in 0..50 {

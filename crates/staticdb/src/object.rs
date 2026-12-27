@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::error::Error;
 use crate::format::{CHANGE_HEAD, MAX_CHANGES, MAX_KEY, MAX_LABEL, POINTER_HEAD, RANGE};
+use crate::handover::Handover;
 use crate::large::Large;
 use crate::pages::{BLOCK_DATA, OwnerId};
 
@@ -84,7 +85,7 @@ pub(crate) struct Pointer {
 }
 
 /// A value that was uploaded, but does not belong to a key yet. A large one is on the disk
-/// already. Made with [`Store::upload`](crate::Store::upload), and used with
+/// already. Made with [`Database::upload`](crate::Database::upload), and used with
 /// [`Changes::set_uploaded`].
 ///
 /// If it is dropped without being committed, its space is free again.
@@ -128,6 +129,8 @@ impl CommitNo {
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
     by_key: BTreeMap<String, Change>,
+    /// A range of keys that moves to another store, or comes from one.
+    handover: Option<Handover>,
     /// How many bytes the changes take in the WAL.
     size: usize,
 }
@@ -169,7 +172,7 @@ impl Changes {
     /// Adds or replaces a value.
     ///
     /// Values over 256 KiB are written to the disk on their own before the commit. If they
-    /// do not fit in memory, use [`Store::upload`](crate::Store::upload) instead.
+    /// do not fit in memory, use [`Database::upload`](crate::Database::upload) instead.
     ///
     /// # Errors
     ///
@@ -212,6 +215,70 @@ impl Changes {
         self.change(key, Change::Delete)
     }
 
+    /// The part of one store when a range of keys moves.
+    pub(crate) fn handing_over(handover: Handover) -> Result<Self, Error> {
+        let size = CHANGE_HEAD + handover.encode().len();
+        if size > MAX_CHANGES {
+            return Err(Error::TooLarge("one step has too many large values"));
+        }
+        Ok(Self {
+            by_key: BTreeMap::new(),
+            handover: Some(handover),
+            size,
+        })
+    }
+
+    pub(crate) const fn handover(&self) -> Option<&Handover> {
+        self.handover.as_ref()
+    }
+
+    /// Adds a change that was in another commit before.
+    pub(crate) fn add(&mut self, key: String, change: Change) {
+        self.size += change_size(&key, &change);
+        let before = self.by_key.insert(key, change);
+        assert!(before.is_none(), "each key is only in one of them");
+    }
+
+    /// Splits a commit by what this says about each key.
+    pub(crate) fn split(self, part_of: impl Fn(&str) -> usize) -> Vec<(usize, Self)> {
+        let mut parts = BTreeMap::<usize, Self>::new();
+        for (key, change) in self.by_key {
+            parts.entry(part_of(&key)).or_default().add(key, change);
+        }
+        parts.into_iter().collect()
+    }
+
+    /// Puts a commit together again that was split.
+    pub(crate) fn join(parts: Vec<(usize, Self)>) -> Self {
+        let mut all = Self::default();
+        for (_, part) in parts {
+            if all.by_key.is_empty() {
+                all = part;
+                continue;
+            }
+            for (key, change) in part.by_key {
+                all.add(key, change);
+            }
+        }
+        all
+    }
+
+    /// The keys whose value was uploaded, but not to this place.
+    pub(crate) fn uploaded_elsewhere(
+        &self,
+        is_here: impl Fn(&Large) -> bool,
+    ) -> Vec<(String, Arc<Large>)> {
+        let mut elsewhere = Vec::new();
+        for (key, change) in &self.by_key {
+            if let Change::SetLarge(_, large) = change
+                && !is_here(large)
+            {
+                elsewhere.push((key.clone(), Arc::clone(large)));
+            }
+        }
+        elsewhere
+    }
+
     /// How many keys are changed.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -221,7 +288,7 @@ impl Changes {
     /// Whether there is nothing to save.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.by_key.is_empty()
+        self.by_key.is_empty() && self.handover.is_none()
     }
 
     pub(crate) const fn size(&self) -> usize {
@@ -265,13 +332,15 @@ impl Changes {
             })
     }
 
-    /// Puts a value that is on the disk now in the place of one from [`Changes::large`].
+    /// Puts a value that is on the right disk now in the place of the one from before.
     pub(crate) fn set_large(&mut self, key: &str, large: Arc<Large>) -> Result<(), Error> {
-        let Some(Change::Set(object)) = self.by_key.get(key) else {
-            unreachable!("the changes stay the same meanwhile");
+        let data_type = match self.by_key.get(key) {
+            Some(Change::Set(object)) => object.data_type.clone(),
+            Some(Change::SetLarge(data_type, _)) => data_type.clone(),
+            Some(Change::Delete) | None => unreachable!("the changes stay the same meanwhile"),
         };
         // The slots can be scattered, and then the list of them is long.
-        self.change(key, Change::SetLarge(object.data_type.clone(), large))
+        self.change(key, Change::SetLarge(data_type, large))
     }
 
     fn change(&mut self, key: &str, change: Change) -> Result<(), Error> {

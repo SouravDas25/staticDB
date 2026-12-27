@@ -6,11 +6,17 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use tokio::io::AsyncRead;
+
 use super::*;
 use crate::compaction::Limits;
+use crate::database::Database;
 use crate::disk::fake::{FakeDisk, Fault, Random};
-use crate::object::DataType;
+use crate::disk::{Disk, RealDisk};
+use crate::object::{DataType, Object, Upload};
 use crate::space::Reserve;
+use crate::store::{Settings, Value};
+use crate::stream::ValueStream;
 
 /// Memory tables are full after a few commits, and not all heads fit in memory.
 const SMALL: Settings = Settings {
@@ -34,10 +40,95 @@ const SMALL: Settings = Settings {
     },
 };
 
-fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<CommitNo, Error>>) {
-    let changes = set(key, value);
+/// A database that has only one store, as if it was nothing else.
+struct Store {
+    database: Database,
+    shared: Arc<Shared>,
+}
+
+/// How it is opened.
+struct Options {
+    limit: Option<u64>,
+    largest_value: u64,
+    stream_memory: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        let options = crate::Options::default();
+        Self {
+            limit: None,
+            largest_value: options.largest_value,
+            stream_memory: options.stream_memory,
+        }
+    }
+}
+
+impl Store {
+    async fn start<D: Disk>(
+        disk: impl FnOnce() -> io::Result<D> + Send + 'static,
+        settings: Settings,
+        options: Options,
+    ) -> Result<Self, Error> {
+        let open = move || Ok(Arc::new(disk()?) as Arc<dyn Disk>);
+        let others = crate::Options {
+            largest_value: options.largest_value,
+            stream_memory: options.stream_memory,
+            ..crate::Options::default()
+        };
+        let sources = vec![(Box::new(open) as _, options.limit)];
+        let database = Database::open_disks(sources, settings, others).await?;
+        let shared = database.shared(1);
+        Ok(Self { database, shared })
+    }
+
+    async fn commit(&self, changes: Changes) -> Result<(), Error> {
+        self.database.commit(changes).await
+    }
+
+    async fn upload(&self, input: impl AsyncRead, size: Option<u64>) -> Result<Upload, Error> {
+        self.database.upload("any key", input, size).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<Object>, Error> {
+        self.database.get(key).await
+    }
+
+    async fn get_stream(&self, key: &str) -> Result<Option<ValueStream>, Error> {
+        self.database.get_stream(key).await
+    }
+
+    async fn compact(&self) -> Result<(), Error> {
+        self.database.compact().await
+    }
+
+    fn set_limit(&self, limit: u64) -> Result<(), Error> {
+        self.database.set_limit(1, limit)
+    }
+
+    fn status(&self) -> Status {
+        self.database.stores().remove(0)
+    }
+
+    fn recovery(&self) -> Recovery {
+        self.database.recovery()
+    }
+
+    async fn close(self) {
+        drop(self.shared);
+        self.database.close().await;
+    }
+}
+
+fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<(), Error>>) {
+    commit_job(set(key, value))
+}
+
+fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<(), Error>>) {
     let (reply, result) = oneshot::channel();
-    (Job::Commit(changes, reply), result)
+    let ticket = Ticket::Own(reply);
+    let place = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    (Job::Commit(Waiting { changes, ticket }, place), result)
 }
 
 /// Only the changes of a job.
@@ -88,14 +179,14 @@ fn temporary_folder(name: &str) -> PathBuf {
 /// Runs the writer with these jobs already waiting, and gives the number of flushes.
 fn save(disk: &FakeDisk, jobs: impl IntoIterator<Item = Job>) -> u64 {
     let (mut store, _) = open(disk, Settings::NORMAL);
-    let (sender, receiver) = mpsc::channel(QUEUE);
-    let background = Background::start(store.shared(), sender.downgrade()).unwrap();
+    let queue = Arc::new(Queue::new(QUEUE));
+    let background = Background::start(store.shared(), &queue).unwrap();
     let before = disk.flushes();
     for job in jobs {
-        assert!(sender.try_send(job).is_ok());
+        assert!(queue.send(job).is_ok());
     }
-    drop(sender);
-    run(&mut store, &background, &Counters::default(), receiver);
+    queue.close();
+    run(&mut store, &background, &Counters::default(), &queue);
     drop(background);
     disk.flushes() - before
 }
@@ -107,8 +198,8 @@ fn waiting_commits_share_one_flush() {
         .map(|i| job(&format!("key{i}"), vec![1; 100]))
         .unzip();
     assert_eq!(save(&disk, jobs), 1);
-    for (expected, mut result) in (1..).zip(results) {
-        assert_eq!(result.try_recv().unwrap().unwrap(), CommitNo(expected));
+    for mut result in results {
+        result.try_recv().unwrap().unwrap();
     }
     let (store, recovery) = open(&disk.after_power_cut(1), Settings::NORMAL);
     assert_eq!(recovery.commits, 500);
@@ -116,7 +207,7 @@ fn waiting_commits_share_one_flush() {
         let key = format!("key{i}");
         assert!(matches!(
             store.shared().get(&key),
-            Ok(Answer::Known(Some(_)))
+            Ok(Answer::Known(Found::Here(Some(_))))
         ));
     }
 }
@@ -133,14 +224,13 @@ fn groups_stay_under_their_limit() {
                 let key = format!("key{i}-{number}");
                 changes.set(&key, value.clone(), DataType::Block).unwrap();
             }
-            let (reply, result) = oneshot::channel();
-            (Job::Commit(changes, reply), result)
+            commit_job(changes)
         })
         .unzip();
     // Three groups. They still fit in one memory table.
     assert_eq!(save(&disk, jobs), 3);
-    for (expected, mut result) in (1..).zip(results) {
-        assert_eq!(result.try_recv().unwrap().unwrap(), CommitNo(expected));
+    for mut result in results {
+        result.try_recv().unwrap().unwrap();
     }
 }
 
@@ -169,7 +259,7 @@ fn a_caller_can_stop_waiting() {
     drop(result);
     let (second, mut result) = job("b", vec![2]);
     save(&disk, [first, second]);
-    assert_eq!(result.try_recv().unwrap().unwrap(), CommitNo(2));
+    result.try_recv().unwrap().unwrap();
 }
 
 #[tokio::test]

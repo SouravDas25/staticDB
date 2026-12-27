@@ -393,7 +393,7 @@ async fn slow_streams_do_not_hold_up_others() {
     let disk = FakeDisk::new(1);
     let copy = disk.clone();
     let options = Options {
-        stream_memory: 40 * STREAM_MEMORY,
+        stream_memory: 40 * crate::database::STREAM_MEMORY,
         ..Options::default()
     };
     let store = Store::start(move || Ok(copy), SMALL, options);

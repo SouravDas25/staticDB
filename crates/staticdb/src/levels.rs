@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::manifest::TableInfo;
+use crate::object::CommitNo;
 use crate::shard::{Bound, HashedKey};
 use crate::table::Table;
 
@@ -17,12 +18,27 @@ use crate::table::Table;
 pub(crate) struct Part {
     pub table: Arc<Table>,
     pub start: Bound,
+    /// It has nothing from ranges that were given away with this commit or before.
+    pub clean: CommitNo,
+}
+
+impl Part {
+    /// What the manifest has to know.
+    pub fn info(&self, level: u8) -> TableInfo {
+        TableInfo {
+            clean: self.clean,
+            ..self.table.info(level, self.start.clone())
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Tables {
     /// Oldest first.
     pub new: Vec<Part>,
+    /// Tables that came from other stores, but are not in the manifest yet. They are the
+    /// only ones that can have their keys, apart from newer changes in memory.
+    pub taken: Vec<Part>,
     /// The deepest level comes first. Each is sorted by where its parts start.
     pub levels: Vec<Vec<Part>>,
 }
@@ -33,6 +49,7 @@ impl Tables {
         let part = Part {
             table: Arc::new(table),
             start: info.start.clone(),
+            clean: info.clean,
         };
         match usize::from(info.level).checked_sub(1) {
             None => self.new.push(part),
@@ -56,7 +73,7 @@ impl Tables {
 
     /// The tables that can hold this key, newest first.
     pub fn with_key(&self, key: &HashedKey<'_>) -> impl Iterator<Item = &Arc<Table>> {
-        let new = self.new.iter().rev();
+        let new = self.taken.iter().chain(self.new.iter().rev());
         let new = new.filter(|part| part.start.is_before(key.hash, key.key));
         let levels = self.levels.iter().rev().filter_map(|level| {
             // Only the last part that starts before the key.
@@ -69,6 +86,6 @@ impl Tables {
     /// How many tables there are.
     #[cfg(test)]
     pub fn count(&self) -> usize {
-        self.new.len() + self.levels.iter().map(Vec::len).sum::<usize>()
+        self.taken.len() + self.new.len() + self.levels.iter().map(Vec::len).sum::<usize>()
     }
 }

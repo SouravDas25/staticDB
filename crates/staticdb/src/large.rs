@@ -11,7 +11,8 @@ use crate::disk::WriteError;
 use crate::error::Error;
 use crate::format::Problem;
 use crate::pages::{BLOCK_DATA, OwnerId, PageFile, Pages, SLOT, SLOT_BLOCKS, write_block};
-use crate::shard::KeyId;
+use crate::ranges::HashRange;
+use crate::shard::{KeyHash, KeyId};
 use crate::slots::{SlotRange, Slots, count_slots};
 
 /// How many slots are taken at once for a value of unknown size: 1 MiB.
@@ -204,9 +205,9 @@ impl Flushed {
     }
 }
 
-/// The large value of every key that has one.
+/// The large value of every key that has one, with the hash of the key.
 #[derive(Debug, Default)]
-pub(crate) struct LargeValues(HashMap<KeyId, Arc<Large>>);
+pub(crate) struct LargeValues(HashMap<KeyId, (KeyHash, Arc<Large>)>);
 
 impl LargeValues {
     pub fn is_empty(&self) -> bool {
@@ -218,21 +219,34 @@ impl LargeValues {
     }
 
     /// Sets the value of a key, or that it has none, and gives the one from before.
-    pub fn set(&mut self, key: KeyId, value: Option<Arc<Large>>) -> Option<Arc<Large>> {
-        match value {
-            Some(value) => self.0.insert(key, value),
+    pub fn set(
+        &mut self,
+        key: KeyId,
+        hash: KeyHash,
+        value: Option<Arc<Large>>,
+    ) -> Option<Arc<Large>> {
+        let before = match value {
+            Some(value) => self.0.insert(key, (hash, value)),
             None => self.0.remove(&key),
-        }
+        };
+        before.map(|(_, value)| value)
     }
 
     /// The value of this key, unless it has been replaced since.
     pub fn get(&self, key: KeyId, owner: OwnerId) -> Option<Arc<Large>> {
-        let value = self.0.get(&key)?;
+        let (_, value) = self.0.get(&key)?;
         (value.owner == owner).then(|| Arc::clone(value))
+    }
+
+    /// The keys in this range that have a large value.
+    pub fn in_range(&self, range: HashRange) -> Vec<(KeyId, KeyHash)> {
+        let all = self.0.iter();
+        let inside = all.filter(|(_, (hash, _))| range.contains(*hash));
+        inside.map(|(key, (hash, _))| (*key, *hash)).collect()
     }
 
     #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = &Arc<Large>> {
-        self.0.values()
+        self.0.values().map(|(_, value)| value)
     }
 }

@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use crate::disk::Disk;
 use crate::error::Error;
-use crate::format::{Commit, FileKind, HEADER, write_commits};
+use crate::format::{Entry, FileKind, HEADER, write_commits, write_settled};
+use crate::joint::{JointHead, Settled};
 use crate::log::{Log, LogId, SaveError};
 use crate::object::{Changes, CommitNo};
-use crate::shard::ShardId;
 
 pub(crate) const FOLDER: &str = "wal";
 const FIRST_FILE: u64 = 1;
@@ -46,7 +46,7 @@ pub(crate) enum Replay {
     /// Everything before this is in earlier files. Also gives the size of the file before
     /// this one, if that was read too.
     File(WalStart, u64),
-    Commit(Commit),
+    Entry(Entry),
 }
 
 pub(crate) struct Wal {
@@ -101,9 +101,9 @@ impl Wal {
                 .map_err(|problem| Error::damaged(&id.name, 0, problem))?;
             let is_last = file_no == last_no;
             let (log, ignored_bytes) = Log::open(&*disk, &id, group_no, is_last, |group| {
-                for commit in group.commits()? {
-                    apply(Replay::Commit(commit))?;
-                    recovery.commits += 1;
+                for entry in group.entries()? {
+                    recovery.commits += u64::from(matches!(entry, Entry::Commit(_)));
+                    apply(Replay::Entry(entry))?;
                 }
                 Ok(())
             })?;
@@ -120,13 +120,19 @@ impl Wal {
         Ok((wal, recovery))
     }
 
-    /// Saves these commits as one group, with one flush. Afterwards either all of
-    /// them are saved or none.
+    /// Saves these commits as one group, with one flush, together with what is known about
+    /// joint commits from before. Afterwards either all of it is saved or nothing.
     pub fn save<'a>(
         &mut self,
-        commits: impl IntoIterator<Item = (ShardId, CommitNo, &'a Changes)>,
+        settled: Option<&Settled>,
+        commits: impl IntoIterator<Item = (CommitNo, Option<&'a JointHead>, &'a Changes)>,
     ) -> Result<(), SaveError> {
-        self.log.save(|out| write_commits(out, commits))
+        self.log.save(|out| {
+            if let Some(settled) = settled {
+                write_settled(out, settled);
+            }
+            write_commits(out, commits);
+        })
     }
 
     /// Starts a new file for everything that is saved from now on.
@@ -141,6 +147,11 @@ impl Wal {
             .map_err(|error| self.log.not_replaced(error))?;
         self.file_no = start.file_no;
         Ok(start)
+    }
+
+    /// The number of the file that is written to.
+    pub const fn file_no(&self) -> u64 {
+        self.file_no
     }
 
     /// The size of the file that is written to.

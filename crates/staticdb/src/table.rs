@@ -150,7 +150,7 @@ impl Table {
         }
     }
 
-    /// What the manifest needs to know. The place of the table is up to the caller.
+    /// What the manifest needs to know. The rest is up to the caller.
     pub fn info(&self, level: u8, start: Bound) -> TableInfo {
         TableInfo {
             owner: self.owner,
@@ -158,6 +158,7 @@ impl Table {
             objects: self.objects,
             deletes: self.deletes,
             first_commit: self.first_commit,
+            clean: CommitNo(0),
             level,
             start,
             ranges: self.slots.ranges().to_vec(),

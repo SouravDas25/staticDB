@@ -56,7 +56,7 @@ async fn works_soon<T>(mut attempt: impl AsyncFnMut() -> Result<T, Error>) -> bo
     while start.elapsed() < Duration::from_secs(20) {
         match attempt().await {
             Ok(_) => return true,
-            Err(Error::StoreFull) => tokio::time::sleep(Duration::from_millis(1)).await,
+            Err(Error::StoreFull(_)) => tokio::time::sleep(Duration::from_millis(1)).await,
             Err(error) => panic!("{error}"),
         }
     }
@@ -88,7 +88,8 @@ fn the_file_stays_as_long_after_a_failed_commit() {
     assert_eq!(disk.read("pages.dat").len(), size);
 
     let (store, _) = open(&disk.after_kill(), SMALL);
-    let Ok(Answer::Known(Some(Value::Large(_, value)))) = store.shared().get("large") else {
+    let Ok(Answer::Known(Found::Here(Some(Value::Large(_, value))))) = store.shared().get("large")
+    else {
         panic!("this disk has the whole commit");
     };
     let mut found = Vec::new();
@@ -237,7 +238,7 @@ fn uploads_at_the_same_time_do_not_share_their_room() {
         });
         let used = shared.used();
         for result in &started {
-            assert!(matches!(result, Ok(_) | Err(Error::StoreFull)));
+            assert!(matches!(result, Ok(_) | Err(Error::StoreFull(_))));
         }
         assert_eq!(started.iter().filter(|result| result.is_ok()).count(), 1);
         assert!(used < LIMIT / 2, "{used}");
@@ -304,7 +305,7 @@ async fn a_lowered_limit_is_not_passed_later() {
     let mut most = 0;
     for number in 0..3000 {
         match store.commit(set(&key(number), vec![1; 9000])).await {
-            Ok(_) | Err(Error::StoreFull) => most = most.max(disk.used() as u64),
+            Ok(_) | Err(Error::StoreFull(_)) => most = most.max(disk.used() as u64),
             Err(error) => panic!("{error}"),
         }
     }
@@ -336,7 +337,7 @@ async fn setting_the_same_limit_again_changes_nothing() {
         match store.commit(set(&key, vec![1; 9000])).await {
             // So small a reserve can be used up for a moment. Only the limit matters here.
             Ok(_) | Err(Error::NotSaved(_)) => {}
-            Err(Error::StoreFull) => {
+            Err(Error::StoreFull(_)) => {
                 let _ = store.commit(delete(&key)).await;
             }
             Err(error) => panic!("{error}"),

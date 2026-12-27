@@ -219,6 +219,7 @@ impl<'a> Builder<'a> {
             objects: self.objects,
             deletes: self.deletes,
             first_commit: self.lowest_commit,
+            clean: CommitNo(0),
             level: 0,
             start: Bound::START,
             ranges: Vec::new(),

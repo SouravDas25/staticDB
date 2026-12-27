@@ -449,6 +449,7 @@ impl Step {
         let parts = starts.into_iter().zip(tables).map(|(start, table)| Part {
             table: Arc::new(table),
             start,
+            clean: CommitNo(0),
         });
         Ok(Merged {
             finished: parts.collect(),

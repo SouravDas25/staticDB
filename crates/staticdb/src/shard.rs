@@ -1,19 +1,9 @@
-//! Which shard a key belongs to.
-//!
-//! For now there is one shard that holds every key. The hash is already used to
-//! sort keys, because its value is part of the format.
+//! The hash of a key. It decides which shard the key belongs to, and where it is sorted.
 
 use std::hash::Hasher;
 
 use siphasher::sip::SipHasher24;
 use siphasher::sip128;
-
-/// The number of a shard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ShardId(pub u64);
-
-/// The only shard, until a store can hold several.
-pub(crate) const ONLY_SHARD: ShardId = ShardId(1);
 
 /// The hash of a key. Shards are ranges of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

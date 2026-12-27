@@ -66,7 +66,7 @@ async fn fits(store: &Store, changes: Changes) -> bool {
     loop {
         match store.commit(changes.clone()).await {
             Ok(_) => return true,
-            Err(Error::StoreFull) => {}
+            Err(Error::StoreFull(_)) => {}
             Err(error) => panic!("{error}"),
         }
         wait_for("nothing to do", || store.shared.is_idle()).await;
@@ -171,14 +171,14 @@ async fn large_values_free_their_space_at_once() {
             Err(error) => break error,
         }
     };
-    assert!(matches!(error, Error::StoreFull), "{error}");
+    assert!(matches!(error, Error::StoreFull(_)), "{error}");
     assert!((8..=13).contains(&count), "{count}");
     // Without a known size, it is noticed while the value arrives.
     let result = store.upload(&bytes[..], None).await;
-    assert!(matches!(result, Err(Error::StoreFull)));
+    assert!(matches!(result, Err(Error::StoreFull(_))));
     // It would fit on the disk, but it is refused before anything is read.
     let result = store.upload(tokio::io::empty(), Some(4_000_000)).await;
-    assert!(matches!(result, Err(Error::StoreFull)));
+    assert!(matches!(result, Err(Error::StoreFull(_))));
     wait_for("free slots", || store.shared.unknown_slots() == 0).await;
 
     let used = store.status().used;
@@ -214,7 +214,7 @@ async fn the_limit_can_be_changed() {
     assert_eq!(store.status().fill, Fill::Full);
     assert_eq!(store.status().free, 0);
     let refused = store.commit(set("one more", vec![1])).await;
-    assert!(matches!(refused, Err(Error::StoreFull)));
+    assert!(matches!(refused, Err(Error::StoreFull(_))));
     for number in 0..more {
         store.commit(delete(&format!("key{number}"))).await.unwrap();
     }
@@ -248,7 +248,7 @@ async fn a_disk_filled_by_others_loses_nothing() {
                 .await
             {
                 Ok(_) => saved += 1,
-                Err(Error::StoreFull | Error::NotSaved(_)) => refused += 1,
+                Err(Error::StoreFull(_) | Error::NotSaved(_)) => refused += 1,
                 Err(error) => panic!("{error}"),
             }
         }

@@ -19,13 +19,17 @@ pub enum Error {
     Input(Arc<io::Error>),
     /// Writing failed and nothing changed. It is safe to try again.
     NotSaved(Arc<io::Error>),
-    /// The commit may or may not have been saved. The store refuses new commits
-    /// until it is opened again, which settles the question.
+    /// The commit may or may not have been saved. The stores that it is for refuse new commits
+    /// until the database is opened again, which settles the question.
     ResultUnknown(Arc<io::Error>),
-    /// The store has stopped accepting commits. Reads still work.
+    /// A store that is needed for this is missing, or has stopped accepting commits. Nothing
+    /// changed.
     Unavailable,
-    /// The store has no room for more values. Nothing changed. Deleting makes room.
-    StoreFull,
+    /// The store with this number has no room for more values. Nothing changed. Deleting makes
+    /// room.
+    StoreFull(u32),
+    /// The store with this number belongs to the database, but was not given.
+    Missing(u32),
     /// Another program, or another part of this one, has the store open.
     Locked,
     /// A file does not contain what was written to it.
@@ -66,10 +70,11 @@ impl fmt::Display for Error {
             Self::ResultUnknown(error) => {
                 write!(f, "the commit may or may not have been saved: {error}")
             }
-            Self::Unavailable => {
-                f.write_str("the store has stopped accepting commits and must be opened again")
-            }
-            Self::StoreFull => f.write_str("the store is full"),
+            Self::Unavailable => f.write_str(
+                "a store is missing or has stopped, and the database must be opened again",
+            ),
+            Self::StoreFull(store) => write!(f, "store {store} is full"),
+            Self::Missing(store) => write!(f, "store {store} is missing"),
             Self::Locked => f.write_str("the store is already open"),
             Self::Damaged {
                 file,

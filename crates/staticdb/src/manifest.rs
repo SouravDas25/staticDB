@@ -1,4 +1,5 @@
-//! The list of a store's sorted tables and large values, and where reading the WAL starts.
+//! The list of a store's sorted tables, large values and key ranges, and where reading the
+//! WAL starts.
 //!
 //! Each group is one complete change of the list. When the file gets long, a new one
 //! with only the current list replaces it. The list itself is not kept in memory.
@@ -9,12 +10,15 @@ use std::sync::Arc;
 
 use crate::disk::Disk;
 use crate::error::Error;
-use crate::format::{FileKind, Input, Problem, write_ranges};
+use crate::format::{FileKind, Input, Problem, write_joint_no, write_ranges};
+use crate::handover::{read_range, write_range};
+use crate::joint::{JointNo, Notes, Settled};
 use crate::large::LargeInfo;
 use crate::log::{Log, LogId, SaveError};
 use crate::object::CommitNo;
 use crate::pages::{OwnerId, SLOT_BLOCKS};
-use crate::shard::{Bound, KeyHash, KeyId, ONLY_SHARD, ShardId};
+use crate::ranges::{Ranges, Territory};
+use crate::shard::{Bound, KeyHash, KeyId};
 use crate::slots::{SlotRange, count_slots};
 use crate::wal::WalStart;
 
@@ -24,10 +28,14 @@ const ENTRY_HEAD: usize = 8;
 const ADD_TABLE: u8 = 1;
 const REMOVE_TABLE: u8 = 2;
 const WAL_START: u8 = 3;
-const SHARD: u8 = 4;
+const SAVED: u8 = 4;
 const TABLE_START: u8 = 5;
 const LARGE_VALUE: u8 = 6;
 const NO_LARGE_VALUE: u8 = 7;
+const TERRITORY: u8 = 8;
+const OPENING: u8 = 9;
+const SETTLED: u8 = 10;
+const GIVEN_UP: u8 = 11;
 
 /// What is known about a sorted table without reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +47,8 @@ pub(crate) struct TableInfo {
     pub deletes: u32,
     /// The lowest commit number in the table.
     pub first_commit: CommitNo,
+    /// It has nothing from ranges that were given away with this commit or before.
+    pub clean: CommitNo,
     /// 1 is the deepest level. 0 is for new tables, which are not in a level yet.
     pub level: u8,
     /// Everything in the table before this no longer counts.
@@ -55,10 +65,18 @@ pub(crate) enum Change {
     TableStart(OwnerId, Bound),
     /// Everything before this is in sorted tables.
     WalStart(WalStart),
-    /// The last commit of this shard that is in sorted tables.
-    Shard(ShardId, CommitNo),
+    /// The last commit that is in sorted tables.
+    Saved(CommitNo),
     /// The large value of this key, or that it no longer has one.
-    LargeValue(KeyId, Option<LargeInfo>),
+    LargeValue(KeyId, Option<(KeyHash, LargeInfo)>),
+    /// Which keys the store has from now on.
+    Territory(Territory),
+    /// The database is opened with this number. Everything from before the second one is
+    /// settled in all stores.
+    Opening(u64, u64),
+    /// This is the last joint commit of its opening that is settled.
+    Settled(JointNo),
+    GivenUp(JointNo),
 }
 
 /// What the manifest says.
@@ -68,17 +86,21 @@ pub(crate) struct Contents {
     pub last_commit: CommitNo,
     /// Those that are not in a level are in order, oldest first.
     pub tables: Vec<TableInfo>,
-    pub large: HashMap<KeyId, LargeInfo>,
+    pub large: HashMap<KeyId, (KeyHash, LargeInfo)>,
+    pub territory: Territory,
+    pub notes: Notes,
 }
 
 impl Contents {
     /// What a new store has.
-    fn new() -> Self {
+    fn new(own: Ranges) -> Self {
         Self {
             wal_start: WalStart::FIRST,
             last_commit: CommitNo(0),
             tables: Vec::new(),
             large: HashMap::new(),
+            territory: Territory::new(own),
+            notes: Notes::default(),
         }
     }
 
@@ -106,14 +128,28 @@ impl Contents {
                 self.tables[at].start = start;
             }
             Change::WalStart(start) => self.wal_start = start,
-            Change::Shard(ONLY_SHARD, last_commit) => self.last_commit = last_commit,
-            Change::Shard(..) => return Err("a shard is unknown"),
+            Change::Saved(last_commit) => self.last_commit = last_commit,
             Change::LargeValue(key, Some(info)) => {
                 self.large.insert(key, info);
             }
             Change::LargeValue(key, None) => {
                 self.large.remove(&key);
             }
+            Change::Territory(territory) => self.territory = territory,
+            Change::Opening(opening, oldest) => {
+                if opening < self.notes.opening || oldest > opening {
+                    return Err("the number of an opening makes no sense");
+                }
+                self.notes.open(opening, oldest);
+            }
+            Change::Settled(up_to) => self.notes.add(&Settled {
+                up_to,
+                given_up: Vec::new(),
+            }),
+            Change::GivenUp(number) => self.notes.add(&Settled {
+                up_to: JointNo::default(),
+                given_up: vec![number],
+            }),
         }
         Ok(())
     }
@@ -129,7 +165,16 @@ impl Contents {
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         write_change(&mut out, &Change::WalStart(self.wal_start));
-        write_change(&mut out, &Change::Shard(ONLY_SHARD, self.last_commit));
+        write_change(&mut out, &Change::Saved(self.last_commit));
+        write_change(&mut out, &Change::Territory(self.territory.clone()));
+        let notes = &self.notes;
+        write_change(&mut out, &Change::Opening(notes.opening, notes.oldest));
+        for (&opening, &count) in &notes.settled {
+            write_change(&mut out, &Change::Settled(JointNo { opening, count }));
+        }
+        for number in &notes.given_up {
+            write_change(&mut out, &Change::GivenUp(*number));
+        }
         for table in &self.tables {
             write_change(&mut out, &Change::AddTable(table.clone()));
         }
@@ -151,9 +196,9 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
-    /// Makes the manifest of a store without tables.
-    pub fn create(disk: &dyn Disk, store_no: u32) -> io::Result<()> {
-        Log::create(disk, &id(store_no), 1, Some(&Contents::new().encode()))?;
+    /// Makes the manifest of a store without tables, which has these keys.
+    pub fn create(disk: &dyn Disk, store_no: u32, own: Ranges) -> io::Result<()> {
+        Log::create(disk, &id(store_no), 1, Some(&Contents::new(own).encode()))?;
         Ok(())
     }
 
@@ -220,7 +265,7 @@ impl Manifest {
 }
 
 fn read(disk: &dyn Disk, store_no: u32) -> Result<(Log, Contents), Error> {
-    let mut contents = Contents::new();
+    let mut contents = Contents::new(Ranges::default());
     let mut is_empty = true;
     let (log, _) = Log::open(disk, &id(store_no), 1, true, |group| {
         let mut input = Input(group.entries);
@@ -257,24 +302,19 @@ fn write_change(out: &mut Vec<u8>, change: &Change) {
         Change::AddTable(_) => ADD_TABLE,
         Change::RemoveTable(_) => REMOVE_TABLE,
         Change::WalStart(_) => WAL_START,
-        Change::Shard(..) => SHARD,
+        Change::Saved(_) => SAVED,
         Change::TableStart(..) => TABLE_START,
         Change::LargeValue(_, Some(_)) => LARGE_VALUE,
         Change::LargeValue(_, None) => NO_LARGE_VALUE,
+        Change::Territory(_) => TERRITORY,
+        Change::Opening(..) => OPENING,
+        Change::Settled(_) => SETTLED,
+        Change::GivenUp(_) => GIVEN_UP,
     };
     out.extend_from_slice(&[kind, 0, 0, 0]);
     out.extend_from_slice(&[0; 4]); // The length is filled in below.
     match change {
-        Change::AddTable(table) => {
-            out.extend_from_slice(&table.owner.0.to_le_bytes());
-            for number in [table.blocks, table.objects, table.deletes] {
-                out.extend_from_slice(&number.to_le_bytes());
-            }
-            out.extend_from_slice(&table.first_commit.0.to_le_bytes());
-            out.extend_from_slice(&[table.level, 0]);
-            write_bound(out, &table.start);
-            write_ranges(out, &table.ranges);
-        }
+        Change::AddTable(table) => write_table(out, table),
         Change::RemoveTable(owner) => out.extend_from_slice(&owner.0.to_le_bytes()),
         Change::TableStart(owner, start) => {
             out.extend_from_slice(&owner.0.to_le_bytes());
@@ -284,21 +324,48 @@ fn write_change(out: &mut Vec<u8>, change: &Change) {
             out.extend_from_slice(&start.file_no.to_le_bytes());
             out.extend_from_slice(&start.group_no.to_le_bytes());
         }
-        Change::Shard(shard, last_commit) => {
-            out.extend_from_slice(&shard.0.to_le_bytes());
-            out.extend_from_slice(&last_commit.0.to_le_bytes());
-        }
-        Change::LargeValue(key, info) => {
-            out.extend_from_slice(&key.0.to_le_bytes());
-            if let Some(info) = info {
-                out.extend_from_slice(&info.owner.0.to_le_bytes());
-                out.extend_from_slice(&info.size.to_le_bytes());
-                write_ranges(out, &info.ranges);
+        Change::Saved(last_commit) => out.extend_from_slice(&last_commit.0.to_le_bytes()),
+        Change::LargeValue(key, Some((hash, info))) => write_large(out, *key, *hash, info),
+        Change::LargeValue(key, None) => out.extend_from_slice(&key.0.to_le_bytes()),
+        Change::Territory(territory) => {
+            let count = u32::try_from(territory.own.iter().len()).expect("there are few ranges");
+            out.extend_from_slice(&count.to_le_bytes());
+            for range in territory.own.iter() {
+                write_range(out, range);
+            }
+            for (range, commit) in &territory.given {
+                write_range(out, *range);
+                out.extend_from_slice(&commit.0.to_le_bytes());
             }
         }
+        Change::Opening(opening, oldest) => {
+            out.extend_from_slice(&opening.to_le_bytes());
+            out.extend_from_slice(&oldest.to_le_bytes());
+        }
+        Change::Settled(number) | Change::GivenUp(number) => write_joint_no(out, *number),
     }
     let length = u32::try_from(out.len() - start - ENTRY_HEAD).expect("a change is short");
     out[start + 4..start + 8].copy_from_slice(&length.to_le_bytes());
+}
+
+pub(crate) fn write_table(out: &mut Vec<u8>, table: &TableInfo) {
+    out.extend_from_slice(&table.owner.0.to_le_bytes());
+    for number in [table.blocks, table.objects, table.deletes] {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    out.extend_from_slice(&table.first_commit.0.to_le_bytes());
+    out.extend_from_slice(&table.clean.0.to_le_bytes());
+    out.extend_from_slice(&[table.level, 0]);
+    write_bound(out, &table.start);
+    write_ranges(out, &table.ranges);
+}
+
+pub(crate) fn write_large(out: &mut Vec<u8>, key: KeyId, hash: KeyHash, info: &LargeInfo) {
+    out.extend_from_slice(&key.0.to_le_bytes());
+    out.extend_from_slice(&hash.0.to_le_bytes());
+    out.extend_from_slice(&info.owner.0.to_le_bytes());
+    out.extend_from_slice(&info.size.to_le_bytes());
+    write_ranges(out, &info.ranges);
 }
 
 /// A key is never empty, so a length of 0 means that there is none.
@@ -334,24 +401,35 @@ fn read_change(input: &mut Input<'_>) -> Result<Change, Problem> {
             file_no: input.u64().ok_or(SHORT)?,
             group_no: input.u64().ok_or(SHORT)?,
         }),
-        (SHARD, [0, 0, 0]) => Change::Shard(
-            ShardId(input.u64().ok_or(SHORT)?),
-            CommitNo(input.u64().ok_or(SHORT)?),
-        ),
+        (SAVED, [0, 0, 0]) => Change::Saved(CommitNo(input.u64().ok_or(SHORT)?)),
         (TABLE_START, [0, 0, 0]) => {
             let owner = OwnerId(input.u64().ok_or(SHORT)?);
             Change::TableStart(owner, read_bound(&mut input)?)
         }
-        (LARGE_VALUE | NO_LARGE_VALUE, [0, 0, 0]) => {
-            let key = KeyId(u128::from_le_bytes(input.array().ok_or(SHORT)?));
-            let mut info = None;
-            if kind == LARGE_VALUE {
-                let owner = OwnerId(input.u64().ok_or(SHORT)?);
-                let size = input.u64().ok_or(SHORT)?;
-                info = Some(LargeInfo::new(owner, size, input.ranges()?)?);
-            }
-            Change::LargeValue(key, info)
+        (LARGE_VALUE, [0, 0, 0]) => {
+            let (key, hash, info) = read_large(&mut input)?;
+            Change::LargeValue(key, Some((hash, info)))
         }
+        (NO_LARGE_VALUE, [0, 0, 0]) => {
+            let key = KeyId(u128::from_le_bytes(input.array().ok_or(SHORT)?));
+            Change::LargeValue(key, None)
+        }
+        (TERRITORY, [0, 0, 0]) => {
+            let count = input.u32().ok_or(SHORT)?;
+            let own = (0..count).map(|_| read_range(&mut input));
+            let mut territory = Territory::new(own.collect::<Result<_, _>>()?);
+            while !input.0.is_empty() {
+                let range = read_range(&mut input)?;
+                let commit = CommitNo(input.u64().ok_or(SHORT)?);
+                territory.given.push((range, commit));
+            }
+            Change::Territory(territory)
+        }
+        (OPENING, [0, 0, 0]) => {
+            Change::Opening(input.u64().ok_or(SHORT)?, input.u64().ok_or(SHORT)?)
+        }
+        (SETTLED, [0, 0, 0]) => Change::Settled(input.joint_no().ok_or(SHORT)?),
+        (GIVEN_UP, [0, 0, 0]) => Change::GivenUp(input.joint_no().ok_or(SHORT)?),
         _ => return Err("a change is of an unknown kind"),
     };
     if !input.0.is_empty() {
@@ -360,13 +438,26 @@ fn read_change(input: &mut Input<'_>) -> Result<Change, Problem> {
     Ok(change)
 }
 
-fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
+/// Everything in the input is one large value.
+pub(crate) fn read_large(input: &mut Input<'_>) -> Result<(KeyId, KeyHash, LargeInfo), Problem> {
+    const SHORT: Problem = "a large value is cut off";
+    let key = KeyId(u128::from_le_bytes(input.array().ok_or(SHORT)?));
+    let hash = KeyHash(input.u64().ok_or(SHORT)?);
+    let owner = OwnerId(input.u64().ok_or(SHORT)?);
+    let size = input.u64().ok_or(SHORT)?;
+    let info = LargeInfo::new(owner, size, input.ranges()?)?;
+    Ok((key, hash, info))
+}
+
+/// Everything in the input is one table.
+pub(crate) fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
     const SHORT: Problem = "a table is cut off";
     let owner = OwnerId(input.u64().ok_or(SHORT)?);
     let blocks = input.u32().ok_or(SHORT)?;
     let objects = input.u32().ok_or(SHORT)?;
     let deletes = input.u32().ok_or(SHORT)?;
     let first_commit = CommitNo(input.u64().ok_or(SHORT)?);
+    let clean = CommitNo(input.u64().ok_or(SHORT)?);
     let [level, reserved] = input.array().ok_or(SHORT)?;
     let start = read_bound(input)?;
     let ranges = input.ranges()?;
@@ -382,6 +473,7 @@ fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
         objects,
         deletes,
         first_commit,
+        clean,
         level,
         start,
         ranges,
@@ -393,6 +485,7 @@ mod tests {
     use super::*;
     use crate::disk::fake::{FakeDisk, Fault, Random};
     use crate::pages::BLOCK_DATA;
+    use crate::ranges::HashRange;
 
     fn table(random: &mut Random) -> TableInfo {
         let ranges: Vec<_> = (0..=random.below(3))
@@ -409,6 +502,7 @@ mod tests {
             objects,
             deletes: objects / 3,
             first_commit: CommitNo(random.next()),
+            clean: CommitNo(random.next()),
             level: u8::try_from(random.below(3)).unwrap(),
             start: bound(random),
             ranges,
@@ -431,6 +525,10 @@ mod tests {
         }
     }
 
+    fn all() -> Ranges {
+        [HashRange::ALL].into_iter().collect()
+    }
+
     fn open(disk: &FakeDisk) -> Result<(Manifest, Contents), Error> {
         Manifest::open(Arc::new(disk.clone()), 1, 300)
     }
@@ -442,15 +540,44 @@ mod tests {
                 file_no: contents.wal_start.file_no + 1,
                 group_no: random.next(),
             }),
-            Change::Shard(ONLY_SHARD, CommitNo(contents.last_commit.0 + 5)),
+            Change::Saved(CommitNo(contents.last_commit.0 + 5)),
         ];
+        let notes = &contents.notes;
+        let number = |count| JointNo {
+            opening: notes.opening,
+            count,
+        };
+        changes.push(match random.below(4) {
+            0 => {
+                let opening = notes.opening + 1;
+                let oldest = if random.chance(50) {
+                    opening
+                } else {
+                    notes.oldest
+                };
+                Change::Opening(opening, oldest)
+            }
+            1 => Change::Settled(number(random.next())),
+            2 => Change::GivenUp(number(random.next())),
+            _ => {
+                let mut ends = [KeyHash(random.next()), KeyHash(random.next())];
+                ends.sort_unstable();
+                let mut territory = contents.territory.clone();
+                let [first, last] = ends;
+                let range = HashRange { first, last };
+                if territory.give(range, CommitNo(random.next())).is_err() {
+                    territory.own.add(range);
+                }
+                Change::Territory(territory)
+            }
+        });
         if contents.tables.len() > 3 {
             let old = &contents.tables[random.below(contents.tables.len())];
             changes.push(Change::RemoveTable(old.owner));
         }
         let key = KeyId(random.below(10) as u128);
         let is_large = random.chance(60);
-        let info = is_large.then(|| large(random));
+        let info = is_large.then(|| (KeyHash(random.next()), large(random)));
         changes.push(Change::LargeValue(key, info));
         if let Some(table) = contents.tables.first() {
             let mut start = bound(random);
@@ -481,6 +608,7 @@ mod tests {
                 objects: 30,
                 deletes: 5,
                 first_commit: CommitNo(8),
+                clean: CommitNo(4),
                 level: 2,
                 start: Bound {
                     hash: KeyHash(6),
@@ -492,11 +620,12 @@ mod tests {
                 ],
             }),
         );
-        let mut expected = vec![1, 0, 0, 0, 59, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
+        let mut expected = vec![1, 0, 0, 0, 67, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
         for number in [40_u32, 30, 5] {
             expected.extend_from_slice(&number.to_le_bytes());
         }
         expected.extend_from_slice(&8_u64.to_le_bytes());
+        expected.extend_from_slice(&4_u64.to_le_bytes());
         expected.extend_from_slice(b"\x02\0\x03\0\x06\0\0\0\0\0\0\0abc");
         for number in [3_u32, 2, 9, 1] {
             expected.extend_from_slice(&number.to_le_bytes());
@@ -514,22 +643,49 @@ mod tests {
             ranges: vec![SlotRange { first: 3, count: 2 }],
         };
         let mut out = Vec::new();
-        write_change(&mut out, &Change::LargeValue(KeyId(5), Some(info)));
-        assert_eq!(out[..8], [6, 0, 0, 0, 40, 0, 0, 0]);
-        assert_eq!((out[8], &out[9..24]), (5, &[0; 15][..]));
-        assert_eq!(
-            (out[24], out[32..40].to_vec()),
-            (7, 100_000_u64.to_le_bytes().to_vec())
+        write_change(
+            &mut out,
+            &Change::LargeValue(KeyId(5), Some((KeyHash(6), info))),
         );
-        assert_eq!(out[40..], [3, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(out[..8], [6, 0, 0, 0, 48, 0, 0, 0]);
+        assert_eq!((out[8], &out[9..24]), (5, &[0; 15][..]));
+        assert_eq!((out[24], out[32]), (6, 7));
+        assert_eq!(out[40..48], 100_000_u64.to_le_bytes());
+        assert_eq!(out[48..], [3, 0, 0, 0, 2, 0, 0, 0]);
         let mut out = Vec::new();
         write_change(&mut out, &Change::LargeValue(KeyId(5), None));
         assert_eq!((&out[..8], out.len()), (&[7, 0, 0, 0, 16, 0, 0, 0][..], 24));
 
         let mut out = Vec::new();
-        write_change(&mut out, &Change::Shard(ShardId(1), CommitNo(9)));
-        assert_eq!(out[..8], [4, 0, 0, 0, 16, 0, 0, 0]);
-        assert_eq!((out[8], out[16], out.len()), (1, 9, 24));
+        write_change(&mut out, &Change::Saved(CommitNo(9)));
+        assert_eq!(out, [4, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
+
+        let range = |first, last| HashRange {
+            first: KeyHash(first),
+            last: KeyHash(last),
+        };
+        let territory = Territory {
+            own: [range(1, 2)].into_iter().collect(),
+            given: vec![(range(3, 4), CommitNo(5))],
+        };
+        let mut out = Vec::new();
+        write_change(&mut out, &Change::Territory(territory));
+        assert_eq!(out[..12], [8, 0, 0, 0, 44, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!([12, 20, 28, 36, 44].map(|at| out[at]), [1, 2, 3, 4, 5]);
+        let number = JointNo {
+            opening: 6,
+            count: 7,
+        };
+        for (kind, change) in [
+            (9, Change::Opening(6, 7)),
+            (10, Change::Settled(number)),
+            (11, Change::GivenUp(number)),
+        ] {
+            let mut out = Vec::new();
+            write_change(&mut out, &change);
+            assert_eq!(out[..8], [kind, 0, 0, 0, 16, 0, 0, 0]);
+            assert_eq!((out[8], out[16], out.len()), (6, 7, 24));
+        }
     }
 
     /// Cuts the power at every step of many changes, some of which replace the file.
@@ -537,7 +693,7 @@ mod tests {
     fn power_cut_at_every_step() {
         // Gives what is certain, and what may be there instead.
         let work = |disk: &FakeDisk| -> Option<(Contents, Contents)> {
-            Manifest::create(disk, 1).ok()?;
+            Manifest::create(disk, 1, all()).ok()?;
             let mut random = Random(3);
             let (mut manifest, mut now) = open(disk).ok()?;
             for _ in 0..30 {
@@ -576,7 +732,7 @@ mod tests {
     fn a_failed_change_can_be_tried_again() {
         for step in 1..=9 {
             let disk = FakeDisk::new(step);
-            Manifest::create(&disk, 1).unwrap();
+            Manifest::create(&disk, 1, all()).unwrap();
             let mut random = Random(step);
             let (mut manifest, mut before) = open(&disk).unwrap();
             while manifest.log.size() < manifest.limit {
@@ -610,7 +766,7 @@ mod tests {
     #[test]
     fn writing_it_again_does_not_hide_damage() {
         let disk = FakeDisk::new(1);
-        Manifest::create(&disk, 1).unwrap();
+        Manifest::create(&disk, 1, all()).unwrap();
         let mut random = Random(1);
         let (mut manifest, mut contents) = open(&disk).unwrap();
         let mut start = 0;
@@ -639,7 +795,7 @@ mod tests {
     fn damage_is_noticed() {
         let disk = FakeDisk::new(1);
         assert!(matches!(open(&disk), Err(Error::Damaged { .. })));
-        Manifest::create(&disk, 1).unwrap();
+        Manifest::create(&disk, 1, all()).unwrap();
         let mut random = Random(5);
         // It is not written again here, so every change stays where it is.
         let manifest = Manifest::open(Arc::new(disk.clone()), 1, 1 << 20);
@@ -679,7 +835,7 @@ mod tests {
             level: 1,
             ..table(&mut random)
         };
-        let mut contents = Contents::new();
+        let mut contents = Contents::new(all());
         contents.apply(Change::AddTable(good.clone())).unwrap();
         let same_place = TableInfo {
             owner: OwnerId(1),
@@ -696,7 +852,7 @@ mod tests {
             Change::RemoveTable(OwnerId(1)),
             Change::TableStart(OwnerId(1), good.start.clone()),
             Change::TableStart(good.owner, good.start.clone()),
-            Change::Shard(ShardId(2), CommitNo(1)),
+            Change::Opening(1, 2),
         ] {
             assert!(contents.clone().apply(bad).is_err());
         }
@@ -708,7 +864,8 @@ mod tests {
             while last.is_ok() && !input.0.is_empty() {
                 last = read_change(&mut input).map(drop);
             }
-            let is_whole = [24, 48].contains(&cut);
+            // The start of the WAL, the last commit, the ranges and the opening.
+            let is_whole = [24, 40, 68, 92].contains(&cut);
             assert_eq!(last.is_ok(), is_whole, "cut {cut}");
         }
         let mut more_blocks = good.clone();
@@ -723,9 +880,12 @@ mod tests {
         let mut bad = large(&mut random);
         bad.size += u64::from(SLOT_BLOCKS) * BLOCK_DATA as u64;
         let mut out = Vec::new();
-        write_change(&mut out, &Change::LargeValue(KeyId(1), Some(bad)));
+        write_change(
+            &mut out,
+            &Change::LargeValue(KeyId(1), Some((KeyHash(1), bad))),
+        );
         assert!(read_change(&mut Input(&out)).is_err());
-        assert!(read_change(&mut Input(&[9, 0, 0, 0, 0, 0, 0, 0])).is_err());
+        assert!(read_change(&mut Input(&[12, 0, 0, 0, 0, 0, 0, 0])).is_err());
         assert!(read_change(&mut Input(&[3, 1, 0, 0, 0, 0, 0, 0])).is_err());
     }
 }

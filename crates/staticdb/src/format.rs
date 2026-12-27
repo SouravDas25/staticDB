@@ -5,9 +5,10 @@
 
 use std::ops::Range;
 
+use crate::handover::{Handover, HandoverInfo};
+use crate::joint::{JointHead, JointNo, Settled};
 use crate::object::{Change, Changes, CommitNo, DataType, Object, Pointer, Stored};
 use crate::pages::OwnerId;
-use crate::shard::ShardId;
 use crate::slots::SlotRange;
 
 pub(crate) const MAX_KEY: usize = u16::MAX as usize;
@@ -15,20 +16,23 @@ pub(crate) const MAX_LABEL: usize = u8::MAX as usize;
 /// The most that the changes of one commit can take.
 pub(crate) const MAX_CHANGES: usize = 64 << 20;
 /// The most that the entries of one group can take. One commit always fits.
-pub(crate) const MAX_ENTRIES: usize = MAX_CHANGES + ENTRY_HEAD;
+pub(crate) const MAX_ENTRIES: usize = MAX_CHANGES + MOST_ENTRY_HEAD;
 
 pub(crate) const HEADER: usize = 40;
 pub(crate) const GROUP_HEAD: usize = 24;
-pub(crate) const ENTRY_HEAD: usize = 24;
+const ENTRY_HEAD: usize = 16;
+/// What a part of a joint commit over 1000 stores takes on top of its changes.
+pub(crate) const MOST_ENTRY_HEAD: usize = ENTRY_HEAD + 20 + 4 * 1000;
 pub(crate) const CHANGE_HEAD: usize = 8;
 /// The owner number and size of a large value, in front of its slot ranges.
 pub(crate) const POINTER_HEAD: usize = 16;
 pub(crate) const RANGE: usize = 8;
-pub(crate) const STORE_FILE: usize = HEADER + 36;
 
 const SIGNATURE: [u8; 8] = [0x89, b'S', b'D', b'B', 0x0D, 0x0A, 0x1A, 0x0A];
-const VERSION: u16 = 1;
-const ENTRY_CHANGES: u8 = 1;
+const VERSION: u16 = 2;
+const COMMIT: u8 = 1;
+const JOINT_PART: u8 = 2;
+const SETTLED: u8 = 3;
 const PUT: u8 = 1;
 const DELETE: u8 = 2;
 const PUT_LARGE: u8 = 3;
@@ -98,7 +102,7 @@ impl FileHeader {
         Err(if checksum != crc32fast::hash(&head[..36]) {
             "the header's checksum is wrong"
         } else if head[8..10] != VERSION.to_le_bytes() || head[11..16] != [0; 5] {
-            "the file was written by a newer version"
+            "the file was written by another version of StaticDB"
         } else {
             "the file belongs somewhere else"
         })
@@ -110,7 +114,23 @@ impl FileHeader {
 pub(crate) struct StoreFile {
     pub database_id: [u8; 16],
     pub hash_secret: [u8; 16],
+    pub members: Members,
 }
+
+/// Which stores belong to a database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Members {
+    /// The list with the highest version is right. 0 means that the database is still being
+    /// made.
+    pub version: u64,
+    /// The number of the next store that is added.
+    pub next_no: u32,
+    /// The number and the random id of each store.
+    pub stores: Vec<(u32, StoreId)>,
+}
+
+/// Random bytes that tell a store from any other.
+pub(crate) type StoreId = [u8; 16];
 
 impl StoreFile {
     pub fn encode(&self, store_no: u32) -> Vec<u8> {
@@ -123,25 +143,58 @@ impl StoreFile {
         let mut out = header.encode().to_vec();
         out.extend_from_slice(&self.database_id);
         out.extend_from_slice(&self.hash_secret);
+        out.extend_from_slice(&self.members.version.to_le_bytes());
+        out.extend_from_slice(&self.members.next_no.to_le_bytes());
+        out.extend_from_slice(&length(self.members.stores.len()));
+        for (number, id) in &self.members.stores {
+            out.extend_from_slice(&number.to_le_bytes());
+            out.extend_from_slice(id);
+        }
         let checksum = crc32fast::hash(&out[HEADER..]);
         out.extend_from_slice(&checksum.to_le_bytes());
         out
     }
 
-    pub fn read(bytes: &[u8], store_no: u32) -> Result<Self, Problem> {
+    /// Also gives the number of the store that the file belongs to.
+    pub fn read(bytes: &[u8]) -> Result<(u32, Self), Problem> {
+        const SHORT: Problem = "the file is too short";
+        let store_no = bytes.get(32..36).ok_or(SHORT)?;
+        let store_no = u32::from_le_bytes(store_no.try_into().expect("4 bytes"));
         FileHeader::read(bytes, FileKind::Store, 0, store_no)?;
-        if bytes.len() != STORE_FILE {
-            return Err("the file has the wrong size");
-        }
-        let mut input = Input(&bytes[HEADER..]);
-        let store = Self {
-            database_id: input.array().ok_or("the file is too short")?,
-            hash_secret: input.array().ok_or("the file is too short")?,
-        };
-        if input.u32() != Some(crc32fast::hash(&bytes[HEADER..STORE_FILE - 4])) {
+        let checked = bytes.len().checked_sub(4).filter(|end| *end >= HEADER);
+        let (checked, checksum) = bytes[HEADER..].split_at(checked.ok_or(SHORT)? - HEADER);
+        if checksum != crc32fast::hash(checked).to_le_bytes() {
             return Err("the checksum is wrong");
         }
-        Ok(store)
+        let mut input = Input(checked);
+        let database_id = input.array().ok_or(SHORT)?;
+        let hash_secret = input.array().ok_or(SHORT)?;
+        let version = input.u64().ok_or(SHORT)?;
+        let next_no = input.u32().ok_or(SHORT)?;
+        let count = input.u32().ok_or(SHORT)?;
+        let mut stores = Vec::new();
+        for _ in 0..count {
+            stores.push((input.u32().ok_or(SHORT)?, input.array().ok_or(SHORT)?));
+        }
+        if !input.0.is_empty() {
+            return Err("the file is too long");
+        }
+        if !stores.is_sorted_by(|(a, _), (b, _)| a < b)
+            || stores.last().is_none_or(|(last, _)| *last >= next_no)
+        {
+            return Err("the list of stores makes no sense");
+        }
+        let members = Members {
+            version,
+            next_no,
+            stores,
+        };
+        let store = Self {
+            database_id,
+            hash_secret,
+            members,
+        };
+        Ok((store_no, store))
     }
 }
 
@@ -166,17 +219,54 @@ pub(crate) fn write_group(
 /// Writes one entry for each commit.
 pub(crate) fn write_commits<'a>(
     out: &mut Vec<u8>,
-    commits: impl IntoIterator<Item = (ShardId, CommitNo, &'a Changes)>,
+    commits: impl IntoIterator<Item = (CommitNo, Option<&'a JointHead>, &'a Changes)>,
 ) {
-    for (shard, commit_no, changes) in commits {
-        out.extend_from_slice(&shard.0.to_le_bytes());
-        out.extend_from_slice(&commit_no.0.to_le_bytes());
-        out.extend_from_slice(&[ENTRY_CHANGES, 0, 0, 0]);
-        out.extend_from_slice(&length(changes.size()));
-        for (key, change) in changes.iter() {
-            write_change(out, key, change);
-        }
+    for (commit_no, joint, changes) in commits {
+        let kind = if joint.is_some() { JOINT_PART } else { COMMIT };
+        write_entry(out, commit_no, kind, |out| {
+            if let Some(joint) = joint {
+                write_joint_no(out, joint.number);
+                out.extend_from_slice(&length(joint.stores.len()));
+                for store in &*joint.stores {
+                    out.extend_from_slice(&store.to_le_bytes());
+                }
+            }
+            for (key, change) in changes.iter() {
+                write_change(out, key, change);
+            }
+            if let Some(handover) = changes.handover() {
+                let value = handover.encode();
+                out.extend_from_slice(&[handover.kind(), 0, 0, 0]);
+                out.extend_from_slice(&length(value.len()));
+                out.extend_from_slice(&value);
+            }
+        });
     }
+}
+
+/// Writes the entry that says which joint commits are settled.
+pub(crate) fn write_settled(out: &mut Vec<u8>, settled: &Settled) {
+    write_entry(out, CommitNo(0), SETTLED, |out| {
+        write_joint_no(out, settled.up_to);
+        for number in &settled.given_up {
+            write_joint_no(out, *number);
+        }
+    });
+}
+
+fn write_entry(out: &mut Vec<u8>, commit_no: CommitNo, kind: u8, write: impl FnOnce(&mut Vec<u8>)) {
+    out.extend_from_slice(&commit_no.0.to_le_bytes());
+    out.extend_from_slice(&[kind, 0, 0, 0]);
+    out.extend_from_slice(&[0; 4]); // The length is filled in below.
+    let start = out.len();
+    write(out);
+    let length = length(out.len() - start);
+    out[start - 4..start].copy_from_slice(&length);
+}
+
+pub(crate) fn write_joint_no(out: &mut Vec<u8>, number: JointNo) {
+    out.extend_from_slice(&number.opening.to_le_bytes());
+    out.extend_from_slice(&number.count.to_le_bytes());
 }
 
 fn write_change(out: &mut Vec<u8>, key: &str, change: &Change) {
@@ -245,14 +335,14 @@ impl<'a> Group<'a> {
         GROUP_HEAD + self.entries.len()
     }
 
-    /// The commits in this group.
-    pub fn commits(&self) -> Result<Vec<Commit>, Problem> {
+    /// The entries in this group.
+    pub fn entries(&self) -> Result<Vec<Entry>, Problem> {
         let mut input = Input(self.entries);
-        let mut commits = Vec::new();
+        let mut entries = Vec::new();
         while !input.0.is_empty() {
-            commits.push(read_entry(&mut input)?);
+            entries.push(read_entry(&mut input)?);
         }
-        Ok(commits)
+        Ok(entries)
     }
 }
 
@@ -270,33 +360,73 @@ pub(crate) fn find_later_group(
         })
 }
 
+/// One entry of the WAL.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Commit(Commit),
+    Settled(Settled),
+}
+
 /// One commit, read back from the WAL.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Commit {
-    pub shard: ShardId,
     pub number: CommitNo,
+    /// Set if other stores have a part of it too.
+    pub joint: Option<JointHead>,
     /// `None` deletes the key.
     pub changes: Vec<(String, Option<Stored>, Vec<SlotRange>)>,
+    pub handover: Option<HandoverInfo>,
 }
 
-fn read_entry(input: &mut Input<'_>) -> Result<Commit, Problem> {
+fn read_entry(input: &mut Input<'_>) -> Result<Entry, Problem> {
     const SHORT: Problem = "a commit is cut off";
-    let shard = ShardId(input.u64().ok_or(SHORT)?);
     let number = CommitNo(input.u64().ok_or(SHORT)?);
-    if input.array() != Some([ENTRY_CHANGES, 0, 0, 0]) {
-        return Err("a commit is of an unknown kind");
-    }
+    let kind: [u8; 4] = input.array().ok_or(SHORT)?;
     let size = input.u32().ok_or(SHORT)? as usize;
     let mut input = Input(input.take(size).ok_or(SHORT)?);
-    let mut changes = Vec::new();
-    while !input.0.is_empty() {
-        changes.push(read_change(&mut input)?);
+    let mut joint = None;
+    match kind {
+        [COMMIT, 0, 0, 0] => {}
+        [JOINT_PART, 0, 0, 0] => {
+            let number = input.joint_no().ok_or(SHORT)?;
+            let count = input.u32().ok_or(SHORT)?;
+            let mut stores = Vec::new();
+            for _ in 0..count {
+                stores.push(input.u32().ok_or(SHORT)?);
+            }
+            let stores = stores.into();
+            joint = Some(JointHead { number, stores });
+        }
+        [SETTLED, 0, 0, 0] => {
+            let up_to = input.joint_no().ok_or(SHORT)?;
+            let mut given_up = Vec::new();
+            while !input.0.is_empty() {
+                given_up.push(input.joint_no().ok_or(SHORT)?);
+            }
+            return Ok(Entry::Settled(Settled { up_to, given_up }));
+        }
+        _ => return Err("an entry is of an unknown kind"),
     }
-    Ok(Commit {
-        shard,
+    let mut changes = Vec::new();
+    let mut handover = None;
+    while let Some(&kind) = input.0.first() {
+        if ![Handover::GIVE, Handover::TAKE].contains(&kind) {
+            changes.push(read_change(&mut input)?);
+            continue;
+        }
+        if input.u32() != Some(kind.into()) || joint.is_none() || handover.is_some() {
+            return Err("a handover is in the wrong place");
+        }
+        let size = input.u32().ok_or(SHORT)? as usize;
+        let value = input.take(size).ok_or(SHORT)?;
+        handover = Some(HandoverInfo::read(kind, value)?);
+    }
+    Ok(Entry::Commit(Commit {
         number,
+        joint,
         changes,
-    })
+        handover,
+    }))
 }
 
 /// Gives the key, what is saved for it, and the slots of a large value.
@@ -377,6 +507,13 @@ impl<'a> Input<'a> {
         self.array().map(u64::from_le_bytes)
     }
 
+    pub fn joint_no(&mut self) -> Option<JointNo> {
+        Some(JointNo {
+            opening: self.u64()?,
+            count: self.u64()?,
+        })
+    }
+
     /// All the rest, as slot ranges.
     pub fn ranges(&mut self) -> Result<Vec<SlotRange>, Problem> {
         let mut ranges = Vec::with_capacity(self.0.len() / RANGE);
@@ -443,17 +580,17 @@ mod tests {
         let upload = Upload(Uploaded::Large(large.into()));
         changes.set_uploaded("ab", upload, text.clone()).unwrap();
         let mut out = Vec::new();
-        write_commit_group(&mut out, 7, [(ShardId(1), CommitNo(9), &changes)]);
+        write_commit_group(&mut out, 7, [(CommitNo(9), None, &changes)]);
         // The change follows the heads of the group and the entry.
-        assert_eq!(out.len(), 48 + 8 + 2 + 4 + 32);
-        assert_eq!(out[48..56], [3, 4, 2, 0, 32, 0, 0, 0]);
-        assert_eq!(&out[56..62], b"abtext");
-        assert_eq!(out[62..70], 77_u64.to_le_bytes());
-        assert_eq!(out[70..78], 200_000_u64.to_le_bytes());
+        assert_eq!(out.len(), 40 + 8 + 2 + 4 + 32);
+        assert_eq!(out[40..48], [3, 4, 2, 0, 32, 0, 0, 0]);
+        assert_eq!(&out[48..54], b"abtext");
+        assert_eq!(out[54..62], 77_u64.to_le_bytes());
+        assert_eq!(out[62..70], 200_000_u64.to_le_bytes());
         let numbers = [2_u32, 3, 9, 1].map(u32::to_le_bytes).concat();
-        assert_eq!(out[78..], numbers);
+        assert_eq!(out[70..], numbers);
 
-        let commits = Group::read(&out, MARKER).unwrap().commits().unwrap();
+        let commits = commits_in(&Group::read(&out, MARKER).unwrap());
         let expected = Stored::Large(Pointer {
             data_type: text,
             owner: OwnerId(77),
@@ -466,9 +603,67 @@ mod tests {
     fn write_commit_group<'a>(
         out: &mut Vec<u8>,
         group_no: u64,
-        commits: impl IntoIterator<Item = (ShardId, CommitNo, &'a Changes)>,
+        commits: impl IntoIterator<Item = (CommitNo, Option<&'a JointHead>, &'a Changes)>,
     ) {
         write_group(out, MARKER, group_no, |out| write_commits(out, commits));
+    }
+
+    fn commits_in(group: &Group<'_>) -> Vec<Commit> {
+        let entries = group.entries().unwrap().into_iter();
+        let commits = entries.map(|entry| match entry {
+            Entry::Commit(commit) => commit,
+            Entry::Settled(_) => panic!("there are only commits"),
+        });
+        commits.collect()
+    }
+
+    #[test]
+    fn joint_commits_come_back() {
+        let number = |opening, count| JointNo { opening, count };
+        let head = JointHead {
+            number: number(3, 4),
+            stores: [1, 5].into(),
+        };
+        let mut changes = Changes::new();
+        changes.delete("a").unwrap();
+        let settled = Settled {
+            up_to: number(3, 2),
+            given_up: vec![number(2, 9), number(3, 1)],
+        };
+        let mut out = Vec::new();
+        write_group(&mut out, MARKER, 1, |out| {
+            write_settled(out, &settled);
+            write_commits(out, [(CommitNo(8), Some(&head), &changes)]);
+        });
+        // The note comes first.
+        assert_eq!(
+            out[24..40],
+            [0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 48, 0, 0, 0]
+        );
+        assert_eq!(
+            out[40..56],
+            [3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let part = &out[24 + 16 + 48..];
+        assert_eq!(
+            part[..16],
+            [8, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 37, 0, 0, 0]
+        );
+        assert_eq!(
+            part[16..32],
+            [3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(part[32..44], [2, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0]);
+        assert_eq!(part[44..], [2, 0, 1, 0, 0, 0, 0, 0, b'a']);
+
+        let entries = Group::read(&out, MARKER).unwrap().entries().unwrap();
+        let commit = Commit {
+            number: CommitNo(8),
+            joint: Some(head),
+            changes: vec![("a".to_owned(), None, Vec::new())],
+            handover: None,
+        };
+        assert_eq!(entries, [Entry::Settled(settled), Entry::Commit(commit)]);
     }
 
     #[test]
@@ -500,21 +695,20 @@ mod tests {
         let text = DataType::label("text").unwrap();
         changes.set("ab", *b"xyz", text).unwrap();
         let mut out = Vec::new();
-        write_commit_group(&mut out, 7, [(ShardId(1), CommitNo(9), &changes)]);
+        write_commit_group(&mut out, 7, [(CommitNo(9), None, &changes)]);
 
-        assert_eq!(out.len(), 24 + 24 + 8 + 2 + 4 + 3);
+        assert_eq!(out.len(), 24 + 16 + 8 + 2 + 4 + 3);
         assert_eq!(out[0..8], MARKER);
         assert_eq!(out[8..12], crc32fast::hash(&out[12..]).to_le_bytes());
-        assert_eq!(out[12..16], 41_u32.to_le_bytes());
+        assert_eq!(out[12..16], 33_u32.to_le_bytes());
         assert_eq!(out[16..24], 7_u64.to_le_bytes());
         // The entry.
-        assert_eq!(out[24..32], 1_u64.to_le_bytes());
-        assert_eq!(out[32..40], 9_u64.to_le_bytes());
-        assert_eq!(out[40..44], [1, 0, 0, 0]);
-        assert_eq!(out[44..48], 17_u32.to_le_bytes());
+        assert_eq!(out[24..32], 9_u64.to_le_bytes());
+        assert_eq!(out[32..36], [1, 0, 0, 0]);
+        assert_eq!(out[36..40], 17_u32.to_le_bytes());
         // The change.
-        assert_eq!(out[48..56], [1, 4, 2, 0, 3, 0, 0, 0]);
-        assert_eq!(&out[56..], b"abtextxyz");
+        assert_eq!(out[40..48], [1, 4, 2, 0, 3, 0, 0, 0]);
+        assert_eq!(&out[48..], b"abtextxyz");
     }
 
     #[test]
@@ -522,17 +716,17 @@ mod tests {
         let changes = sample();
         let mut out = b"before".to_vec();
         let commits = [
-            (ShardId(1), CommitNo(5), &changes),
-            (ShardId(1), CommitNo(6), &Changes::new()),
+            (CommitNo(5), None, &changes),
+            (CommitNo(6), None, &Changes::new()),
         ];
         write_commit_group(&mut out, 3, commits);
         out.extend_from_slice(b"after");
 
         let group = Group::read(&out[6..], MARKER).unwrap();
         assert_eq!((group.number, group.size()), (3, out.len() - 11));
-        let read = group.commits().unwrap();
+        let read = commits_in(&group);
         assert_eq!(read.len(), 2);
-        assert_eq!((read[0].shard, read[0].number), (ShardId(1), CommitNo(5)));
+        assert_eq!([read[0].number, read[1].number], [CommitNo(5), CommitNo(6)]);
         let expected: Vec<_> = changes
             .iter()
             .map(|(key, change)| (key.to_owned(), change.stored(), Vec::new()))
@@ -545,7 +739,7 @@ mod tests {
     fn a_changed_or_cut_group_is_never_accepted() {
         let changes = sample();
         let mut out = Vec::new();
-        write_commit_group(&mut out, 1, [(ShardId(1), CommitNo(1), &changes)]);
+        write_commit_group(&mut out, 1, [(CommitNo(1), None, &changes)]);
         for cut in 0..out.len() {
             assert!(Group::read(&out[..cut], MARKER).is_none());
         }
@@ -563,11 +757,11 @@ mod tests {
     fn nonsense_inside_a_group_is_an_error() {
         let changes = sample();
         let mut out = Vec::new();
-        write_commit_group(&mut out, 1, [(ShardId(1), CommitNo(1), &changes)]);
+        write_commit_group(&mut out, 1, [(CommitNo(1), None, &changes)]);
         let entries = &out[GROUP_HEAD..];
         for cut in 1..entries.len() {
             let entries = &entries[..cut];
-            assert!(Group { number: 1, entries }.commits().is_err(), "cut {cut}");
+            assert!(Group { number: 1, entries }.entries().is_err(), "cut {cut}");
         }
         for at in 0..entries.len() {
             for value in [0, 1, 2, 3, 0x7F, 0xFF] {
@@ -578,7 +772,7 @@ mod tests {
                     number: 1,
                     entries: &bad,
                 }
-                .commits();
+                .entries();
             }
         }
     }
@@ -587,7 +781,7 @@ mod tests {
     fn later_groups_are_found_anywhere() {
         let changes = sample();
         let mut out = vec![0xFF; 100];
-        write_commit_group(&mut out, 4, [(ShardId(1), CommitNo(1), &changes)]);
+        write_commit_group(&mut out, 4, [(CommitNo(1), None, &changes)]);
         let end = out.len();
         out.extend_from_slice(&MARKER);
         assert_eq!(find_later_group(&out, MARKER, 3), Some(100..end));
@@ -623,16 +817,27 @@ mod tests {
         let store = StoreFile {
             database_id: [1; 16],
             hash_secret: [2; 16],
+            members: Members {
+                version: 3,
+                next_no: 9,
+                stores: vec![(1, [3; 16]), (4, [4; 16])],
+            },
         };
-        let bytes = store.encode(1);
-        assert_eq!(StoreFile::read(&bytes, 1), Ok(store));
+        let bytes = store.encode(4);
+        assert_eq!(bytes.len(), HEADER + 48 + 2 * 20 + 4);
+        assert_eq!(StoreFile::read(&bytes), Ok((4, store.clone())));
+        for bad in [vec![], vec![(9, [3; 16])], vec![(4, [3; 16]), (4, [4; 16])]] {
+            let mut store = store.clone();
+            store.members.stores = bad;
+            assert!(StoreFile::read(&store.encode(4)).is_err());
+        }
         for bit in 0..bytes.len() * 8 {
             let mut bad = bytes.clone();
             bad[bit / 8] ^= 1 << (bit % 8);
-            assert!(StoreFile::read(&bad, 1).is_err());
+            assert!(StoreFile::read(&bad).is_err());
         }
         for cut in 0..bytes.len() {
-            assert!(StoreFile::read(&bytes[..cut], 1).is_err());
+            assert!(StoreFile::read(&bytes[..cut]).is_err());
         }
     }
 }

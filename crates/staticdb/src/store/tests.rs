@@ -6,12 +6,16 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::disk::fake::{FakeDisk, Fault, Random};
 use crate::format::{GROUP_HEAD, HEADER, write_commits, write_group};
+use crate::joint::settle;
+use crate::members::{self, Member, Place};
 use crate::object::DataType;
 use crate::table::Cursor;
+use crate::wal::Recovery;
 
 /// More than any test writes.
 const NO_LIMIT: Option<u64> = Some(1 << 40);
 
+const STORE: &str = "STORE";
 const FIRST_WAL: &str = "wal/000001.wal";
 /// Tables are full after a few commits, only some of their heads fit in memory, and the
 /// manifest is often written again.
@@ -42,6 +46,46 @@ const LARGE: Settings = Settings {
 };
 
 type Objects = BTreeMap<String, Object>;
+
+impl Store {
+    /// Opens a store that is a database of its own, and makes a new one if there is none.
+    pub fn open(
+        disk: Arc<dyn Disk>,
+        settings: Settings,
+        limit: Option<u64>,
+    ) -> Result<(Self, Recovery), Error> {
+        let mut found = members::find(vec![Place::open(disk, limit)?], false)?;
+        let Member {
+            disk,
+            lock,
+            limit,
+            store_no,
+        } = found.stores.remove(0);
+        let secret = found.file.hash_secret;
+        let opening = Opening::read(disk, lock, store_no, secret, settings, limit)?;
+        let outcomes = settle(&[opening.standing()]).unwrap();
+        opening.finish(&outcomes)
+    }
+
+    /// Saves these commits together and gives the number of the first one.
+    pub fn commit(&mut self, group: &[Changes]) -> Result<CommitNo, Error> {
+        let (group, results): (Vec<_>, Vec<_>) = group
+            .iter()
+            .map(|changes| {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                let changes = changes.clone();
+                let ticket = Ticket::Own(reply);
+                (Waiting { changes, ticket }, result)
+            })
+            .unzip();
+        let count = results.len() as u64;
+        self.save(group);
+        for mut result in results {
+            result.try_recv().expect("nothing has to be waited for")?;
+        }
+        Ok(CommitNo(self.last_commit.0 + 1 - count))
+    }
+}
 
 fn open(disk: &FakeDisk, settings: Settings) -> Result<(Store, Recovery), Error> {
     Store::open(Arc::new(disk.clone()), settings, NO_LIMIT)
@@ -80,9 +124,9 @@ fn objects(store: &Store) -> Objects {
             add(key, commit_no, stored);
         }
     }
-    let full = layers.full.iter().map(|full| &full.memory);
-    for memory in full.chain([&layers.memory]) {
-        let result: Result<(), ()> = memory.each_newest(|key, commit_no, stored| {
+    let full = layers.full.iter().map(|full| &full.recent);
+    for recent in full.chain([&layers.recent]) {
+        let result: Result<(), ()> = recent.memory.each_newest(|key, commit_no, stored| {
             add(key.to_owned(), commit_no, stored.cloned());
             Ok(())
         });
@@ -255,8 +299,16 @@ fn check_reads(store: &Store, expected: &Objects) {
             Answer::Known(value) => value,
             Answer::OnDisk(search) => shared.search(&search, &mut file).unwrap(),
         };
-        let object = value.map(|value| read(value, &mut file));
+        let object = here(value).map(|value| read(value, &mut file));
         assert_eq!(object.as_ref(), expected.get(&key), "{key}");
+    }
+}
+
+/// The value, if the key belongs to the store.
+fn here(found: Found) -> Option<Value> {
+    match found {
+        Found::Here(value) => value,
+        Found::Elsewhere => panic!("the key belongs to another store"),
     }
 }
 
@@ -737,7 +789,7 @@ fn a_damaged_block_leaves_other_keys_alone() {
             Answer::OnDisk(search) => store.shared().search(&search, &mut file),
         };
         match found {
-            Ok(found) => assert_eq!(read(found.unwrap(), &mut file), *object),
+            Ok(found) => assert_eq!(read(here(found).unwrap(), &mut file), *object),
             Err(Error::Damaged { file, position, .. }) => {
                 assert_eq!((&*file, position), ("pages.dat", 16 * 4096));
                 damaged += 1;
@@ -932,7 +984,7 @@ fn a_value_that_was_just_replaced_is_looked_up_again() {
     shared.save_full_table().unwrap();
     // The table is opened again, so that its filter is not in memory yet.
     let (layers, limit) = shared.now();
-    let Answer::OnDisk(search) = shared.look("key", layers, limit) else {
+    let Ok(Answer::OnDisk(search)) = shared.look("key", layers, limit) else {
         panic!("it is in a sorted table");
     };
     let old = shared.find(&search, &mut file).unwrap();
@@ -940,14 +992,17 @@ fn a_value_that_was_just_replaced_is_looked_up_again() {
 
     commit(&mut store, &[set("key", &[2; 50_000])]).unwrap();
     assert!(shared.resolve("key", old.clone()).is_none());
-    let value = shared.search(&search, &mut file).unwrap().unwrap();
+    let Found::Here(Some(value)) = shared.search(&search, &mut file).unwrap() else {
+        panic!("it has a new value");
+    };
     assert_eq!(read(value, &mut file).bytes[..], [2; 50_000]);
 
     let mut delete = Changes::new();
     delete.delete("key").unwrap();
     commit(&mut store, &[delete]).unwrap();
     assert!(shared.resolve("key", old).is_none());
-    assert!(shared.search(&search, &mut file).unwrap().is_none());
+    let found = shared.search(&search, &mut file).unwrap();
+    assert!(matches!(found, Found::Here(None)));
 }
 
 /// The lists of a store can only disagree after damage. Reading has to end even then.
@@ -966,13 +1021,14 @@ fn a_large_value_that_is_not_listed_is_damage() {
     };
     assert!(!is_damaged(&store));
     let id = store.shared().hasher.id("large");
-    let value = store.shared().large.write().unwrap().set(id, None);
+    let hash = store.shared().hasher.hash("large");
+    let value = store.shared().large.write().unwrap().set(id, hash, None);
     assert!(is_damaged(&store));
     // The same once it is in a sorted table.
     store.save_early().unwrap();
     store.shared().save_full_table().unwrap();
     assert!(is_damaged(&store));
-    store.shared().large.write().unwrap().set(id, value);
+    store.shared().large.write().unwrap().set(id, hash, value);
     assert!(!is_damaged(&store));
 }
 
@@ -1024,7 +1080,7 @@ fn values_are_never_taken_for_commits() {
     // A group from someone who has to guess the marker.
     let mut guess = Vec::new();
     write_group(&mut guess, [0xFF; 8], 99, |out| {
-        write_commits(out, [(ONLY_SHARD, CommitNo(99), &set("x", b"x"))]);
+        write_commits(out, [(CommitNo(99), None, &set("x", b"x"))]);
     });
 
     let own = disk.read(FIRST_WAL);
@@ -1126,8 +1182,9 @@ fn readers_see_whole_commits() {
                         let (layers, limit) = shared.now();
                         let mut read = |key: &String| {
                             let layers = Arc::clone(&layers);
-                            let stored = match shared.look(key, layers, limit) {
-                                Answer::Known(stored) => stored,
+                            let stored = match shared.look(key, layers, limit).unwrap() {
+                                Answer::Known(Found::Here(stored)) => stored,
+                                Answer::Known(Found::Elsewhere) => panic!("there is no other"),
                                 Answer::OnDisk(search) => shared.find(&search, &mut file).unwrap(),
                             };
                             u32::from_le_bytes(small(stored.unwrap())[..].try_into().unwrap())
@@ -1218,8 +1275,9 @@ fn layers_and_commits_always_fit_together() {
                 while !done.load(Ordering::Relaxed) {
                     let (layers, limit) = shared.now();
                     let mut read = |key: &str| {
-                        let stored = match shared.look(key, Arc::clone(&layers), limit) {
-                            Answer::Known(stored) => stored,
+                        let stored = match shared.look(key, Arc::clone(&layers), limit).unwrap() {
+                            Answer::Known(Found::Here(stored)) => stored,
+                            Answer::Known(Found::Elsewhere) => panic!("there is no other"),
                             Answer::OnDisk(search) => shared.find(&search, &mut file).unwrap(),
                         };
                         small(stored.unwrap_or_else(|| panic!("{key} is missing")))
