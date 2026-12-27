@@ -198,7 +198,8 @@ database opens. Every partition has to be on exactly one disk.
 
 From disk A to disk B, with one moment that decides:
 
-1. The data is copied to B. New writes to this partition wait from the start of the last part on.
+1. The data is copied to B. Large values go first, while everything stays in use. Then new writes to
+   this partition wait, and the small objects are copied, with the large values that came meanwhile.
    Once B has everything, it writes down that the copy is complete, but does not use it yet.
 2. **A writes down that it has given the partition away.** This one flush decides it.
 3. The store changes its table, and the writes go on in B.
@@ -215,6 +216,11 @@ A read keeps the table that it started with, and A deletes nothing while a read 
 one. So a disk never has to answer that a key is somewhere else. A disk does not take a partition
 back before its old data is gone. Nothing moves while an SSD is missing. Small partitions move many at
 a time, in one step.
+
+**Writes wait for a moment,** from the second half of step 1 until step 3. Reads and the writes to all
+other partitions go on. A step takes no more than about 64 MiB of small objects, so that the wait stays
+short. Only a single partition with more than that takes longer. Following every change during the
+copy would avoid the wait, but it is more code, with more that can go wrong.
 
 ### Full and dead SSDs
 
@@ -410,8 +416,6 @@ Queries come later. A query over a whole collection can then ask all SSDs at the
 
 - **How much memory for objects by default?** To be measured, together with how much faster it makes reads
   than the cache of the operating system alone.
-- **How long do writes wait during a move?** The simplest way is for the whole copy. If that is too
-  long, only the changes since the start are copied while they wait.
 
 ## Shards
 
