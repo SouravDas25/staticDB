@@ -180,6 +180,36 @@ A read keeps the table that it started with, and A deletes nothing while a read 
 one. So a disk never has to answer that a key is somewhere else. A disk does not take a partition
 back before its old data is gone. Nothing moves while an SSD is missing.
 
+### Memory
+
+Memory is a cache, and the SSD is the real store. **A read never gives anything that is not safely on
+the SSD yet.** A save therefore has a fixed order:
+
+1. The commit is written to the WAL and flushed. If that fails, nobody ever sees it.
+2. Its objects are put in memory, all at the same moment. From here on, reads find them.
+3. The caller gets the answer.
+4. A thread in the background writes the objects from memory to `pages.dat` and flushes it. After
+   that is in the manifest, the WAL file is deleted. The WAL is only read again after a crash.
+
+Each disk has one map in memory, from key to object, for all collections. There are two kinds of
+objects in it:
+
+| Objects | How long they stay |
+|---|---|
+| Not in `pages.dat` yet, deletes included | They have to stay, because otherwise only the WAL would have them. Once they take 128 MiB, they are written. If the next 128 MiB are full before that is done, commits wait |
+| In `pages.dat` already | They can go at any time. The ones used least recently go first, once the cache has reached its limit |
+
+- A read looks in memory first. If the key is not there, it reads the object from `pages.dat` and puts
+  it in memory, unless a commit has changed that key meanwhile.
+- After the background thread has written an object, it stays in memory as one that can go.
+- Values over 256 KiB are not kept in memory, only where they are. They are streamed from the SSD.
+- When a partition is given away, its objects are dropped from memory too.
+- The limit is a setting for each disk. With 0, there is no cache and only the first kind is kept.
+
+Only the first kind exists today. Everything else comes from the SSD, or from the cache of the
+operating system. That one saves reading from the SSD, but the block still has to be fetched, checked
+and searched each time.
+
 ### What a disk saves
 
 Its files stay as they are: WAL, memory table, sorted tables and slots. Because the partition is the
@@ -239,7 +269,8 @@ Files get a new format version, and older stores cannot be opened.
 3. The table of partitions instead of ranges, and one partition key for each commit.
 4. Moving partitions, and then joint commits are removed.
 5. The crash tests for all of it, with a crash at every step of a move.
-6. Structs.
+6. The cache for objects that are already in `pages.dat`.
+7. Structs.
 
 Queries come later. A query over a whole collection can then ask all SSDs at the same time.
 
@@ -247,6 +278,8 @@ Queries come later. A query over a whole collection can then ask all SSDs at the
 
 - **How many partitions?** With 10 TB of data, each of 4,096 has about 2.4 GB, and copying that takes
   a few seconds. More partitions are smaller and move faster, but the table gets larger.
+- **How large is the cache by default?** To be measured, together with how much faster it makes reads
+  than the cache of the operating system alone.
 - **How long do writes wait during a move?** The simplest way is for the whole copy. If that is too
   long, only the changes since the start are copied while they wait.
 
@@ -1547,7 +1580,7 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 | Question | Needed before |
 |---|---|
 | Should every key also be kept on two SSDs of the same machine? That survives a dead SSD before replication exists, but takes twice the space | After step 6 |
-| Is an own cache for objects worth it? On Windows, 16 callers get about 180,000 to 240,000 objects per second out of the system's cache | After step 6 |
+| How large is the own cache for objects by default? It is part of the [plan](#memory). On Windows, 16 callers get about 180,000 to 240,000 objects per second out of the system's cache | When it is built |
 | Which memory allocator should the server use? On Windows, the tests with many threads ran about eight times faster with `mimalloc` than with the system's own | Step 9 |
 | How do programs log in to the server? | Step 9 |
 | Which HTTP library? It has to run on Tokio, for example `axum` | Step 9 |
