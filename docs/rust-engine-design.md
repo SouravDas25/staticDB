@@ -151,8 +151,12 @@ read instead.
 | `staticdb` | The API of today, later with structs |
 | `staticdb-store` | What `staticdb` does today with several stores |
 | `staticdb-disk` | `staticdb-engine` |
-| `staticdb-files` | `staticdb-disk`. Only the disk uses it |
+| `staticdb-files` | `staticdb-disk`: Log and Pages. Only the disk uses it |
+| `staticdb-bitmap` | The map of free slots, now in `slots.rs`. Finds, marks and frees numbers, and knows nothing about files. Only Pages uses it |
 | `staticdb-types` | Stays |
+
+The WAL and the manifest stay modules of the disk. Only the disk uses them, and they describe its own
+tables.
 
 ### Which disk
 
