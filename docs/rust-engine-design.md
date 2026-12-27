@@ -189,8 +189,10 @@ back before its old data is gone. Nothing moves while an SSD is missing.
 
 ### Memory
 
-Memory is the cache, and there is no second one next to it. The SSD is the only real store. **A read never gives anything that is not safely on
-the SSD yet.** A save therefore has a fixed order:
+Memory is the only cache for objects, and the SSD is the only real store. Next to the objects, only
+the indexes and filters of the tables are in memory, which say where to look on the SSD.
+
+**A read never gives anything that is not safely on the SSD yet.** A save therefore has a fixed order:
 
 1. The commit is written to the WAL and flushed. If that fails, nobody ever sees it.
 2. Its objects are put in memory, all at the same moment. From here on, reads find them.
