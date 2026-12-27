@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
-use crate::object::{CommitNo, Object};
+use crate::object::{CommitNo, Stored};
 use crate::shard::KeyHash;
 
 /// How many changes are added before readers get a turn.
@@ -30,8 +30,9 @@ pub(crate) struct Memtable {
 #[derive(Debug, Default)]
 struct Table {
     /// `None` means that the key was deleted.
-    changes: BTreeMap<Place, Option<Object>>,
+    changes: BTreeMap<Place, Option<Stored>>,
     memory: usize,
+    deletes: usize,
 }
 
 impl Memtable {
@@ -44,50 +45,55 @@ impl Memtable {
     pub fn add(
         &self,
         commit_no: CommitNo,
-        changes: impl IntoIterator<Item = (KeyHash, Box<str>, Option<Object>)>,
+        changes: impl IntoIterator<Item = (KeyHash, Box<str>, Option<Stored>)>,
     ) {
         let mut changes = changes.into_iter().peekable();
         while changes.peek().is_some() {
             let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
-            for (hash, key, object) in changes.by_ref().take(TURN) {
-                let size = object.as_ref().map_or(0, |object| {
-                    object.bytes.len() + object.data_type.as_str().len()
-                });
+            for (hash, key, stored) in changes.by_ref().take(TURN) {
+                let size = match &stored {
+                    None => 0,
+                    Some(Stored::Small(object)) => {
+                        object.bytes.len() + object.data_type.as_str().len()
+                    }
+                    Some(Stored::Large(pointer)) => pointer.data_type.as_str().len(),
+                };
                 table.memory += CHANGE_MEMORY + key.len() + size;
+                table.deletes += usize::from(stored.is_none());
                 let place = Place {
                     hash,
                     key,
                     commit_no: Reverse(commit_no),
                 };
-                table.changes.insert(place, object);
+                table.changes.insert(place, stored);
             }
         }
     }
 
     /// The newest change to this key that is not newer than `limit`. It is `None` if
     /// there is none, and `Some(None)` if the key was deleted.
-    pub fn get(&self, hash: KeyHash, key: &str, limit: CommitNo) -> Option<Option<Object>> {
+    pub fn get(&self, hash: KeyHash, key: &str, limit: CommitNo) -> Option<Option<Stored>> {
         let from = Place {
             hash,
             key: key.into(),
             commit_no: Reverse(limit),
         };
         let table = self.read();
-        let (place, object) = table.changes.range(from..).next()?;
-        (place.hash == hash && *place.key == *key).then(|| object.clone())
+        let (place, stored) = table.changes.range(from..).next()?;
+        (place.hash == hash && *place.key == *key).then(|| stored.clone())
     }
 
     /// Passes on the newest change to each key, in order.
     pub fn each_newest<E>(
         &self,
-        mut use_change: impl FnMut(&str, CommitNo, Option<&Object>) -> Result<(), E>,
+        mut use_change: impl FnMut(&str, CommitNo, Option<&Stored>) -> Result<(), E>,
     ) -> Result<(), E> {
         let table = self.read();
         let mut last: Option<&Place> = None;
-        for (place, object) in &table.changes {
+        for (place, stored) in &table.changes {
             // Older changes to a key come after its newest one.
             if last.is_none_or(|last| (last.hash, &last.key) != (place.hash, &place.key)) {
-                use_change(&place.key, place.commit_no.0, object.as_ref())?;
+                use_change(&place.key, place.commit_no.0, stored.as_ref())?;
             }
             last = Some(place);
         }
@@ -102,18 +108,23 @@ impl Memtable {
     pub fn memory(&self) -> usize {
         self.read().memory
     }
+
+    /// How many of the changes are deletes.
+    pub fn deletes(&self) -> usize {
+        self.read().deletes
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::DataType;
+    use crate::object::{DataType, Object};
 
-    fn object(text: &str) -> Option<Object> {
-        Some(Object {
+    fn object(text: &str) -> Option<Stored> {
+        Some(Stored::Small(Object {
             data_type: DataType::Block,
             bytes: text.as_bytes().into(),
-        })
+        }))
     }
 
     #[test]

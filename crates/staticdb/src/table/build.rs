@@ -5,22 +5,27 @@ use std::io;
 
 use super::filter::Filter;
 use super::index::Index;
-use super::{DELETE, Head, NO_START, ObjectHead, PUT, START_SIZE, Table, write_labels};
-use crate::disk::{WriteError, random};
-use crate::object::{CommitNo, DataType, Object};
-use crate::pages::{BLOCK, BLOCK_DATA, OwnerId, Pages, SLOT_BLOCKS, write_block};
-use crate::shard::{HashedKey, KeyHash};
+use super::{Entry, Head, Kind, NO_START, ObjectHead, START_SIZE, Table, write_labels};
+use crate::disk::WriteError;
+use crate::manifest::TableInfo;
+use crate::object::{CommitNo, DataType};
+use crate::pages::{BLOCK, BLOCK_DATA, OwnerId, PageFile, Pages, SLOT_BLOCKS, write_block};
+use crate::shard::{Bound, HashedKey, KeyHash};
 use crate::slots::Slots;
 
 /// How many slots are taken at once: 1 MiB. What is left over at the end is given back.
 const TAKEN_SLOTS: u32 = 16;
+/// With fewer slots left than this, only those that are needed right away are taken: 16 MiB.
+const PLENTY: u32 = 16 * TAKEN_SLOTS;
 /// How much is written at once.
 const WRITE_SIZE: usize = 4 * SLOT_BLOCKS as usize * BLOCK;
 
 /// Takes objects in order and writes them to free slots. The table exists only once it
-/// is finished. If it is dropped before that, its slots are free again.
+/// is finished and flushed. If it is dropped before that, its slots are free again.
 pub(crate) struct Builder<'a> {
     pages: &'a Pages,
+    /// Opened when there is something to write.
+    file: Option<PageFile>,
     owner: OwnerId,
     slots: Slots,
     /// How many blocks are written.
@@ -32,54 +37,75 @@ pub(crate) struct Builder<'a> {
     /// Its number.
     number: u32,
 
+    /// Objects save the distance from this commit.
     first_commit: CommitNo,
+    /// The lowest commit that was really added.
+    lowest_commit: CommitNo,
+    objects: u32,
+    deletes: u32,
     objects_size: u64,
     last_hash: Option<KeyHash>,
     index: Index,
     labels: Vec<DataType>,
     label_numbers: HashMap<DataType, usize>,
-    /// The hashes of all keys, for the filter.
-    keys: Vec<u64>,
+    /// The hashes of all keys, if there will be a filter.
+    keys: Option<Vec<u64>>,
     object_head: Vec<u8>,
 }
 
+/// A finished table that a power cut could still damage.
+pub(crate) struct Unflushed(Table);
+
+impl Unflushed {
+    /// Makes sure that these tables stay on the disk, with one flush for all of them.
+    pub fn flush(tables: Vec<Self>, pages: &Pages) -> Result<Vec<Table>, WriteError> {
+        if !tables.is_empty() {
+            pages.flush()?;
+        }
+        Ok(tables.into_iter().map(|Self(table)| table).collect())
+    }
+}
+
 impl<'a> Builder<'a> {
-    /// `first_commit` is the lowest commit number that will be added.
-    pub fn new(pages: &'a Pages, first_commit: CommitNo) -> io::Result<Self> {
-        Ok(Self {
+    /// No commit number that will be added is below `first_commit`.
+    pub fn new(pages: &'a Pages, first_commit: CommitNo, has_filter: bool) -> Self {
+        Self {
             pages,
-            owner: OwnerId(u64::from_le_bytes(random()?)),
+            file: None,
+            owner: pages.new_owner(),
             slots: pages.slots().none(),
             written: 0,
-            waiting: Vec::with_capacity(WRITE_SIZE),
+            waiting: Vec::new(),
             block: Vec::with_capacity(BLOCK_DATA),
             number: 0,
             first_commit,
+            lowest_commit: CommitNo(u64::MAX),
+            objects: 0,
+            deletes: 0,
             objects_size: 0,
             last_hash: None,
             index: Index::default(),
             labels: Vec::new(),
             label_numbers: HashMap::new(),
-            keys: Vec::new(),
+            keys: has_filter.then(Vec::new),
             object_head: Vec::new(),
-        })
+        }
     }
 
-    /// Adds the next object. `None` marks a deleted key. They have to come in order, and
-    /// each key only once.
+    /// Adds the next object. They have to come in order, and each key only once.
     pub fn add(
         &mut self,
         key: &HashedKey<'_>,
         commit_no: CommitNo,
-        object: Option<&Object>,
+        entry: Entry<'_>,
     ) -> io::Result<()> {
         self.start_object(key)?;
         let head = ObjectHead {
-            kind: if object.is_some() { PUT } else { DELETE },
-            data_type: object.map_or(0, |object| self.label_number(&object.data_type)),
+            kind: entry.kind,
+            data_type: self.label_number(entry.data_type),
             key_length: key.key.len(),
             commit_no,
-            value_length: object.map_or(0, |object| object.bytes.len()),
+            value_length: entry.bytes.len(),
         };
         let mut bytes = std::mem::take(&mut self.object_head);
         bytes.clear();
@@ -87,10 +113,25 @@ impl<'a> Builder<'a> {
         self.put(&bytes)?;
         self.object_head = bytes;
         self.put(key.key.as_bytes())?;
-        self.put(object.map_or(&[], |object| &object.bytes[..]))?;
+        self.put(entry.bytes)?;
         self.last_hash = Some(key.hash);
-        self.keys.push(key.whole);
+        self.lowest_commit = self.lowest_commit.min(commit_no);
+        self.objects += 1;
+        self.deletes += u32::from(entry.kind == Kind::Delete);
+        if let Some(keys) = &mut self.keys {
+            keys.push(key.whole);
+        }
         Ok(())
+    }
+
+    /// How many blocks the objects take so far.
+    pub const fn blocks(&self) -> u32 {
+        self.number
+    }
+
+    /// The hash of the last key that was added.
+    pub const fn last_hash(&self) -> Option<KeyHash> {
+        self.last_hash
     }
 
     /// Notes where the object starts, if it is the first one in its block.
@@ -151,21 +192,38 @@ impl<'a> Builder<'a> {
     }
 
     fn write_waiting(&mut self) -> io::Result<()> {
-        while self.slots.count() < self.number.div_ceil(SLOT_BLOCKS) {
-            self.slots.extend(self.pages.take(TAKEN_SLOTS)?);
+        let missing = (self.number.div_ceil(SLOT_BLOCKS)).saturating_sub(self.slots.count());
+        if missing > 0 {
+            // In a nearly full store, others may need the rest.
+            let has_enough = self.pages.room() >= PLENTY;
+            let count = if has_enough { TAKEN_SLOTS } else { 0 };
+            self.slots.extend(self.pages.take(missing.max(count))?);
         }
-        self.pages.write(&self.slots, self.written, &self.waiting)?;
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(self.pages.open_file()?),
+        };
+        file.write(&self.slots, self.written, &self.waiting)?;
         self.waiting.clear();
         self.written = self.number;
         Ok(())
     }
 
-    /// Writes the rest and flushes it, so a table that exists is always safely on disk.
-    pub fn finish(mut self) -> Result<Table, WriteError> {
-        self.write_rest().map_err(WriteError::Write)?;
-        self.pages.flush()?;
+    /// Writes the rest. There has to be at least one object.
+    pub fn finish(mut self) -> io::Result<Unflushed> {
+        self.write_rest()?;
         self.slots.truncate(self.number.div_ceil(SLOT_BLOCKS));
-        Ok(Table::new(self.owner, self.number, self.slots))
+        let info = TableInfo {
+            owner: self.owner,
+            blocks: self.number,
+            objects: self.objects,
+            deletes: self.deletes,
+            first_commit: self.lowest_commit,
+            level: 0,
+            start: Bound::START,
+            ranges: Vec::new(),
+        };
+        Ok(Unflushed(Table::new(&info, self.slots)))
     }
 
     fn write_rest(&mut self) -> io::Result<()> {
@@ -178,7 +236,7 @@ impl<'a> Builder<'a> {
             first_commit: self.first_commit,
             index: std::mem::take(&mut self.index),
             labels: std::mem::take(&mut self.labels),
-            filter: Filter::new(&self.keys),
+            filter: Filter::new(self.keys.as_deref().unwrap_or_default()),
         };
         let mut parts = Vec::new();
         head.index.write(&mut parts);

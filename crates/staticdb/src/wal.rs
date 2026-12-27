@@ -43,8 +43,9 @@ impl WalStart {
 
 /// What reading the WAL gives, in order.
 pub(crate) enum Replay {
-    /// Everything before this is in earlier files.
-    File(WalStart),
+    /// Everything before this is in earlier files. Also gives the size of the file before
+    /// this one, if that was read too.
+    File(WalStart, u64),
     Commit(Commit),
 }
 
@@ -91,11 +92,13 @@ impl Wal {
         let last_no = last_no.max(start.file_no);
         let mut recovery = Recovery::default();
         let mut group_no = start.group_no;
-        let mut last = None;
+        let mut last: Option<Log> = None;
         for file_no in start.file_no..=last_no {
             let start = WalStart { file_no, group_no };
             let id = id(file_no, store_no);
-            apply(Replay::File(start)).map_err(|problem| Error::damaged(&id.name, 0, problem))?;
+            let before = last.as_ref().map_or(0, Log::size);
+            apply(Replay::File(start, before))
+                .map_err(|problem| Error::damaged(&id.name, 0, problem))?;
             let is_last = file_no == last_no;
             let (log, ignored_bytes) = Log::open(&*disk, &id, group_no, is_last, |group| {
                 for commit in group.commits()? {
@@ -140,8 +143,12 @@ impl Wal {
         Ok(start)
     }
 
+    /// The size of the file that is written to.
+    pub const fn size(&self) -> u64 {
+        self.log.size()
+    }
+
     /// Whether [`Wal::save`] refuses everything until the store is opened again.
-    #[cfg(test)]
     pub const fn is_stopped(&self) -> bool {
         self.log.is_stopped()
     }

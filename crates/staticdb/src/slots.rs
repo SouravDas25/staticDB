@@ -2,7 +2,7 @@
 //!
 //! Taking slots gives a [`Slots`] value that cannot be copied, so a slot never has two
 //! owners. Dropping it makes the slots free again. That changes only memory: which slots
-//! are in use on disk is recorded in the manifest.
+//! are in use on disk is recorded in the manifest and the WAL.
 
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -12,6 +12,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(crate) struct SlotRange {
     pub first: u32,
     pub count: u32,
+}
+
+/// How many slots these are together, or `None` if there are far too many.
+pub(crate) fn count_slots(ranges: &[SlotRange]) -> Option<u32> {
+    let add = |sum: u32, range: &SlotRange| sum.checked_add(range.count);
+    ranges.iter().try_fold(0, add)
 }
 
 /// The slots of one page file.
@@ -26,6 +32,8 @@ struct Map {
     free: u32,
     /// All slots before this one are used.
     lowest: u32,
+    /// No slots are given out any more.
+    is_closed: bool,
 }
 
 impl SlotMap {
@@ -36,6 +44,7 @@ impl SlotMap {
             total,
             free: total,
             lowest: 0,
+            is_closed: false,
         })))
     }
 
@@ -44,11 +53,21 @@ impl SlotMap {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Gives out no more slots. After a failure, nobody knows which ones the disk says are
+    /// in use, so none may be written to again.
+    pub fn close(&self) {
+        self.map().is_closed = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.map().is_closed
+    }
+
     /// Takes free slots, or gives `None` if there are too few. It prefers the first row
     /// that is long enough, and otherwise takes the first ones, wherever they are.
     pub fn take(&self, count: u32) -> Option<Slots> {
         let mut map = self.map();
-        if map.free < count {
+        if map.free < count || map.is_closed {
             return None;
         }
         map.lowest = map.find(map.lowest, false);
@@ -100,11 +119,30 @@ impl SlotMap {
         }
     }
 
+    /// How many slots there are, and how many of them are in use.
+    pub fn usage(&self) -> (u32, u32) {
+        let map = self.map();
+        (map.total, map.total - map.free)
+    }
+
+    /// Removes the slots from this number on, if all of them are free.
+    pub fn shrink(&self, total: u32) -> bool {
+        let mut map = self.map();
+        // Once it is closed, the disk may say that a slot is in use although it is free here.
+        if map.is_closed || total >= map.total || map.find(total, true) < map.total {
+            return false;
+        }
+        map.free -= map.total - total;
+        map.total = total;
+        map.used.truncate(total.div_ceil(64) as usize);
+        map.lowest = map.lowest.min(total);
+        true
+    }
+
     pub fn total(&self) -> u32 {
         self.map().total
     }
 
-    #[cfg(test)]
     pub fn free(&self) -> u32 {
         self.map().free
     }
@@ -186,6 +224,11 @@ impl Slots {
         self.ranges.iter().map(|range| range.count).sum()
     }
 
+    /// Whether they are slots of this page file.
+    pub fn are_from(&self, map: &SlotMap) -> bool {
+        Arc::ptr_eq(&self.map.0, &map.0)
+    }
+
     /// Adds more slots at the end.
     pub fn extend(&mut self, mut more: Self) {
         for range in mem::take(&mut more.ranges) {
@@ -259,6 +302,18 @@ mod tests {
         assert!(map.take(1).is_none());
         map.grow(201);
         assert_eq!(map.take(1).unwrap().ranges(), [range(200, 1)]);
+    }
+
+    #[test]
+    fn a_closed_map_stays_as_it_is() {
+        let map = SlotMap::new(10);
+        let slots = map.take(3).unwrap();
+        map.close();
+        assert!(map.take(1).is_none());
+        // These were given back, but the disk may still say that they are in use.
+        drop(slots);
+        assert!(!map.shrink(5));
+        assert_eq!(map.usage(), (10, 0));
     }
 
     #[test]

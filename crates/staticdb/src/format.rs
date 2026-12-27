@@ -5,8 +5,10 @@
 
 use std::ops::Range;
 
-use crate::object::{Changes, CommitNo, DataType, Object};
+use crate::object::{Change, Changes, CommitNo, DataType, Object, Pointer, Stored};
+use crate::pages::OwnerId;
 use crate::shard::ShardId;
+use crate::slots::SlotRange;
 
 pub(crate) const MAX_KEY: usize = u16::MAX as usize;
 pub(crate) const MAX_LABEL: usize = u8::MAX as usize;
@@ -19,6 +21,9 @@ pub(crate) const HEADER: usize = 40;
 pub(crate) const GROUP_HEAD: usize = 24;
 pub(crate) const ENTRY_HEAD: usize = 24;
 pub(crate) const CHANGE_HEAD: usize = 8;
+/// The owner number and size of a large value, in front of its slot ranges.
+pub(crate) const POINTER_HEAD: usize = 16;
+pub(crate) const RANGE: usize = 8;
 pub(crate) const STORE_FILE: usize = HEADER + 36;
 
 const SIGNATURE: [u8; 8] = [0x89, b'S', b'D', b'B', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -26,6 +31,7 @@ const VERSION: u16 = 1;
 const ENTRY_CHANGES: u8 = 1;
 const PUT: u8 = 1;
 const DELETE: u8 = 2;
+const PUT_LARGE: u8 = 3;
 
 /// What is wrong with the bytes.
 pub(crate) type Problem = &'static str;
@@ -167,22 +173,27 @@ pub(crate) fn write_commits<'a>(
         out.extend_from_slice(&commit_no.0.to_le_bytes());
         out.extend_from_slice(&[ENTRY_CHANGES, 0, 0, 0]);
         out.extend_from_slice(&length(changes.size()));
-        for (key, object) in changes.iter() {
-            write_change(out, key, object);
+        for (key, change) in changes.iter() {
+            write_change(out, key, change);
         }
     }
 }
 
-fn write_change(out: &mut Vec<u8>, key: &str, object: Option<&Object>) {
-    let (kind, label, value) = match object {
-        None => (DELETE, "", &[][..]),
-        Some(object) => {
-            let label = match &object.data_type {
-                DataType::Block => "",
-                label @ DataType::Label(_) => label.as_str(),
-            };
-            (PUT, label, &object.bytes[..])
+fn write_change(out: &mut Vec<u8>, key: &str, change: &Change) {
+    let mut place = Vec::new();
+    let (kind, data_type, value) = match change {
+        Change::Delete => (DELETE, &DataType::Block, &[][..]),
+        Change::Set(object) => (PUT, &object.data_type, &object.bytes[..]),
+        Change::SetLarge(data_type, large) => {
+            place.extend_from_slice(&large.owner().0.to_le_bytes());
+            place.extend_from_slice(&large.size().to_le_bytes());
+            write_ranges(&mut place, large.ranges());
+            (PUT_LARGE, data_type, &place[..])
         }
+    };
+    let label = match data_type {
+        DataType::Block => "",
+        label @ DataType::Label(_) => label.as_str(),
     };
     out.push(kind);
     out.push(u8::try_from(label.len()).expect("labels are checked when they are made"));
@@ -192,6 +203,13 @@ fn write_change(out: &mut Vec<u8>, key: &str, object: Option<&Object>) {
     out.extend_from_slice(key.as_bytes());
     out.extend_from_slice(label.as_bytes());
     out.extend_from_slice(value);
+}
+
+pub(crate) fn write_ranges(out: &mut Vec<u8>, ranges: &[SlotRange]) {
+    for range in ranges {
+        out.extend_from_slice(&range.first.to_le_bytes());
+        out.extend_from_slice(&range.count.to_le_bytes());
+    }
 }
 
 fn length(length: usize) -> [u8; 4] {
@@ -258,7 +276,7 @@ pub(crate) struct Commit {
     pub shard: ShardId,
     pub number: CommitNo,
     /// `None` deletes the key.
-    pub changes: Vec<(String, Option<Object>)>,
+    pub changes: Vec<(String, Option<Stored>, Vec<SlotRange>)>,
 }
 
 fn read_entry(input: &mut Input<'_>) -> Result<Commit, Problem> {
@@ -281,7 +299,8 @@ fn read_entry(input: &mut Input<'_>) -> Result<Commit, Problem> {
     })
 }
 
-fn read_change(input: &mut Input<'_>) -> Result<(String, Option<Object>), Problem> {
+/// Gives the key, what is saved for it, and the slots of a large value.
+fn read_change(input: &mut Input<'_>) -> Result<(String, Option<Stored>, Vec<SlotRange>), Problem> {
     const SHORT: Problem = "a change is cut off";
     let [kind, label_length] = input.array().ok_or(SHORT)?;
     let key_length = u16::from_le_bytes(input.array().ok_or(SHORT)?);
@@ -294,25 +313,35 @@ fn read_change(input: &mut Input<'_>) -> Result<(String, Option<Object>), Proble
     if key.is_empty() {
         return Err("a key is empty");
     }
-    let object = match kind {
-        PUT => {
-            let data_type = if label.is_empty() {
-                DataType::Block
-            } else {
-                str::from_utf8(label)
-                    .ok()
-                    .and_then(|label| DataType::label(label).ok())
-                    .ok_or("a data type is not printable ASCII")?
-            };
-            Some(Object {
-                data_type,
-                bytes: value.into(),
-            })
-        }
+    let data_type = if label.is_empty() {
+        DataType::Block
+    } else {
+        str::from_utf8(label)
+            .ok()
+            .and_then(|label| DataType::label(label).ok())
+            .ok_or("a data type is not printable ASCII")?
+    };
+    let mut ranges = Vec::new();
+    let stored = match kind {
+        PUT => Some(Stored::Small(Object {
+            data_type,
+            bytes: value.into(),
+        })),
         DELETE if label.is_empty() && value.is_empty() => None,
+        PUT_LARGE => {
+            let mut input = Input(value);
+            let owner = OwnerId(input.u64().ok_or(SHORT)?);
+            let size = input.u64().ok_or(SHORT)?;
+            ranges = input.ranges()?;
+            Some(Stored::Large(Pointer {
+                data_type,
+                owner,
+                size,
+            }))
+        }
         _ => return Err("a change is of an unknown kind"),
     };
-    Ok((key.to_owned(), object))
+    Ok((key.to_owned(), stored, ranges))
 }
 
 /// Writes a number in as few bytes as it needs: 7 bits in each, lowest first, and the
@@ -348,6 +377,19 @@ impl<'a> Input<'a> {
         self.array().map(u64::from_le_bytes)
     }
 
+    /// All the rest, as slot ranges.
+    pub fn ranges(&mut self) -> Result<Vec<SlotRange>, Problem> {
+        let mut ranges = Vec::with_capacity(self.0.len() / RANGE);
+        while !self.0.is_empty() {
+            let mut number = || self.u32().ok_or("a slot range is cut off");
+            ranges.push(SlotRange {
+                first: number()?,
+                count: number()?,
+            });
+        }
+        Ok(ranges)
+    }
+
     /// A number from [`write_short`].
     pub fn short(&mut self) -> Option<u64> {
         let mut number = 0;
@@ -369,6 +411,8 @@ impl<'a> Input<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::large::{Large, LargeInfo};
+    use crate::object::{Upload, Uploaded};
 
     const MARKER: Marker = *b"\xFFmarker!";
 
@@ -379,6 +423,44 @@ mod tests {
         changes.set("photo", *b"\x89PNG", png).unwrap();
         changes.delete("schlüssel").unwrap();
         changes
+    }
+
+    #[test]
+    fn large_values_are_saved_as_their_place() {
+        let map = crate::slots::SlotMap::new(10);
+        let ranges = [
+            SlotRange { first: 2, count: 3 },
+            SlotRange { first: 9, count: 1 },
+        ];
+        let info = LargeInfo {
+            owner: OwnerId(77),
+            size: 200_000,
+            ranges: ranges.to_vec(),
+        };
+        let large = Large::new(&info, map.claim(&ranges).unwrap());
+        let mut changes = Changes::new();
+        let text = DataType::label("text").unwrap();
+        let upload = Upload(Uploaded::Large(large.into()));
+        changes.set_uploaded("ab", upload, text.clone()).unwrap();
+        let mut out = Vec::new();
+        write_commit_group(&mut out, 7, [(ShardId(1), CommitNo(9), &changes)]);
+        // The change follows the heads of the group and the entry.
+        assert_eq!(out.len(), 48 + 8 + 2 + 4 + 32);
+        assert_eq!(out[48..56], [3, 4, 2, 0, 32, 0, 0, 0]);
+        assert_eq!(&out[56..62], b"abtext");
+        assert_eq!(out[62..70], 77_u64.to_le_bytes());
+        assert_eq!(out[70..78], 200_000_u64.to_le_bytes());
+        let numbers = [2_u32, 3, 9, 1].map(u32::to_le_bytes).concat();
+        assert_eq!(out[78..], numbers);
+
+        let commits = Group::read(&out, MARKER).unwrap().commits().unwrap();
+        let expected = Stored::Large(Pointer {
+            data_type: text,
+            owner: OwnerId(77),
+            size: 200_000,
+        });
+        let change = ("ab".to_owned(), Some(expected), ranges.to_vec());
+        assert_eq!(commits[0].changes, [change]);
     }
 
     fn write_commit_group<'a>(
@@ -453,7 +535,7 @@ mod tests {
         assert_eq!((read[0].shard, read[0].number), (ShardId(1), CommitNo(5)));
         let expected: Vec<_> = changes
             .iter()
-            .map(|(key, object)| (key.to_owned(), object.cloned()))
+            .map(|(key, change)| (key.to_owned(), change.stored(), Vec::new()))
             .collect();
         assert_eq!(read[0].changes, expected);
         assert!(read[1].changes.is_empty());

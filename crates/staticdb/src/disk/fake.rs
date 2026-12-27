@@ -71,6 +71,8 @@ struct State {
     fault: Fault,
     /// Files cannot be made longer with `set_size`, as on a full disk.
     is_full: bool,
+    /// How much fits on the disk.
+    capacity: usize,
     steps: u64,
     flushes: u64,
     power_off: bool,
@@ -175,6 +177,7 @@ impl FakeDisk {
             files: Vec::new(),
             fault: Fault::None,
             is_full: false,
+            capacity: usize::MAX / 2,
             steps: 0,
             flushes: 0,
             power_off: false,
@@ -201,6 +204,16 @@ impl FakeDisk {
         self.state().is_full = is_full;
     }
 
+    /// Lets this many bytes fit on the disk.
+    pub fn set_capacity(&self, bytes: usize) {
+        self.state().capacity = bytes;
+    }
+
+    /// How many bytes all files have together.
+    pub fn used(&self) -> usize {
+        self.state().used()
+    }
+
     pub fn steps(&self) -> u64 {
         self.state().steps
     }
@@ -225,6 +238,7 @@ impl FakeDisk {
             files: state.files.clone(),
             fault: Fault::None,
             is_full: false,
+            capacity: state.capacity,
             steps: 0,
             flushes: 0,
             power_off: false,
@@ -265,10 +279,12 @@ impl FakeDisk {
             files,
             fault: Fault::None,
             is_full: false,
+            capacity: state.capacity,
             steps: 0,
             flushes: 0,
             power_off: false,
-            random,
+            // Never the same numbers again, even if the seed is.
+            random: Random(random.next() ^ state.random.clone().next()),
         })
     }
 
@@ -298,6 +314,22 @@ impl FakeDisk {
 }
 
 impl State {
+    fn used(&self) -> usize {
+        self.names
+            .values()
+            .map(|&file| self.files[file].now.size)
+            .sum()
+    }
+
+    /// Fails if this file cannot get this size, because the disk is full.
+    fn check_room(&self, file: usize, size: usize) -> io::Result<()> {
+        let grows_by = size.saturating_sub(self.files[file].now.size);
+        if grows_by > 0 && self.used() + grows_by > self.capacity {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    }
+
     fn step(&mut self) -> Step {
         if self.power_off {
             return Step::Fail;
@@ -478,6 +510,21 @@ impl Disk for FakeDisk {
     fn lock(&self, _: &str) -> io::Result<Option<Lock>> {
         Ok(Some(Box::new(())))
     }
+
+    fn free_space(&self) -> io::Result<u64> {
+        let state = self.state();
+        Ok(state.capacity.saturating_sub(state.used()) as u64)
+    }
+
+    fn total_space(&self) -> io::Result<u64> {
+        Ok(self.state().capacity as u64)
+    }
+
+    fn fill_random(&self, bytes: &mut [u8]) -> io::Result<()> {
+        let mut state = self.state();
+        bytes.fill_with(|| state.random.next().to_le_bytes()[0]);
+        Ok(())
+    }
 }
 
 struct FakeFile {
@@ -494,6 +541,8 @@ impl DiskFile for FakeFile {
 
     fn write_at(&self, bytes: &[u8], position: u64) -> io::Result<usize> {
         let mut state = self.disk.state();
+        let end = usize::try_from(position).unwrap() + bytes.len();
+        state.check_room(self.file, end)?;
         let step = state.step();
         if state.power_off && matches!(step, Step::Fail) {
             return Err(io::Error::other("the test disk has no power"));
@@ -523,6 +572,7 @@ impl DiskFile for FakeFile {
         if state.is_full && size > state.files[self.file].now.size {
             return Err(io::ErrorKind::StorageFull.into());
         }
+        state.check_room(self.file, size)?;
         let step = state.step();
         if matches!(step, Step::Work | Step::Interrupt) {
             state.files[self.file].change(Change::Size(size));

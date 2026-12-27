@@ -1,9 +1,10 @@
 # StaticDB
 A key-value store for any kind of data.
 
-**StaticDB is being rewritten in Rust.** The engine saves and reads data safely, and the data
-can be larger than memory. Space from replaced and deleted data is not reused yet, and there is
-no shell or server.
+**StaticDB is being rewritten in Rust.** The engine for one SSD is complete: commits survive
+crashes, data can be larger than memory, large values are streamed in and out, space from
+replaced and deleted data is reused, and a size limit is never passed. There is no shell or server
+yet.
 See the [design and plan](./docs/rust-engine-design.md).
 
 - `crates/`: the new Rust workspace.

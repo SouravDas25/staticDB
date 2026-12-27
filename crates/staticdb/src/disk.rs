@@ -31,6 +31,13 @@ pub(crate) trait Disk: Send + Sync + 'static {
     fn flush_names(&self, folder: &str) -> io::Result<()>;
     /// Locks the store, or gives `None` if it is locked already.
     fn lock(&self, name: &str) -> io::Result<Option<Lock>>;
+    /// How many bytes this program could still write to the disk.
+    fn free_space(&self) -> io::Result<u64>;
+    /// The size of the disk, whoever uses it.
+    fn total_space(&self) -> io::Result<u64>;
+    /// Fills this with random bytes. They are different every time, but tests can repeat
+    /// them.
+    fn fill_random(&self, bytes: &mut [u8]) -> io::Result<()>;
 }
 
 pub(crate) trait DiskFile: Send {
@@ -39,6 +46,7 @@ pub(crate) trait DiskFile: Send {
     /// May write less than asked for.
     fn write_at(&self, bytes: &[u8], position: u64) -> io::Result<usize>;
     fn size(&self) -> io::Result<u64>;
+    /// If the file gets longer, the space is reserved right away.
     fn set_size(&self, size: u64) -> io::Result<()>;
     /// Makes everything written so far survive a power cut.
     fn flush(&self) -> io::Result<()>;
@@ -115,10 +123,9 @@ pub(crate) fn create_complete(
     Ok(file)
 }
 
-/// Random bytes from the operating system.
-pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub(crate) fn random<const N: usize>(disk: &dyn Disk) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
-    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    disk.fill_random(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -220,6 +227,18 @@ impl Disk for RealDisk {
             Err(TryLockError::Error(error)) => name_file(&path, Err(error)),
         }
     }
+
+    fn free_space(&self) -> io::Result<u64> {
+        name_file(&self.folder, fs4::available_space(&self.folder))
+    }
+
+    fn total_space(&self) -> io::Result<u64> {
+        name_file(&self.folder, fs4::total_space(&self.folder))
+    }
+
+    fn fill_random(&self, bytes: &mut [u8]) -> io::Result<()> {
+        getrandom::fill(bytes).map_err(|error| io::Error::other(error.to_string()))
+    }
 }
 
 impl DiskFile for File {
@@ -248,6 +267,14 @@ impl DiskFile for File {
     }
 
     fn set_size(&self, size: u64) -> io::Result<()> {
+        // Linux and others only note the new length, and the disk could be full later.
+        #[cfg(unix)]
+        if size > self.metadata()?.len() {
+            match fs4::FileExt::allocate(self, size) {
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+                result => return result,
+            }
+        }
         self.set_len(size)
     }
 

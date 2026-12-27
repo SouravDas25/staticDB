@@ -1,4 +1,4 @@
-//! Measures the engine on a real disk. It takes about 40 seconds and 1.5 GB.
+//! Measures the engine on a real disk. It takes about a minute and 4 GB.
 //!
 //! ```text
 //! cargo run --release --example speed -- <new folder>
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use staticdb::{Changes, DataType, Error, Store};
+use tokio::io::AsyncReadExt;
 
 const RUN: Duration = Duration::from_secs(2);
 /// How many objects are read back at random.
@@ -111,6 +112,8 @@ async fn measure(folder: &str) -> Result<(), Error> {
         println!("{callers:>7}  {:>25.0}  {:>15.0}", rates[0], rates[1]);
     }
 
+    measure_large_values(&store).await?;
+
     Arc::into_inner(store)
         .expect("every task has finished")
         .close()
@@ -123,6 +126,47 @@ async fn measure(folder: &str) -> Result<(), Error> {
         start.elapsed().as_secs_f64()
     );
     store.close().await;
+    Ok(())
+}
+
+/// Uploads and downloads values that have slots of their own.
+async fn measure_large_values(store: &Arc<Store>) -> Result<(), Error> {
+    println!("\ncallers  size of each value  uploads/s  downloads/s");
+    for (callers, size, each) in [(1, 1 << 30, 1), (1, 300_000, 200), (16, 300_000, 100)] {
+        let mut rates = [0.0; 2];
+        for (rate, is_upload) in rates.iter_mut().zip([true, false]) {
+            let start = Instant::now();
+            let number = AtomicU64::new(0);
+            let count = run(callers, || {
+                let store = Arc::clone(store);
+                let caller = number.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    for value in 0..each {
+                        let key = format!("large {size} {caller} {value}");
+                        if is_upload {
+                            let input = tokio::io::repeat(7).take(size);
+                            let value = store.upload(input, Some(size)).await?;
+                            let mut changes = Changes::new();
+                            changes.set_uploaded(&key, value, DataType::Block)?;
+                            store.commit(changes).await?;
+                        } else {
+                            let stream = store.get_stream(&key).await?;
+                            let mut stream = stream.expect("it was just uploaded");
+                            let mut sink = tokio::io::sink();
+                            let copied = tokio::io::copy(&mut stream, &mut sink).await;
+                            assert_eq!(copied.expect("the disk works"), size);
+                        }
+                    }
+                    Ok(each)
+                }
+            });
+            *rate = per_second(count.await?, start.elapsed());
+        }
+        println!(
+            "{callers:>7}  {size:>18}  {:>9.1}  {:>11.1}",
+            rates[0], rates[1]
+        );
+    }
     Ok(())
 }
 

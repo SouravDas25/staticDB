@@ -6,6 +6,7 @@
 use std::hash::Hasher;
 
 use siphasher::sip::SipHasher24;
+use siphasher::sip128;
 
 /// The number of a shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,10 @@ pub(crate) const ONLY_SHARD: ShardId = ShardId(1);
 /// The hash of a key. Shards are ranges of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct KeyHash(pub u64);
+
+/// Stands for one key. With 128 bits and a secret, no two keys ever have the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct KeyId(pub u128);
 
 /// Hashes keys with the database's own secret, so that nobody can choose keys that
 /// all land on one shard.
@@ -48,6 +53,12 @@ impl KeyHasher {
         }
     }
 
+    /// The id of the whole key.
+    pub fn id(&self, key: &str) -> KeyId {
+        let hasher = sip128::SipHasher24::new_with_key(&self.secret);
+        KeyId(hasher.hash(key.as_bytes()).into())
+    }
+
     fn hash_text(&self, text: &str) -> u64 {
         let mut hasher = SipHasher24::new_with_key(&self.secret);
         hasher.write(text.as_bytes());
@@ -64,6 +75,27 @@ pub(crate) struct HashedKey<'a> {
     pub hash: KeyHash,
     /// The hash of the whole key, for filters.
     pub whole: u64,
+}
+
+/// A point in the sort order: just before this key, or before all keys with this hash if
+/// there is no key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Bound {
+    pub hash: KeyHash,
+    pub key: Option<Box<str>>,
+}
+
+impl Bound {
+    /// Before every key.
+    pub const START: Self = Self {
+        hash: KeyHash(0),
+        key: None,
+    };
+
+    /// Whether this key comes after the bound.
+    pub fn is_before(&self, hash: KeyHash, key: &str) -> bool {
+        (self.hash, self.key.as_deref()) <= (hash, Some(key))
+    }
 }
 
 /// The part of a key that decides its shard: the text in the first pair of braces,
@@ -96,6 +128,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bounds_are_between_keys() {
+        let bound = |hash, key: Option<&str>| Bound {
+            hash: KeyHash(hash),
+            key: key.map(Into::into),
+        };
+        let sorted = [
+            Bound::START,
+            bound(5, None),
+            bound(5, Some("a")),
+            bound(5, Some("b")),
+            bound(6, None),
+        ];
+        assert!(sorted.is_sorted());
+        for (key, after) in [((4, "z"), 1), ((5, "a"), 3), ((5, "aa"), 3), ((6, "a"), 5)] {
+            let is_before = |bound: &&Bound| bound.is_before(KeyHash(key.0), key.1);
+            assert_eq!(sorted.iter().take_while(is_before).count(), after);
+            assert_eq!(sorted.iter().filter(is_before).count(), after);
+        }
+    }
+
     /// The hash is part of the format, so it must never change. The expected values
     /// come from the official SipHash-2-4 test vectors.
     #[test]
@@ -111,5 +164,13 @@ mod tests {
         assert_ne!(key.whole, hasher.with_hashes("{user1}b").whole);
         let key = hasher.with_hashes("user1");
         assert_eq!(key.hash, KeyHash(key.whole));
+
+        // The same for the longer version.
+        let expected = [
+            0xa3, 0x81, 0x7f, 0x04, 0xba, 0x25, 0xa8, 0xe6, 0x6d, 0xf6, 0x72, 0x14, 0xc7, 0x55,
+            0x02, 0x93,
+        ];
+        assert_eq!(hasher.id("").0.to_le_bytes(), expected);
+        assert_ne!(hasher.id("{user1}a"), hasher.id("{user1}b"));
     }
 }

@@ -13,9 +13,11 @@ workspace = true
 
 [dependencies]
 crc32fast = "1.5.6"
+fs4 = "1.1.1"
 getrandom = "0.4.4"
 siphasher = "1.0.6"
 tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }
+mimalloc = "3.7.3"
+tokio = { version = "1.55.0", features = ["io-util", "macros", "rt-multi-thread", "time"] }
