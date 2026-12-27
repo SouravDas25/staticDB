@@ -1,7 +1,7 @@
 # StaticDB in Rust: design
 
-Status: steps 1 (setup) and 2 (WAL and memory table) are done. Everything else here is
-proposed. Written 2026-12-26.
+Status: steps 1 to 3 are done: setup, the WAL with memory tables, and sorted tables on disk.
+Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
 
 ## Goal
 
@@ -49,6 +49,7 @@ Not in the first version:
 | Sorted table | Keys and values in order, stored in slots, never changed once written |
 | Large value | A value over 256 KiB, stored in its own slots |
 | Data type | What a value is. Every value has one: `block` for plain bytes, or a label such as `application/json` or `image/png` |
+| Memory table | The newest changes, sorted in memory. When it is full, it is saved as a sorted table |
 | Manifest | The list of a store's sorted tables, shards and slots in use |
 
 ## Overview
@@ -107,8 +108,7 @@ folders on the same SSD work but gain nothing.
 E:\staticdb\
 ├── STORE              which database and store this is
 ├── LOCK               stops a second program from opening the store
-├── CURRENT            name of the manifest in use
-├── MANIFEST-000007
+├── MANIFEST           which sorted tables exist, and where reading the WAL starts
 ├── wal\000012.wal     recent changes
 └── pages.dat          all data, in 64 KiB slots
 ```
@@ -232,8 +232,9 @@ waste nearly all of the space.
 
 1. The first run of free slots that is long enough for all of the data.
 2. If there is none, the first free slots, wherever they are.
-3. Only when there are too few free slots does the file grow, by 1 GiB at a time. It stops
-   where the limit leaves just enough room for the WAL and manifest.
+3. Only when there are too few free slots does the file grow. It starts with 64 MiB, then
+   doubles, and from 1 GiB on it grows by 1 GiB at a time. It stops where the limit leaves just
+   enough room for the WAL and manifest.
 
 Taking the lowest slots first keeps the end of the file free. When the last 1 GiB is
 completely free, it is cut off and returned to the SSD.
@@ -356,18 +357,28 @@ writes, compaction waiting, WAL flush time, and the number and size of shards.
 
 The next group is not written until the flush has finished. Recovery relies on this.
 
-**Memory table to sorted table.** When the memory table reaches 64 MiB, a new one and a
-new WAL file are started, and the full one is written to free slots as a sorted table. The
-new WAL file is only created after the old one's last flush has finished. The manifest then
-records the new table and, for each shard, the last commit number it contains. A WAL file is
-deleted once everything in it is in sorted tables.
+**Memory table to sorted table.** A memory table is full when it takes 128 MiB of memory. A new
+one and a new WAL file are then started, and the full one is saved like this:
+
+1. It is written to free slots as a sorted table, and the page file is flushed.
+2. The manifest records the new table, the last commit number in it, and that reading the WAL
+   now starts with the next file. That is one change with one flush.
+3. Reads switch from the memory table to the sorted table.
+4. The WAL file is deleted.
+
+Each memory table has a WAL file of its own, so a file never holds anything that is still
+needed when its table is saved. Commits carry on meanwhile. If the next memory table is full
+before the save has finished, commits wait for it. If saving fails, for example because the SSD
+is full, nothing is lost: the table stays in memory, commits are refused once there is no more
+room, and the next one tries again.
 
 **Read.** Look in the memory tables, then in the sorted tables from newest to oldest.
 Filters skip most tables that do not hold the key.
 
 Each read uses a snapshot: the tables in use and the shard's last finished commit when the
 read started. Newer changes are ignored, so a read never sees half a commit, and it never
-waits for a flush.
+waits for a flush. A read holds on to its tables until it ends, so a sorted table needs only the
+newest change to each key.
 
 **Memory for finding objects.** With many small objects, this matters more than disk space:
 
@@ -379,9 +390,11 @@ waits for a flush.
 - Indexes and filters stay in memory up to a limit, 512 MiB per store by default. Beyond that,
   the parts used least are dropped and read from the SSD again when needed.
 
-An estimate for 1 billion objects with 20-byte keys and 100-byte values is 132 GB on disk and
-0.4 GB of memory. The first version has no cache of its own for objects, because the operating
-system already keeps recently read blocks in memory.
+In a test, 50 million objects with 20-byte keys and 100-byte values took 127 bytes each on disk.
+The program never used more than 240 MB of memory while it wrote them, at about 760,000 objects
+per second. For 1 billion objects that means about 127 GB on disk, and an estimated 0.4 GB of
+memory for indexes and filters. The first version has no cache of its own for objects, because
+the operating system already keeps recently read blocks in memory.
 
 **Large values.** A value over 256 KiB is stored in its own slots, and the sorted tables hold
 only a pointer to it. At that size at most 20% of the space is wasted in the last slot. The
@@ -405,7 +418,7 @@ deliberate edits.
 
 ### File header
 
-Every file except `LOCK` and `CURRENT` starts with these 40 bytes:
+Every file except `LOCK` starts with these 40 bytes:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -414,7 +427,7 @@ Every file except `LOCK` and `CURRENT` starts with these 40 bytes:
 | 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
-| 16 | 8 | File number, `0` for `STORE` and `pages.dat` |
+| 16 | 8 | Number of the WAL file, `0` for the others |
 | 24 | 8 | Marker: random for each WAL and manifest file, `0` for the others |
 | 32 | 4 | Store number |
 | 36 | 4 | Checksum of the 36 bytes before it |
@@ -423,8 +436,8 @@ A file with an unknown version or flag, or the wrong number for its name or stor
 is refused. A file starting with the old `staticDB V1.0` signature gets a clear "old
 format" error. New files are written under a temporary name, flushed and then renamed.
 
-File numbers and owner numbers are never used twice, even after a crash. The manifest
-reserves them in batches ahead of use.
+Owner numbers are random 64-bit numbers. None is ever used twice in practice, also after a
+crash, and nothing has to be saved to make sure of it.
 
 ### Store file
 
@@ -436,9 +449,9 @@ After the header, `STORE` holds:
 | 16 | 16 | Hash secret, random |
 | 32 | 4 | Checksum of the 32 bytes before it |
 
-The numbered list of all stores is added in step 6. A new store writes its first WAL file
-before `STORE`. A store that has a `STORE` file is therefore complete, and one without it
-starts over, unless its WAL already holds commits. That is damage.
+The numbered list of all stores is added in step 6. A new store writes `STORE` after its other
+files. A store that has a `STORE` file is therefore complete, and one without it starts over,
+unless its WAL shows that there were commits. That is damage.
 
 ### WAL
 
@@ -511,32 +524,90 @@ directly, a later version could also resume a broken download from the middle.
 
 ### Sorted table
 
-- Objects sorted by hash, then key, then newest commit first, packed into 4 KiB blocks. An
-  object that does not fit in one block continues into the next ones. Each one holds its data
-  type next to the value or slot list, so the type is known before a large value is read.
-- A small object takes about 9 bytes on top of its key and value. The lengths use as few bytes
-  as they need, and a commit number is saved as the distance from the shard's lowest one in that
-  table.
-- Each different data type is saved once per table. The objects refer to it by a small number,
-  and `0` means `block`.
-- An index of the blocks, a filter for all keys (not on the deepest level), a smaller filter for
-  keys with large values (on every level), and a footer that locates them.
-- Tables are about 64 MiB. The footer has room to mark compressed data later.
+A table is a row of blocks: first the objects, then the index, data types and filter together,
+and then one block for the footer.
 
-The exact bytes are settled in step 3.
+**Objects** are sorted by hash, then key. Each key is there once. They form one long row of
+bytes, which is cut into blocks, so an object can continue into the next block. Each of these
+blocks starts with 2 bytes: where in the block the first new object starts, counted from byte 2,
+or `65535` if none does. For each object:
+
+| Field | Size |
+|---|---|
+| Kind in the lowest 2 bits, `1` Put, `2` Delete, `3` kept for large values. Above it the number of the data type | 1 byte, or more from the 32nd data type of the table on |
+| Key length | 1 to 3 bytes |
+| Commit number, as the distance from the lowest one in the table | 1 byte or more |
+| Value length, only for Put | 1 byte or more |
+| Key, then value | |
+
+These numbers use 7 bits of each byte, lowest first. The top bit is set in all but the last
+byte. A small object costs 4 to 8 bytes on top of its key and value.
+
+**The index** has one entry for each block in which an object starts:
+
+| Field | Size |
+|---|---|
+| Number of blocks skipped since the last entry, times 2, plus 1 if a key follows | 1 byte or more |
+| Hash of the first object that starts in the block | 8 bytes |
+| Its key length and key, only if the object before it has the same hash | |
+
+In front is the number of entries, in 1 byte or more. The search gives exactly one block, so a
+small object needs one 4 KiB read, or two if it continues into the next block.
+
+**Data types** are saved once for each table, each as its length in 1 byte and its text. Objects
+refer to them by number, starting at 1. `0` means `block`.
+
+**The filter** is a Bloom filter with 10 bits for each key and 7 probes. It rules out more than
+99% of the keys that are not in the table. An empty one means that there is no filter, as planned
+for the deepest level. It uses the hash of the whole key, because all keys of a group have the
+same place in the sort order.
+
+**The footer:**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | Flags, `0` for now, kept for compression |
+| 4 | 4 | Number of blocks with objects |
+| 8 | 8 | Length of the objects |
+| 16 | 8 | Lowest commit number in the table |
+| 24 | 4 | Length of the index |
+| 28 | 4 | Length of the data types |
+| 32 | 4 | Length of the filter |
+
+A smaller filter for keys with large values is added in step 5. A table is as large as the
+memory table it comes from, about 60 MiB for objects of 100 bytes and up to about 190 MiB
+for medium-sized values.
 
 ### Manifest
 
-The manifest uses the same groups as the WAL, with its own entry kinds: sorted table added
-or removed, slots of large values used or freed, numbers reserved, and shard added, changed or
-removed. Each group is one complete change, so a split or a finished compaction happens
-entirely or not at all.
+The manifest uses the same groups as the WAL, starting with group 1. Each group is one complete
+change, so for example a finished compaction happens entirely or not at all. Its entries:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | Kind |
+| 1 | 3 | Reserved, `0` |
+| 4 | 4 | Length of the rest |
+| 8 | | The rest, depending on the kind |
+
+| Kind | The rest |
+|---|---|
+| `1` Table added | Owner number (8), number of blocks (4), slot ranges in order: first slot (4) and count (4) |
+| `2` Table removed | Owner number (8) |
+| `3` WAL start | Number of the first WAL file that is still needed (8), number of its first group (8) |
+| `4` Shard | Shard number (8), last commit number in sorted tables (8) |
+
+Tables are listed from oldest to newest. Later steps add more kinds: levels of tables, slots of
+large values, and shards that are split or moved.
+
+When a manifest grows large, a new one with only the current list is written, flushed and renamed
+over it. A crash leaves either the old one or the new one, and both say the same.
+
+The end of a manifest can be damaged so that it looks like an unfinished change. Its WAL file
+is gone by then, so the store notices that something is missing and does not open.
 
 A shard that was split or moved away stays in the manifest, marked as closed, until no
 WAL file mentions it. Replay needs that to know which of its commits to skip.
-
-When a manifest grows large, a new one is written and `CURRENT` is switched to it by a
-rename.
 
 ### Limits
 
@@ -553,9 +624,9 @@ into parts smaller than itself.
 
 ## Recovery
 
-**Open.** Each store reads its manifest, then replays its WAL, skipping commits that
-are already in sorted tables. Startup time depends on the WAL, not on the size of the
-database.
+**Open.** Each store reads its manifest, then replays its WAL from the file where the manifest
+says to start. Startup time depends on the WAL, not on the size of the database. Older WAL files
+and unfinished files that a crash left behind are deleted.
 
 Replay stops at the first group that is incomplete or fails its checksum:
 
@@ -568,10 +639,11 @@ Replay stops at the first group that is incomplete or fails its checksum:
 The first write after opening cuts off that leftover tail and flushes before adding
 anything. Otherwise it would later look like damage.
 
-Opening also writes the last good group again and flushes it, along with the names of the
-files. If a program was killed before its flush, the operating system can still show a commit
-that is not on the disk yet. Without this, readers could see that commit, and a power cut could
-then take it away. Writing it again matters because Linux may not repeat a flush that failed.
+Opening also writes the last good group again and flushes it, in the WAL and in the manifest,
+along with the names of the files. If a program was killed before its flush, the operating
+system can still show a commit that is not on the disk yet. Without this, readers could see that
+commit, and a power cut could then take it away. Writing it again matters because Linux may not
+repeat a flush that failed.
 
 One flush per group is enough. The checksum covers the whole group, so a half-written
 group is never valid, and the next group is only written after the flush.
@@ -750,7 +822,7 @@ The license stays GPL v3.
 
 ## Rust structure
 
-None of this is built yet, and the code samples are sketches.
+The modules up to step 3 exist. The others are planned, and the code samples are sketches.
 
 ### Modules
 
@@ -766,9 +838,10 @@ The `staticdb` crate, roughly from the top layer down:
 | `store` | A store's logic: opening, recovery, commits and reads | Step 2 |
 | `compaction` | Chooses and merges sorted tables | Step 4 |
 | `memtable` | Recent changes in memory | Step 2 |
-| `table` | Builds and reads sorted tables | Step 3 |
+| `table` | Builds and reads sorted tables. Keeps their indexes and filters in memory | Step 3 |
 | `manifest` | Which tables, shards and slots are in use | Step 3 |
 | `wal` | Writes and replays the WAL | Step 2 |
+| `log` | A file of groups with one flush each, used for the WAL and the manifest | Step 3 |
 | `slots` | Which slots are free, and later the size limit | Step 3 |
 | `pages` | Reads and writes checked blocks in `pages.dat` | Step 3 |
 | `shard` | Key hash, key groups and hash ranges | Step 2 |
@@ -790,11 +863,15 @@ and one writer can save many commits with one flush.
 | Waiting for a commit or a read | Tokio |
 | WAL | 1 writer thread per store |
 | Reading slots, and writing and flushing uploads | 16 disk threads per store, each with `pages.dat` opened for itself |
-| Writing out full memory tables, compaction, moving shards | 3 background threads per store, one for each |
+| Saving full memory tables, and later compaction and moving shards | 1 background thread per store for each |
 
 The thread counts are starting values, to be tuned by measuring. On Windows, reads through one
 open file run one at a time. In a test, 16 threads sharing one were no faster than a single
 thread, and about 25 times faster with one each.
+
+Passing a read to a disk thread costs a single caller about 40 µs. With 16 callers the cost no
+longer shows, because nearly all of the time goes into the read itself. With 64 threads instead
+of 16, 256 callers got about 30% more reads from an SSD.
 
 The two sides meet in Tokio channels, which work from async code and from ordinary threads:
 
@@ -937,12 +1014,12 @@ two steps, but they are the hardest.
 
 1. **Setup.** Done. The workspace, with the C++ moved to `legacy/`.
 2. **WAL and memory table.** Done. One store with one shard, using the final WAL format and
-   hashed keys, with the writer thread, an async `commit` and the folder lock. All data has to
-   fit in memory, WAL files are never deleted, and there is no limit for large values yet other
-   than the 64 MiB for one commit. Tested on Windows only.
-3. **Page file, sorted tables and manifest.**
-   Done when the random slot test below passes, a database larger than memory works, and
-   reopening it replays only recent changes.
+   hashed keys, with the writer thread, an async `commit` and the folder lock. There is no limit
+   for large values yet other than the 64 MiB for one commit. Tested on Windows only.
+3. **Page file, sorted tables and manifest.** Done. Data can be larger than memory, and opening
+   replays only recent changes. Sorted tables are not merged yet, so replaced and deleted data
+   still takes up space, and reads get slower as the number of tables grows. Tested on Windows
+   only.
 4. **Compaction.**
    Done when a crash at any point loses nothing, and all the slot tests below pass.
 5. **Large values and space limits.** Stream readers, size limits and metrics.
@@ -996,8 +1073,12 @@ the disk that the folder is on.
 
 - **Small objects.** Store millions of small objects, some in one large key group. Every one must
   be found, and the memory for indexes and filters must stay under its limit.
-- **Random use.** Take and free slots thousands of times, with crashes and reopens, against a
-  simple model. No slot may ever have two owners, and none may be lost.
+- **Random use.** Add and remove tables thousands of times, with failures, crashes and reopens,
+  against a simple model. No slot may ever have two owners, and none may be lost.
+- **Tables.** Objects of every size, also around the size of a block and in large key groups, must
+  come back unchanged. A damaged block must give an error for the keys in it and for no others.
+- **Saving a table.** Fail and cut the power at every step. Nothing may be lost, and commits must
+  work again once the SSD does.
 - **Reuse.** Replace and delete data many times over. The page file must stop growing.
 - **Slots still being read.** Free data while it is being read. Its slots must not be reused until
   the read ends.
@@ -1056,7 +1137,7 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 | Question | Needed before |
 |---|---|
 | Is saving each shard separately acceptable for `commit`, or is all-or-nothing across shards required? | Step 6 |
-| How many disk threads per SSD are best, and how much time does passing reads to them cost? Without the engine, 64 threads read almost three times as much as 16 | Step 3 |
+| Is an own cache for objects worth it? On Windows, 16 threads got about 110,000 to 160,000 objects per second out of the system's cache. Reading the SSD directly, past that cache, gave 223,000 blocks per second | After step 4 |
 | Is flushing one shared page file fast enough while other large uploads are running? To be measured | Step 5 |
 | How do programs log in to the server? | Step 9 |
 | Which HTTP library? It has to run on Tokio, for example `axum` | Step 9 |
