@@ -250,7 +250,7 @@ fn check_reads(store: &Store, expected: &Objects) {
     let mut file = shared.open_file().unwrap();
     let missing = ["{group1}key4", "missing"].map(str::to_owned);
     for key in (0..RANDOM_KEYS).map(random_key).chain(missing) {
-        let value = match shared.get(&key) {
+        let value = match shared.get(&key).unwrap() {
             Answer::Known(value) => value,
             Answer::OnDisk(search) => shared.search(&search, &mut file).unwrap(),
         };
@@ -728,7 +728,7 @@ fn a_damaged_block_leaves_other_keys_alone() {
     let mut file = store.shared().open_file().unwrap();
     let mut damaged = 0;
     for (key, object) in &expected {
-        let found = match store.shared().get(key) {
+        let found = match store.shared().get(key).unwrap() {
             Answer::Known(value) => Ok(value),
             Answer::OnDisk(search) => store.shared().search(&search, &mut file),
         };
@@ -913,6 +913,63 @@ fn a_failed_merge_changes_nothing() {
         outcomes.fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
     });
     assert!(outcomes.iter().all(|&count| count > 20), "{outcomes:?}");
+}
+
+/// A read can find a large value just before a commit replaces it. Then its slots may
+/// already have other data, so it has to look again.
+#[test]
+fn a_value_that_was_just_replaced_is_looked_up_again() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    let shared = Arc::clone(store.shared());
+    let mut file = shared.open_file().unwrap();
+    commit(&mut store, &[set("key", &[1; 50_000])]).unwrap();
+    store.save_early().unwrap();
+    shared.save_full_table().unwrap();
+    // The table is opened again, so that its filter is not in memory yet.
+    let (layers, limit) = shared.now();
+    let Answer::OnDisk(search) = shared.look("key", layers, limit) else {
+        panic!("it is in a sorted table");
+    };
+    let old = shared.find(&search, &mut file).unwrap();
+    assert!(shared.resolve("key", old.clone()).is_some());
+
+    commit(&mut store, &[set("key", &[2; 50_000])]).unwrap();
+    assert!(shared.resolve("key", old.clone()).is_none());
+    let value = shared.search(&search, &mut file).unwrap().unwrap();
+    assert_eq!(read(value, &mut file).bytes[..], [2; 50_000]);
+
+    let mut delete = Changes::new();
+    delete.delete("key").unwrap();
+    commit(&mut store, &[delete]).unwrap();
+    assert!(shared.resolve("key", old).is_none());
+    assert!(shared.search(&search, &mut file).unwrap().is_none());
+}
+
+/// The lists of a store can only disagree after damage. Reading has to end even then.
+#[test]
+fn a_large_value_that_is_not_listed_is_damage() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL).unwrap();
+    commit(&mut store, &[set("large", &[1; 50_000]), set("a", b"1")]).unwrap();
+    let is_damaged = |store: &Store| {
+        let mut file = store.shared().open_file().unwrap();
+        let result = match store.shared().get("large") {
+            Ok(Answer::OnDisk(search)) => store.shared().search(&search, &mut file).map(drop),
+            result => result.map(drop),
+        };
+        matches!(result, Err(Error::Damaged { .. }))
+    };
+    assert!(!is_damaged(&store));
+    let id = store.shared().hasher.id("large");
+    let value = store.shared().large.write().unwrap().set(id, None);
+    assert!(is_damaged(&store));
+    // The same once it is in a sorted table.
+    store.save_early().unwrap();
+    store.shared().save_full_table().unwrap();
+    assert!(is_damaged(&store));
+    store.shared().large.write().unwrap().set(id, value);
+    assert!(!is_damaged(&store));
 }
 
 #[test]

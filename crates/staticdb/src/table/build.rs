@@ -183,8 +183,12 @@ impl<'a> Builder<'a> {
     }
 
     fn write_waiting(&mut self) -> io::Result<()> {
-        while self.slots.count() < self.number.div_ceil(SLOT_BLOCKS) {
-            self.slots.extend(self.pages.take(TAKEN_SLOTS)?);
+        let missing = (self.number.div_ceil(SLOT_BLOCKS)).saturating_sub(self.slots.count());
+        if missing > 0 {
+            // If the store is nearly full, there may still be enough for this.
+            let many = self.pages.take(missing.max(TAKEN_SLOTS));
+            self.slots
+                .extend(many.or_else(|_| self.pages.take(missing))?);
         }
         let file = match &mut self.file {
             Some(file) => file,

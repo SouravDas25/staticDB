@@ -142,6 +142,8 @@ type Reply<T> = oneshot::Sender<Result<T, Error>>;
 enum Job {
     Commit(Changes, Reply<CommitNo>),
     Compact(Reply<()>),
+    /// The store is full, and the deletes in memory would make room.
+    SaveEarly,
 }
 
 /// How much memory a stream takes: a part on each side.
@@ -181,6 +183,7 @@ impl Store {
         let (finished, closed) = oneshot::channel();
         let counters = Arc::<Counters>::default();
         let writer_counters = Arc::clone(&counters);
+        let to_writer = jobs.downgrade();
         spawn("staticdb-writer", move || {
             let store = disk()
                 .map_err(Error::from)
@@ -189,7 +192,7 @@ impl Store {
                     let shared = store.shared();
                     let mut threads = start_disk_threads(shared, waiting_disk_jobs)?;
                     threads.push(start_flusher(shared, waiting_flushes)?);
-                    let background = Background::start(shared)?;
+                    let background = Background::start(shared, to_writer)?;
                     Ok((store, recovery, threads, background))
                 });
             match store {
@@ -459,7 +462,7 @@ impl Store {
 
     async fn find(&self, key: &str) -> Result<Option<Value>, Error> {
         check_key(key)?;
-        let search = match self.shared.get(key) {
+        let search = match self.shared.get(key)? {
             Answer::Known(value) => return Ok(value),
             Answer::OnDisk(search) => search,
         };
@@ -596,9 +599,9 @@ struct Background {
 type Compactions = Arc<Mutex<Vec<Reply<()>>>>;
 
 impl Background {
-    fn start(shared: &Arc<Shared>) -> io::Result<Self> {
+    fn start(shared: &Arc<Shared>, jobs: mpsc::WeakSender<Job>) -> io::Result<Self> {
         let compactions = Compactions::default();
-        let merger = start_merger(shared, &compactions)?;
+        let merger = start_merger(shared, jobs, &compactions)?;
         let saver = start_saver(shared, merger.signal.clone(), &compactions)?;
         // The program can have ended before this was finished.
         merger.signal.wake();
@@ -648,7 +651,11 @@ fn start_saver(
 }
 
 /// Starts the thread that merges sorted tables.
-fn start_merger(shared: &Arc<Shared>, compactions: &Compactions) -> io::Result<Worker> {
+fn start_merger(
+    shared: &Arc<Shared>,
+    jobs: mpsc::WeakSender<Job>,
+    compactions: &Compactions,
+) -> io::Result<Worker> {
     let (shared, compactions) = (Arc::clone(shared), Arc::clone(compactions));
     let files: io::Result<Vec<_>> = (0..MERGERS).map(|_| shared.open_file()).collect();
     let mut files = files?;
@@ -659,6 +666,14 @@ fn start_merger(shared: &Arc<Shared>, compactions: &Compactions) -> io::Result<W
         let is_last = !shared.has_full_table();
         let result = shared.merge_tables(&mut files, everything);
         shared.shrink();
+        if matches!(result, Ok(false))
+            && shared.should_save_early()
+            && let Some(jobs) = jobs.upgrade()
+        {
+            // Only the writer can start a new memory table. If its queue is full, it is busy,
+            // and refused commits lead here again.
+            let _ = jobs.try_send(Job::SaveEarly);
+        }
         match result {
             Ok(false) if everything && is_last => {
                 answer_all(&compactions, &Ok(()));
@@ -838,11 +853,14 @@ fn run(
                     size += ENTRY_HEAD + changes.size();
                     size <= MAX_ENTRIES
                 }
-                Job::Compact(_) => false,
+                Job::Compact(_) | Job::SaveEarly => false,
             }) {
                 if changes.needs_room() && store.shared().is_full() {
                     // The caller may have stopped waiting, here and below.
                     let _ = reply.send(Err(Error::StoreFull));
+                    // If looking for free space has failed before, it is tried again.
+                    saver.wake();
+                    merger.wake();
                     continue;
                 }
                 group.push(changes);
@@ -860,17 +878,21 @@ fn run(
                     merger.wake();
                 }
             }
-            if let Some(Job::Compact(reply)) = rest.next_if(|job| matches!(job, Job::Compact(_))) {
-                match make_room(store, saver).and_then(|()| store.save_early()) {
-                    Ok(()) => {
-                        lock(&background.compactions).push(reply);
-                        saver.wake();
-                        merger.wake();
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
+            match rest.next_if(|job| !matches!(job, Job::Commit(..))) {
+                None | Some(Job::Commit(..)) => {}
+                Some(Job::Compact(reply)) => {
+                    match make_room(store, saver).and_then(|()| store.save_early()) {
+                        Ok(()) => {
+                            lock(&background.compactions).push(reply);
+                            saver.wake();
+                            merger.wake();
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                        }
                     }
                 }
+                Some(Job::SaveEarly) => save_early_if_worth(store, saver),
             }
         }
     }
@@ -882,7 +904,6 @@ fn commit(
     counters: &Counters,
     group: &[Changes],
 ) -> Result<CommitNo, Error> {
-    let had_full_table = store.shared().has_full_table();
     let result = make_room(store, saver).and_then(|()| {
         let start = Instant::now();
         let result = store.commit(group);
@@ -893,12 +914,19 @@ fn commit(
         pause(store.shared().backlog(), time);
         result
     });
-    if store.should_save_early() {
-        // If this fails, the next commit tries it again.
+    save_early_if_worth(store, saver);
+    result
+}
+
+/// Saves the memory table before it is full, if that makes room in a full store. It also
+/// makes sure that a full one is saved.
+fn save_early_if_worth(store: &mut store::Store, saver: &Signal) {
+    if store.shared().should_save_early() {
+        // If this fails, it is tried again when the next commit is refused.
         let _ = store.save_early();
     }
-    if !had_full_table && store.shared().has_full_table() {
+    // It can also be a new one, while the one from before has just been saved.
+    if store.shared().has_full_table() {
         saver.wake();
     }
-    result
 }

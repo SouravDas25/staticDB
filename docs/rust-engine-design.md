@@ -1,7 +1,7 @@
 # StaticDB in Rust: design
 
-Status: steps 1 to 4 are done: setup, the WAL with memory tables, sorted tables on disk, and
-merging them.
+Status: steps 1 to 5 are done: setup, the WAL with memory tables, sorted tables on disk, merging
+them, and large values with a space limit. That is a complete engine for one SSD.
 Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
 
 ## Goal
@@ -172,6 +172,8 @@ later.
 
 ## Streaming
 
+The engine does all of this for one store. The HTTP parts come with the server.
+
 **Uploads are streamed in, but saved only at the end.** A client can disconnect halfway,
 so nothing is visible until the last byte has arrived. Until then, readers see the old value.
 
@@ -206,9 +208,14 @@ is safe unless something else has changed those keys since.
 on the network side and one on the SSD side. When both are full, the server stops reading
 from the client, or from the SSD for a download.
 
-Total memory for uploads and downloads is capped. Each one reserves what it needs, at most
-about 512 KiB, before it starts, so one that has started can always finish. Without that,
+Total memory for uploads and downloads is capped, at 256 MiB unless set otherwise. Each one
+reserves 512 KiB before it starts, so one that has started can always finish. Without that,
 many half-finished uploads could fill the cap and all wait for each other.
+
+In a test, one 1 GiB value was uploaded at about 1 GB/s and downloaded at about 1.3 GB/s, and the
+program never used more than 8 MB of memory. All uploads share one page file, and a flush writes
+what others have written so far too. That is fast enough: small commits did not get slower while
+four large uploads were running, and saving a value of 300 KiB took 59 ms instead of 13 ms.
 
 Connections that stop moving are closed, so an old download cannot hold on to replaced
 slots forever.
@@ -237,18 +244,21 @@ waste nearly all of the space.
    doubles, and from 1 GiB on it grows by 1 GiB at a time. It stops where the limit leaves just
    enough room for the WAL and manifest.
 
-Taking the lowest slots first keeps the end of the file free. When the last 1 GiB is
-completely free, it is cut off and returned to the SSD.
+Taking the lowest slots first keeps the end of the file free. When the last quarter of the file is
+completely free, it is cut off and returned to the SSD, at most 1 GiB at a time. That happens only
+if as much is still free afterwards, because merging would soon need it again.
 
 **Never overwrite a slot in use.** New data always goes to free slots, and the metadata
 switches to it only after it is flushed. The old slots become free once that switch is
 flushed too, and no download, export or move that started earlier is still reading them.
 
-**Freeing large values.** When a commit replaces or deletes a large value, the same commit
-frees its slots. For this, the old pointer has to be looked up first. A small extra filter in
-each sorted table lists only the keys with large values, so almost all other writes skip the
-lookup.
-Compaction never frees a large value's slots, so nothing can be freed twice.
+**Freeing large values.** When a commit replaces or deletes a large value, its slots are free as
+soon as that commit is saved. For this, the store keeps a list in memory of all keys that have a
+large value, with its owner number, size and slots. That takes about 150 bytes per value. Keys are
+in this list as 128-bit hashes, which no two keys ever share. So neither a commit nor a download
+has to look for a large value's slots on the disk, and compaction never copies or frees them.
+
+A download that is still running keeps the slots of its value until it ends.
 
 **Freeing sorted tables.** Compaction frees the old tables' slots in the same manifest change
 that adds the new tables.
@@ -257,22 +267,25 @@ that adds the new tables.
 out no more slots until it is opened again.
 
 **Tracking.** One bit per slot is enough, about 4 MB of memory for a 2 TB SSD. The manifest and
-the WAL together say which slots are used, so the map is rebuilt on opening. If two owners
-claim one slot, or a slot is outside the file, the store is damaged and does not open.
+the WAL together say which slots are used, so the map is rebuilt on opening. Large values are
+counted only after the WAL was read, because a commit there may have freed the slots of a value
+that the manifest still lists. If two owners claim one slot, or a slot is outside the file, the
+store is damaged and does not open.
 
 ## From a key to its data
 
-A key leads to one object. The object holds either the bytes themselves or a list of slots:
+A key leads to one object. The object holds either the bytes themselves or says which large value
+it is:
 
 ```
-key → shard → store → object → bytes, or slots → bytes
+key → shard → store → object → bytes, or large value → slots → bytes
 ```
 
 | Value | Where its bytes are |
 |---|---|
 | Small, under about 4 KiB | In a block shared with other objects. About 31 objects of 100 bytes fit in one |
 | Medium, up to 256 KiB | Next to the key as well, across several blocks in a row |
-| Large, over 256 KiB | In slots of its own, as many as it needs. Next to the key is only the list |
+| Large, over 256 KiB | In slots of its own, as many as it needs. Next to the key are only its owner number and size |
 
 As a sketch:
 
@@ -289,17 +302,19 @@ enum DataType {
 }
 
 enum Data {
-    Inline(Vec<u8>),                                     // up to 256 KiB
-    Slots { owner: OwnerId, ranges: Vec<SlotRange> },    // larger
+    Inline(Vec<u8>),    // up to 256 KiB
+    Large(OwnerId),     // larger
 }
 
+struct Large { owner: OwnerId, size: u64, ranges: Vec<SlotRange> }
 struct SlotRange { first: SlotId, count: u32 }
 ```
 
 For example, a 10 MiB video needs 161 slots:
 
 ```
-"video1" → video/mp4, 10,485,760 bytes, slots: from 5 take 100, from 230 take 61
+"video1" → video/mp4, 10,485,760 bytes, large value 77
+large value 77 → slots: from 5 take 100, from 230 take 61
 ```
 
 - **The list is in order,** so any part can be found by calculation. Byte 8,000,000 of the video
@@ -315,22 +330,27 @@ For example, a 10 MiB video needs 161 slots:
 
 Each SSD is given a limit when the database is opened, for example 80 GB of a 100 GB SSD.
 Without one, the limit is 80% of the SSD's size. It covers everything the store writes: page
-file, WAL and manifest. The space is not taken up front unless that is asked for.
+file, WAL and manifest. The space is not taken up front.
 
 | Used, as a share of the limit | What happens |
 |---|---|
 | Below 80% | Normal |
-| 80%, warning | Metrics and the log show a warning, and shards start moving to SSDs with more room |
+| 80%, warning | Metrics show a warning. Later, shards start moving to SSDs with more room |
 | 90%, full | New and replaced values are refused. Reads, deletes, compaction and moving shards away still work |
 | 100% | Never passed |
 
-The two levels are settings. "Used" counts slots in use or reserved, plus the WAL and
-manifest. Free slots inside the page file do not count, because they can be reused.
+"Used" counts slots in use or reserved, plus the WAL and manifest. Free slots inside the page file
+do not count, because they can be reused.
 
 **Why refuse at 90%.** A delete also has to be written down, and compaction writes new tables
-before it frees the old ones. Without a reserve, a full store could never be emptied again.
-The reserve is at least 1 GiB, and all running compactions together never need more than it.
-If even the reserve runs out, the store only accepts reads.
+before it frees the old ones. Without a reserve, a full store could never be emptied again. The
+reserve is at least 1 GiB for compaction, plus 512 MiB and a thousandth of the limit for the WAL
+and manifest. A small store is therefore full before 90%: with a limit of 4 GiB, at 2.5 GiB. If
+even the reserve runs out, the store only accepts reads.
+
+**Making room.** Deleting a large value frees its space at once. Smaller ones are freed by
+compaction, which works harder in a full store: it also merges when the deletes would free only 2%
+of the data, and saves the memory table early for that. `compact` frees everything.
 
 **Replacing needs room too.** Data in use is never overwritten, so replacing a 1 GB value needs
 1 GB free for a moment. On a full store, delete it first.
@@ -338,16 +358,17 @@ If even the reserve runs out, the store only accepts reads.
 **Only the full SSD refuses.** Keys on other SSDs can still be written. The error says which
 store is full.
 
-**Other programs** can fill the SSD as well. The store checks the real free space before growing
-its page file, and counts as full if there is too little. Space the file has already grown
-into is safe. To rule the problem out, the whole limit can be reserved at the start. On NTFS,
-growing a file reserves the space at once (checked); Linux needs a separate call for that.
+**Other programs** can fill the SSD as well. The store looks at the real free space whenever it has
+written a table, and before each upload. It counts as full while less than the reserve is left,
+free slots included. Space the file has already grown into is safe: growing a file reserves the
+space at once, on Linux with `fallocate`.
 
 **Changing the limit.** It can be raised at any time. If it is lowered below what is used, the
 store counts as full until enough is deleted or moved away.
 
-**Metrics**, per store: limit, used, reserved and free space, warning and full state, refused
-writes, compaction waiting, WAL flush time, and the number and size of shards.
+**Metrics**, per store: limit, used and free space, warning and full state, refused writes, large
+values, tables that wait to be merged, how often commits were saved and how long that took, and
+later the number and size of shards.
 
 ## Inside a store
 
@@ -401,8 +422,9 @@ memory for indexes and filters. The first version has no cache of its own for ob
 the operating system already keeps recently read blocks in memory.
 
 **Large values.** A value over 256 KiB is stored in its own slots, and the sorted tables hold
-only a pointer to it. At that size at most 20% of the space is wasted in the last slot. The
-256 KiB is a starting value and not part of the format. Damage inside a large value is found
+only a pointer to it. At that size at most 20% of the space is wasted in the last slot. The exact
+limit is 261,120 bytes, which is what fits in 64 blocks. It is a starting value and not part of the
+format. Damage inside a large value is found
 when it is read, and gives an error for that key only. Damage in a sorted table gives an error
 for the keys in that block, and compaction leaves that table alone instead of dropping them.
 
@@ -517,14 +539,14 @@ And each change:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 1 | Kind: `1` Put, `2` Delete, `3` Put large, `4` Free |
-| 1 | 1 | Data type length. `0` means `block`. Always `0` for Delete and Free |
-| 2 | 2 | Key length, `0` for Free |
+| 0 | 1 | Kind: `1` Put, `2` Delete, `3` Put large |
+| 1 | 1 | Data type length. `0` means `block`. Always `0` for Delete |
+| 2 | 2 | Key length |
 | 4 | 4 | Value length, `0` for Delete |
 | 8 | | Key as UTF-8, then the data type, then the value |
 
-For Put, the value is the bytes as sent, and it can be empty. For Put large and Free, it is a
-pointer to slots:
+For Put, the value is the bytes as sent, and it can be empty. For Put large, it says where the
+bytes are:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -532,8 +554,8 @@ pointer to slots:
 | 8 | 8 | Length of the value |
 | 16 | | Slot ranges in order, each a first slot (4) and a count (4) |
 
-A commit holds each key at most once, with its last value. Free gives back the slots of a
-large value that the same commit replaces or deletes.
+A commit holds each key at most once, with its last value. Which slots it frees is not written
+down, because it follows from the commits before it.
 
 ### Page file
 
@@ -566,11 +588,11 @@ or `65535` if none does. For each object:
 
 | Field | Size |
 |---|---|
-| Kind in the lowest 2 bits, `1` Put, `2` Delete, `3` kept for large values. Above it the number of the data type | 1 byte, or more from the 32nd data type of the table on |
+| Kind in the lowest 2 bits, `1` Put, `2` Delete, `3` Put large. Above it the number of the data type | 1 byte, or more from the 32nd data type of the table on |
 | Key length | 1 to 3 bytes |
 | Commit number, as the distance from the lowest one in the table | 1 byte or more |
 | Value length, only for Put | 1 byte or more |
-| Key, then value | |
+| Key, then value. For Put large, the owner number (8) and size (8) of the large value | |
 
 These numbers use 7 bits of each byte, lowest first. The top bit is set in all but the last
 byte. A small object costs 4 to 8 bytes on top of its key and value.
@@ -606,9 +628,8 @@ in the sort order.
 | 28 | 4 | Length of the data types |
 | 32 | 4 | Length of the filter |
 
-A smaller filter for keys with large values is added in step 5. A new table is as large as the
-memory table it comes from, about 60 MiB for objects of 100 bytes and up to about 190 MiB
-for medium-sized values. A table in a level has between 43 and 96 MiB, unless there is less data.
+A new table is as large as the memory table it comes from, about 60 MiB for objects of 100 bytes
+and up to about 190 MiB for medium-sized values. A table in a level has between 43 and 96 MiB, unless there is less data.
 
 ### Manifest
 
@@ -629,16 +650,21 @@ change, so for example a finished compaction happens entirely or not at all. Its
 | `3` WAL start | Number of the first WAL file that is still needed (8), number of its first group (8) |
 | `4` Shard | Shard number (8), last commit number in sorted tables (8) |
 | `5` Table start | Owner number (8), start |
+| `6` Large value | Hash of the key (16), owner number (8), size (8), slot ranges as for a table |
+| `7` No large value | Hash of the key (16) |
 
 A start says from which place in the sort order on a table counts: the length of a key (2), a hash
 (8) and the key. Without a key, it is before all keys with that hash. In a level, a table ends where
 the next one starts, so a key is only needed where a large key group is split between two tables.
 
-The deepest level is `1`. New tables have level `0`, and are listed from oldest to newest. Later
-steps add more kinds: slots of large values, and shards that are split or moved.
+The deepest level is `1`. New tables have level `0`, and are listed from oldest to newest.
 
-When a manifest grows large, a new one with only the current list is written, flushed and renamed
-over it. A crash leaves either the old one or the new one, and both say the same.
+The hash of a key is SipHash-2-4 with 128 bits and the store's secret. Large values are recorded
+when their memory table is saved. Until then, they are only in the WAL. Later steps add more kinds,
+for shards that are split or moved.
+
+When a manifest grows large, it is read back, and a new one with only the current list is written,
+flushed and renamed over it. The list itself is not kept in memory. A crash leaves either the old one or the new one, and both say the same.
 
 The end of a manifest can be damaged so that it looks like an unfinished change. Its WAL file
 is gone by then, so the store notices that something is missing and does not open.
@@ -760,7 +786,7 @@ A sketch of the operations, not final signatures. Everything that may need the d
 | `commit()` | Saves pending changes, shard by shard |
 | `commit_atomic()` | Saves all pending changes together, or refuses |
 | `rollback()` | Discards pending changes |
-| `compact()` | Forces a full compaction |
+| `compact()` | Forces a full compaction, and waits for it |
 | `shards()` | Each shard with its store and size |
 | `stores()` | Each store's limit, used and free space, and state |
 | `set_limit(store, size)` | Changes a store's size limit |
@@ -859,7 +885,7 @@ The license stays GPL v3.
 
 ## Rust structure
 
-The modules up to step 4 exist. The others are planned, and the code samples are sketches.
+The modules up to step 5 exist. The others are planned, and the code samples are sketches.
 
 ### Modules
 
@@ -870,7 +896,9 @@ The `staticdb` crate, roughly from the top layer down:
 | `query` | Reads and runs the query language | Step 7 |
 | `session` | Pending changes, commit and rollback | Step 7 |
 | `database` | Finds the shard and store for a key. Splits and moves shards | Step 6 |
-| `value` | Stream readers for large values | Step 5 |
+| `stream` | Values as streams, for upload and download | Step 5 |
+| `large` | Large values in slots of their own, and which key has which | Step 5 |
+| `space` | How much space a store may take, and when it is full | Step 5 |
 | `worker` | A store's threads and queues | Step 2 |
 | `store` | A store's logic: opening, recovery, commits and reads | Step 2 |
 | `compaction` | Chooses and merges sorted tables | Step 4 |
@@ -880,7 +908,7 @@ The `staticdb` crate, roughly from the top layer down:
 | `manifest` | Which tables, shards and slots are in use | Step 3 |
 | `wal` | Writes and replays the WAL | Step 2 |
 | `log` | A file of groups with one flush each, used for the WAL and the manifest | Step 3 |
-| `slots` | Which slots are free, and later the size limit | Step 3 |
+| `slots` | Which slots are free | Step 3 |
 | `pages` | Reads and writes checked blocks in `pages.dat` | Step 3 |
 | `shard` | Key hash, key groups and hash ranges | Step 2 |
 | `format` | Turns bytes into types and back | Step 2 |
@@ -900,7 +928,8 @@ and one writer can save many commits with one flush.
 | HTTP, traffic between machines, Raft, timeouts | Tokio |
 | Waiting for a commit or a read | Tokio |
 | WAL | 1 writer thread per store |
-| Reading slots, and writing and flushing uploads | 16 disk threads per store, each with `pages.dat` opened for itself |
+| Reading slots, and writing uploads | 16 disk threads per store, each with `pages.dat` opened for itself |
+| Flushing uploads | 1 thread per store. All uploads that wait at the same time share one flush |
 | Saving full memory tables | 1 thread per store |
 | Merging sorted tables | 1 thread per store, which uses up to 4 more during a step |
 
@@ -998,12 +1027,12 @@ When a client disconnects or a request times out, Tokio drops the request at wha
 
 - **Two owners for one slot.** Taking slots gives a `Slots` value that cannot be copied. If an
   upload fails, dropping it gives the slots back. A commit hands them over to the store.
-- **Committing data that is not flushed.** A commit accepts only a `FlushedUpload`, and the
-  only way to get one is to flush:
+- **Committing data that is not flushed.** An upload becomes a value that a commit accepts only
+  with a `Flushed`, and the only way to get one is to flush:
 
   ```rust
-  impl Upload {
-      async fn finish(self) -> Result<FlushedUpload, Error>;
+  impl UnflushedValue {
+      fn after(self, flushed: &Flushed) -> Arc<Large>;
   }
   ```
 
@@ -1019,6 +1048,7 @@ There is one error type. The server turns it into HTTP codes:
 | Error | HTTP | Meaning |
 |---|---|---|
 | `Invalid` | 400 | Bad key, data type, query or import, a size that does not match, or `commit_atomic` across shards |
+| `Input` | none | The value could not be read from its stream, usually because the client is gone |
 | `TooLarge` | 413 | The key, value or commit is over its limit |
 | `Damaged` | 500 | A checksum is wrong. The error names the file and position |
 | `ResultUnknown` | 500 | The change may or may not have been saved |
@@ -1039,6 +1069,7 @@ HTTP.
 | `crc32fast` | Checksums | Engine |
 | `siphasher` | The key hash | Engine |
 | `getrandom` | The hash secret and file markers | Engine |
+| `fs4` | How much space is free on the SSD, and reserving it on Linux | Engine |
 
 Each is added in the step that first needs it. The bundled `json.hpp` needs no replacement.
 Tokio 1.55 and `tokio-util` 0.7.20 need Rust 1.85, and this workspace already asks for 1.89.
@@ -1059,9 +1090,9 @@ two steps, but they are the hardest.
    replays only recent changes. Tested on Windows only.
 4. **Compaction.** Done. Old data no longer takes up space for good, and reads look in only a few
    tables. The `compact` command itself comes with the query language. Tested on Windows only.
-5. **Large values and space limits.** Stream readers, size limits and metrics.
-   Done when a value larger than the memory allowed can be stored and read back, a failed
-   upload leaves nothing behind, and the space, waiting and cancelling tests below pass.
+5. **Large values and space limits.** Done. Values of any size are streamed in and out with little
+   memory, each store stays under its size limit, and a full one can be emptied and used again.
+   Tested on Windows only.
 6. **Shards and several SSDs.** Hash ranges, splitting, moving, adding and draining.
    Done when the shard tests below pass.
 7. **Database API and query language.**
@@ -1176,8 +1207,7 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 | Question | Needed before |
 |---|---|
 | Is saving each shard separately acceptable for `commit`, or is all-or-nothing across shards required? | Step 6 |
-| Is an own cache for objects worth it? On Windows, 16 threads got about 110,000 to 160,000 objects per second out of the system's cache. Reading the SSD directly, past that cache, gave 223,000 blocks per second | After step 4 |
-| Is flushing one shared page file fast enough while other large uploads are running? To be measured | Step 5 |
+| Is an own cache for objects worth it? On Windows, 16 callers get about 180,000 to 240,000 objects per second out of the system's cache | After step 6 |
 | How do programs log in to the server? | Step 9 |
 | Which HTTP library? It has to run on Tokio, for example `axum` | Step 9 |
 | Which Raft library? | Step 11 |

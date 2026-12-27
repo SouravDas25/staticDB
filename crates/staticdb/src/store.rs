@@ -172,36 +172,46 @@ impl Shared {
         CommitNo(self.visible.load(Ordering::Acquire))
     }
 
-    pub fn get(&self, key: &str) -> Answer {
+    /// The current value of a key.
+    pub fn get(&self, key: &str) -> Result<Answer, Error> {
+        self.get_after(key, None)
+    }
+
+    /// Finishes a read that needs the disk.
+    pub fn search(&self, search: &Search, file: &mut PageFile) -> Result<Option<Value>, Error> {
+        let stored = self.find(search, file)?;
+        if let Some(value) = self.resolve(&search.key, stored) {
+            return Ok(value);
+        }
+        match self.get_after(&search.key, Some(search.limit))? {
+            Answer::Known(value) => Ok(value),
+            Answer::OnDisk(again) => self.search(&again, file),
+        }
+    }
+
+    /// Looks for a key again if its large value was replaced after this commit.
+    fn get_after(&self, key: &str, mut last: Option<CommitNo>) -> Result<Answer, Error> {
         loop {
             let (layers, limit) = self.now();
+            if last == Some(limit) {
+                let problem = "a large value is not listed";
+                return Err(Error::damaged(MANIFEST, 0, problem));
+            }
+            last = Some(limit);
             match self.look(key, layers, limit) {
-                Answer::OnDisk(search) => return Answer::OnDisk(search),
+                Answer::OnDisk(search) => return Ok(Answer::OnDisk(search)),
                 Answer::Known(stored) => {
                     if let Some(value) = self.resolve(key, stored) {
-                        return Answer::Known(value);
+                        return Ok(Answer::Known(value));
                     }
                 }
             }
         }
     }
 
-    /// Finishes a read that needs the disk.
-    pub fn search(&self, search: &Search, file: &mut PageFile) -> Result<Option<Value>, Error> {
-        let mut stored = self.find(search, file)?;
-        loop {
-            if let Some(value) = self.resolve(&search.key, stored) {
-                return Ok(value);
-            }
-            match self.get(&search.key) {
-                Answer::Known(value) => return Ok(value),
-                Answer::OnDisk(again) => stored = self.find(&again, file)?,
-            }
-        }
-    }
-
     /// Gives `None` if it was a large value that has been replaced since. Its slots may
-    /// already have other data. Then a newer commit is visible, so looking again helps.
+    /// already have other data. Then a newer commit is visible by now, so looking again
+    /// helps.
     #[expect(clippy::option_option, reason = "there can be no value, or no answer")]
     fn resolve(&self, key: &str, stored: Option<Stored>) -> Option<Option<Value>> {
         Some(Some(match stored {
@@ -374,6 +384,15 @@ impl Shared {
     pub fn flush(&self) -> Result<Flushed, Error> {
         let result = Flushed::new(&self.pages);
         result.map_err(|error| Error::NotSaved(Arc::new(self.write_failed(error))))
+    }
+
+    /// Whether the background threads have nothing left to do.
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        let tables = &self.now().0.tables;
+        !self.has_full_table()
+            && compaction::pick(tables, &self.limits, self.goal()).is_none()
+            && !self.should_save_early()
     }
 
     /// How many objects the sorted tables have, older versions and deletes included.
@@ -558,6 +577,15 @@ impl Shared {
         } else {
             Goal::Normal
         }
+    }
+
+    /// Whether the deletes in memory would free much space, and the store needs it. See
+    /// [`Store::save_early`].
+    pub fn should_save_early(&self) -> bool {
+        let layers = self.now().0;
+        self.is_full()
+            && layers.full.is_empty()
+            && compaction::is_worth_saving(&layers.tables, layers.memory.deletes())
     }
 
     /// Whether another memory table can be saved. If not, merging makes room for it.
@@ -774,13 +802,8 @@ impl Store {
         let commits = || (first..).map(CommitNo).zip(group);
         let size = self.wal.size();
         let commits_to_save = commits().map(|(number, changes)| (ONLY_SHARD, number, changes));
-        if let Err(error) = self.wal.save(commits_to_save) {
-            if self.wal.is_stopped() {
-                // The WAL may say that the new large values are in use.
-                self.shared.stop();
-            }
-            return Err(error.into());
-        }
+        let result = self.wal.save(commits_to_save);
+        self.check_wal(result)?;
         self.shared.space.wal_grew(self.wal.size() - size);
 
         for (commit_no, changes) in commits() {
@@ -793,6 +816,15 @@ impl Store {
         self.last_commit.0 += group.len() as u64;
         self.publish(group);
         Ok(CommitNo(first))
+    }
+
+    /// Stops the whole store together with the WAL. The WAL may already say that new large
+    /// values are in use, so nobody else may get their slots.
+    fn check_wal<T>(&self, result: Result<T, SaveError>) -> Result<T, Error> {
+        if self.wal.is_stopped() {
+            self.shared.stop();
+        }
+        result.map_err(Error::from)
     }
 
     /// Lets readers see these commits, and frees the large values that they replace.
@@ -834,14 +866,6 @@ impl Store {
         }
     }
 
-    /// Whether the deletes in memory would free much space, and the store needs it.
-    pub fn should_save_early(&self) -> bool {
-        let layers = self.shared.now().0;
-        self.shared.is_full()
-            && layers.full.is_empty()
-            && compaction::is_worth_saving(&layers.tables, self.memory.deletes())
-    }
-
     /// Makes the memory table count as full, so that it is saved. It does nothing if there
     /// are no commits in it.
     pub fn save_early(&mut self) -> Result<(), Error> {
@@ -856,9 +880,10 @@ impl Store {
 
     /// Starts a new memory table and a new WAL file. They always go together, so a WAL
     /// file can be deleted once its memory table is saved.
-    fn start_memory_table(&mut self) -> Result<(), SaveError> {
+    fn start_memory_table(&mut self) -> Result<(), Error> {
         let wal_size = self.wal.size();
-        let next_wal = self.wal.start_file()?;
+        let result = self.wal.start_file();
+        let next_wal = self.check_wal(result)?;
         self.shared.space.wal_grew(self.wal.size());
         let memory = Arc::new(Memtable::default());
         let full = FullTable {
@@ -878,7 +903,8 @@ impl Store {
     /// Whether every commit is refused until the store is opened again.
     #[cfg(test)]
     pub fn is_stopped(&self) -> bool {
-        self.wal.is_stopped() || self.shared.is_stopped()
+        assert!(self.shared.is_stopped() || !self.wal.is_stopped());
+        self.shared.is_stopped()
     }
 }
 

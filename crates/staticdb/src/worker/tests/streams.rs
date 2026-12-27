@@ -437,8 +437,10 @@ async fn slow_streams_do_not_hold_up_others() {
 async fn many_tasks_use_large_values() {
     let folder = temporary_folder("large-values");
     let store = Arc::new(open_folder(&folder).await.unwrap());
-    /// Every value repeats one number, so that a mix of two is noticed.
-    fn is_whole(bytes: &[u8]) -> bool {
+    /// Every value repeats one number, and its data type has the same one. So a mix of two
+    /// values is noticed.
+    fn is_whole(bytes: &[u8], data_type: &DataType) -> bool {
+        assert_eq!(data_type.as_str(), format!("type{}", bytes[0]));
         bytes.len() % 1000 == usize::from(bytes[0]) && bytes.iter().all(|&byte| byte == bytes[0])
     }
     let tasks: Vec<_> = (0..24)
@@ -453,7 +455,11 @@ async fn many_tasks_use_large_values() {
                             let number = 1 + random.below(250);
                             let size = random.below(400) * 1000 + number;
                             let bytes = vec![u8::try_from(number).unwrap(); size];
-                            put(&store, &key, &bytes).await;
+                            let value = store.upload(&bytes[..], None).await.unwrap();
+                            let data_type = DataType::label(&format!("type{number}")).unwrap();
+                            let mut changes = Changes::new();
+                            changes.set_uploaded(&key, value, data_type).unwrap();
+                            store.commit(changes).await.unwrap();
                         }
                         2 => {
                             let mut delete = Changes::new();
@@ -462,14 +468,14 @@ async fn many_tasks_use_large_values() {
                         }
                         3 => {
                             if let Some(object) = store.get(&key).await.unwrap() {
-                                assert!(is_whole(&object.bytes));
+                                assert!(is_whole(&object.bytes, &object.data_type));
                             }
                         }
                         _ => {
                             if let Some(stream) = store.get_stream(&key).await.unwrap() {
-                                let size = stream.size();
+                                let (size, data_type) = (stream.size(), stream.data_type().clone());
                                 let bytes = read_all(stream).await.unwrap();
-                                assert!(bytes.len() as u64 == size && is_whole(&bytes));
+                                assert!(bytes.len() as u64 == size && is_whole(&bytes, &data_type));
                             }
                         }
                     }
@@ -488,7 +494,7 @@ async fn many_tasks_use_large_values() {
     assert_eq!(store.shared.unknown_slots(), 0);
     for number in 0..6 {
         if let Some(object) = store.get(&format!("key{number}")).await.unwrap() {
-            assert!(is_whole(&object.bytes));
+            assert!(is_whole(&object.bytes, &object.data_type));
         }
     }
     store.close().await;

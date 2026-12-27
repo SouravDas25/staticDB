@@ -98,6 +98,51 @@ async fn a_full_store_can_be_emptied_and_used_again() {
     store.close().await;
 }
 
+/// A few small deletes have to make room too, although they fit in the memory table and
+/// would not be worth merging otherwise.
+#[tokio::test]
+async fn small_deletes_make_room() {
+    let disk = FakeDisk::new(1);
+    let store = start_with_limit(&disk, LIMIT).await.unwrap();
+    let key = |number: u32| format!("small{number}");
+    let mut count = 0;
+    let mut first = 0;
+    let mut most = 0;
+    for round in 0..8 {
+        let filled = loop {
+            match store.commit(set(&key(count), vec![1; 9000])).await {
+                Ok(_) => count += 1,
+                Err(Error::StoreFull) => {
+                    // Merging may still find some space.
+                    wait_for("nothing to do", || {
+                        store.shared.is_idle() || store.status().fill != Fill::Full
+                    })
+                    .await;
+                    if store.status().fill == Fill::Full {
+                        break count - first;
+                    }
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        // All of the deleted space can be used again. It just takes a few steps.
+        most = most.max(filled);
+        assert!(filled > 900 && filled > most / 10 * 9, "{round}: {filled}");
+        assert_eq!(store.status().fill, Fill::Full);
+        // One in ten.
+        for _ in 0..filled / 10 {
+            store.commit(delete(&key(first))).await.unwrap();
+            first += 1;
+        }
+        wait_for("room", || store.status().fill != Fill::Full).await;
+    }
+    for number in 0..count {
+        let object = store.get(&key(number)).await.unwrap();
+        assert_eq!(object.is_some(), number >= first);
+    }
+    store.close().await;
+}
+
 #[tokio::test]
 async fn large_values_free_their_space_at_once() {
     let disk = FakeDisk::new(1);

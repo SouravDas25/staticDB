@@ -75,7 +75,9 @@ async fn wait_for(what: &str, is_true: impl Fn() -> bool) {
 
 /// A folder that does not exist yet.
 fn temporary_folder(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("staticdb-test-{name}"));
+    // Several copies of the tests can run at the same time.
+    let name = format!("staticdb-test-{}-{name}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
     if folder.exists() {
         std::fs::remove_dir_all(&folder).unwrap();
     }
@@ -85,9 +87,9 @@ fn temporary_folder(name: &str) -> PathBuf {
 /// Runs the writer with these jobs already waiting, and gives the number of flushes.
 fn save(disk: &FakeDisk, jobs: impl IntoIterator<Item = Job>) -> u64 {
     let (mut store, _) = open(disk, Settings::NORMAL);
-    let background = Background::start(store.shared()).unwrap();
-    let before = disk.flushes();
     let (sender, receiver) = mpsc::channel(QUEUE);
+    let background = Background::start(store.shared(), sender.downgrade()).unwrap();
+    let before = disk.flushes();
     for job in jobs {
         assert!(sender.try_send(job).is_ok());
     }
@@ -111,7 +113,10 @@ fn waiting_commits_share_one_flush() {
     assert_eq!(recovery.commits, 500);
     for i in 0..500 {
         let key = format!("key{i}");
-        assert!(matches!(store.shared().get(&key), Answer::Known(Some(_))));
+        assert!(matches!(
+            store.shared().get(&key),
+            Ok(Answer::Known(Some(_)))
+        ));
     }
 }
 
@@ -333,6 +338,11 @@ async fn endless_writer() {
         // A memory table is full after a few commits.
         let filler = vec![7; usize::try_from(round % 50).unwrap() * 1000];
         changes.set("filler", filler, DataType::Block).unwrap();
+        // This one has slots of its own. Many commits replace it.
+        if round % 4 == 0 {
+            let large = vec![round.to_le_bytes()[0]; 100_000];
+            changes.set("large", large, DataType::Block).unwrap();
+        }
         store.commit(changes).await.unwrap();
         writeln!(out, "saved {round}").unwrap();
     }
@@ -387,6 +397,11 @@ async fn kill_while_writing() {
             (confirmed..=confirmed + 1).contains(&rounds[0]),
             "{rounds:?}"
         );
+        let large = store.get("large").await.unwrap().unwrap();
+        let round = rounds[0] / 4 * 4;
+        assert!(large.bytes[..] == vec![round.to_le_bytes()[0]; 100_000]);
+        // A table may just be saved in the background.
+        wait_for("free slots", || store.shared.unknown_slots() == 0).await;
         store.close().await;
     }
     assert!(!folder.join("wal").join("000001.wal").exists());
