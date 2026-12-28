@@ -85,8 +85,8 @@ the same data on one machine
 
 ## Planned: collections and partition keys
 
-Decided on 2026-12-27. The first six steps and the first part of the seventh are built, the rest is
-not, see [Order of work](#order-of-work). The goal is the simplest logic that is still safe, with
+Decided on 2026-12-27. The first seven steps are built, the rest is not, see
+[Order of work](#order-of-work). The goal is the simplest logic that is still safe, with
 little CPU and memory. Where this section says something else than the ones below it, this one is the plan
 and the others describe the code as it is now.
 
@@ -288,6 +288,9 @@ nothing. So far only tests use it.
 - A step that makes no sense gives an error and changes nothing: giving what is not closed, owning a
   copy that is not there, a copy of what the disk has or still has old data of, or a number that is
   used already.
+- A copy can be made right before a collection is deleted, and arrive after B has said that it has nothing
+  of it. B refuses it, because its objects would stay for ever. The move is given up and tried again.
+  See [Clearing out](#clearing-out-what-is-not-needed).
 - A copy that does not fit gives an error, and nothing is left of it. Even a disk that is too full to
   save its memory can still note that a copy is dropped.
 
@@ -498,10 +501,9 @@ db.delete_collection("orders").await?;   // takes no longer with ten million obj
    begun. Then it writes "closing" into the list of collections on every SSD, with a flush.
 2. It writes "deleted" into the list on every SSD, with a flush. Then the call returns. From here on,
    there is no such collection, for reads and for writes.
-3. In the background, each disk reads its tables once, one at a time and with pauses. Dead large values
-   are freed at once. A table is written again if at least a tenth of it is dead. The rest goes when
-   the table is merged anyway. So deleting ten objects does not write the whole SSD again.
-4. Once no table on any SSD can have dead objects, the entry is taken off the list.
+3. In the background, each disk [clears out](#clearing-out-what-is-not-needed) the objects. The disks can
+   do this already.
+4. Once all disks say that nothing of it can be left, the entry is taken off the list.
 
 - **After a crash or a failed flush,** this is settled when the database opens. The collection is deleted
   if one SSD says so, and the others are told. If all SSDs are there and none says so, it is in use
@@ -513,10 +515,92 @@ db.delete_collection("orders").await?;   // takes no longer with ten million obj
 - **Its number is never used again.** A new collection called `orders` gets a new number and starts
   empty, even while the old objects are still being removed.
 - **The disk still does not know collections.** The store gives it a function that says for a key
-  whether its object is still needed, and the disk asks it while it reads and merges tables.
+  whether its object is still needed.
 - Streams that are being read at that moment can finish.
 - This is not possible while an SSD is missing, because its list could not be changed.
 - It cannot be undone. The space is not free right away, and until then it counts as used.
+
+### Clearing out what is not needed
+
+The disk is told what is still needed, and says how far it is:
+
+```rust
+/// Says for the bytes of a key whether its object is still needed.
+type IsNeeded = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+disk.clear_out(number, is_needed);     // starts it, and does not wait for it
+let number = disk.cleared();           // nothing that was not needed at this number can be left here
+
+let opening = Opening::read(..)?.clearing(number, is_needed);   // the same when a disk is opened
+```
+
+The number goes up each time that the answers change, and means the same on all disks. The number and
+the function are always kept together, so nobody can mix the answers of two numbers.
+
+**What the store promises** for each key that is not needed any more:
+
+- It is never needed again, no commit that is sent after the call changes it, and nobody asks for it.
+- The number is safely on an SSD before the call, and every later opening gets the same or a higher one.
+  A disk that has cleared out more than it is told when it opens does not open.
+
+**How the objects go:**
+
+| Where | What happens |
+|---|---|
+| Large values | Free as soon as somebody has read their key in a table, and the manifest says so. A download that is still running keeps its value until it ends |
+| Memory tables | If something in memory can be unneeded, the memory table is saved early, once for each number. Saving leaves out what is not needed |
+| Merging | Leaves it out in every level, deletes too |
+| All other tables | Each is read once for each number, one at a time. After each, the disk rests as long as it has read, unless there is something to merge. If a tenth of the bytes or more is not needed, the table is written again in its place |
+| Copies of partitions | Leave it out. If the two disks have different numbers, the higher one counts |
+| Cache | Nothing is done. Nobody asks for these objects, so they go when there is no more room |
+
+So deleting ten objects does not write the whole SSD again. What is left in a table goes when the table
+is merged anyway, or with `compact`. Until then, `cleared` stays where it is.
+
+**Why `cleared` never says too much.** Each table has two marks in the manifest: up to which number it has
+nothing unneeded, and up to which number it was read. The first one is raised only if the function of
+that number was asked for all keys of the table, and in the same change of the manifest that makes it
+true. `cleared` is the lowest first mark of everything that can have objects:
+
+- tables of all levels, also those with data that was given away but is not gone yet, and those that came
+  with a move and are not in the manifest yet
+- memory tables. They have a mark too: the number at which they were started, because no commit from
+  after that can have anything unneeded. What is read back from the WAL is asked for when the disk opens
+- copies from other disks that nobody uses yet. They keep the mark that they were made with
+
+A disk refuses a copy with a mark below its own number. Without that, objects could arrive after all disks
+have said that they have none, and would then stay for ever. The thread that makes the commits also
+changes the number, so nothing can come in between. After a failed flush, `cleared` is 0 until the disk
+is opened again, because a commit can be on the SSD that nobody knows of.
+
+**What can hold it back for long:** a table with less than a tenth to clear, a damaged one, or a copy of a
+move that was not finished.
+
+- **If the function panics,** the objects stay, and the table keeps its first mark. It is tried again with
+  the next number and after the next opening. All other tables are cleared.
+- **If there is no room** to write a table again, the others come first. They can make some.
+- **After a restart,** only tables that were not read for this number yet are read.
+- **If there is always something to merge,** one step in eight still reads a table, and one in eight writes
+  a table again without what was given away. A full disk leaves the second one out, because it has to make
+  as much room as it can first.
+
+On the test machine, with 8 million objects of 100 bytes, which take 1 GB:
+
+| What | Time |
+|---|---|
+| Reading everything. A twentieth is not needed, so nothing is written again | 2.2 to 2.4 s, half of it at rest |
+| Half is not needed, so everything is written again | 4.9 s, and 0.51 GB are free |
+| The other half is not needed either | 1.1 s, and nothing is left |
+
+| 128 callers that commit and 128 that read | Commits per second | Reads per second |
+|---|---|---|
+| Alone | 39,000 to 42,000 | 359,000 to 390,000 |
+| While everything is read again and again | 39,000 to 42,000 | 347,000 to 370,000 |
+
+As long as nothing was ever cleared out, there is no function that could be asked. Saving 8 million
+objects and merging them then took 12.2 seconds on average, and 12.0 before this was built, each measured
+ten times. With a function, it was about 4% more in three runs. The same measurement differs by up to 13%
+from run to run.
 
 ### Buffers for streams
 
@@ -613,10 +697,11 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
 5. **Done.** The pool of buffers for streams, and a flush every 64 MiB during an upload.
 6. **Done.** Checking versions, inside a disk. The store can offer it only after step 9, because only the
    new way of moving keeps the versions of objects.
-7. What a disk has to do when a partition moves, in two parts:
+7. **Done.** What a disk has to do when a partition moves or a collection is deleted, in two parts:
    - **Done.** Copy it out and in, give it away, own it and drop it. With crash tests: a crash and a
      failed flush at every step. Files have format version 4.
-   - Dropping old data is made new, and can also ask for each key whether it is still needed.
+   - **Done.** Clear out what is not needed, asking for each key. What was given away is cleaned as
+     before. Files have format version 5.
 
 **The store and the API**
 
@@ -1080,6 +1165,9 @@ memory → new tables      up to 20, any of them can hold any key
   store is.
 - **Threads.** A step is cut into up to 4 ranges, which are merged at the same time. Then there is
   one flush, and one manifest change makes all of it count.
+- **Turns.** Reading a table to [clear it out](#clearing-out-what-is-not-needed) and writing one again
+  without what was given away come last. But each of the two gets one step in eight, even if there is
+  always something to merge.
 - **Falling behind.** With more than 8 new tables, commits are slowed down, more with each table.
   With 20, saving memory tables waits, and commits wait with it.
 - **Failures.** A step that fails changes nothing and is tried again later. A table with a
@@ -1107,7 +1195,7 @@ Every file except `LOCK` starts with these 40 bytes:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Signature: `89 53 44 42 0D 0A 1A 0A` |
-| 8 | 2 | Format version, `4`. Stores with an older one cannot be opened |
+| 8 | 2 | Format version, `5`. Stores with an older one cannot be opened |
 | 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
@@ -1331,7 +1419,7 @@ change, so for example a finished compaction happens entirely or not at all. Its
 
 | Kind | The rest |
 |---|---|
-| `1` Table added | Number of keys (4) and of deletes among them (4), lowest commit number (8), cleaned commit number (8), level (1), reserved (1), start, place |
+| `1` Table added | Number of keys (4) and of deletes among them (4), lowest commit number (8), cleaned commit number (8), up to which number it is cleared (8) and was read (8), level (1), reserved (1), start, place |
 | `2` Table removed | Owner number (8) |
 | `3` WAL start | Number of the first WAL file that is still needed (8), number of its first group (8) |
 | `4` Saved | Last commit number in sorted tables (8) |
@@ -1344,6 +1432,7 @@ change, so for example a finished compaction happens entirely or not at all. Its
 | `11` Given up | A joint number (16) |
 | `12` Copy | Number of the move (16), the copied objects as in the WAL |
 | `13` Copy gone | Number of the move (16). The copy was dropped, or is among the tables now |
+| `14` Table replaced | Owner number of the table before (8), then the same as for `1`. The new one takes its place, also in the order. If it is the same table, only its two last numbers are new |
 
 The ranges are four lists, each with its count (4) in front:
 
@@ -1368,6 +1457,9 @@ The deepest level is `1`. New tables have level `0`, and are listed from oldest 
 The long hash of a key is SipHash-2-4 with 128 bits and the store's secret. Large values are recorded
 when their memory table is saved. Until then, they are only in the WAL. The same goes for ranges,
 for tables and copies that came with them, and for the notes about joint commits.
+
+The numbers up to which a table is cleared and was read are those of
+[Clearing out](#clearing-out-what-is-not-needed). They are `0` as long as everything is needed.
 
 A table is clean up to a commit number if it has nothing from ranges that were given away up to
 then. A range that was given away stays listed until every table is clean up to that commit, or
@@ -1654,7 +1746,8 @@ Roughly from the top layer down:
 | | `unfinished` | Decides how to go on with moves after a crash. Only for tests, until step 9 of the plan |
 | | `stream` | Values as streams, for upload and download |
 | | `buffers` | The pool of buffers for streams |
-| | `store` | A store's logic: `opening` and recovery, `commits`, which of them are allowed (`planned`), their `checks`, and in `shared` reading, saving tables and merging |
+| | `store` | A store's logic: `opening` and recovery, `commits`, which of them are allowed (`planned`), their `checks`, `clearing`, and in `shared` reading, saving tables and merging |
+| | `clearing` | Asks for keys whether they are still needed, and what is known about each table |
 | | `compaction` | Chooses and merges sorted tables |
 | | `levels` | Which sorted tables there are, and which of them can hold a key |
 | | `memtable` | Recent changes in memory |
@@ -1997,6 +2090,28 @@ These need nothing above them:
 - **Deliberate breaks.** Thirty-three rules were broken, one at a time, among them the order of the notes
   and each row of the table. The tests noticed all of them. For one, a test had been added just before.
 
+**[Clearing out](#clearing-out-what-is-not-needed)**
+
+- **The central check.** After each step of most tests, everything on every disk is really read: all
+  tables, memory tables, copies and the list of large values. Nothing may be there that was not needed at
+  a number that the disk has ever said, also before a crash.
+- **Step by step.** Exactly a tenth and a byte less, only deletes, only large values, everything and nothing.
+  The number goes up while a table is read, merged or saved. The function panics, a table is damaged, there
+  is no room, and there is always something to merge.
+- **With moves.** The two disks were told different numbers, a copy was made before and arrives after, waits
+  for long, or is made while large values go.
+- **Power cuts and failures** in every way in which a disk can fail, at every step of clearing out two
+  collections on two disks, in half of the cases while partitions move. Afterwards nothing that is needed
+  is missing, no slot is lost, and a new pass finishes, also after another crash in the middle of it.
+- **Random use.** The random test for moves also deletes collections and tells the disks one after the
+  other. Once all disks have said that nothing is left of one, it is forgotten, and nothing of it may ever
+  turn up again. By hand, 12,000 more runs were done, with 108,000 deleted collections, 24,000 moves and
+  1 million confirmed commits. Nothing was lost, and no disk ever said too much.
+- **With threads.** Many tasks use one collection after another while their partitions go round between
+  three disks. A disk without anything to do finishes, and closing does not wait for it.
+- **Deliberate breaks.** Thirty-six rules were broken, one at a time. The tests noticed thirty at once, and
+  the other six after tests for them were added or made stricter.
+
 **Space limits**
 
 - **Fill it up.** Write until refused. The limit must never be passed, and reads and deletes must
@@ -2080,8 +2195,13 @@ split into several crates:
   got slower for a single store. Two real SSDs are needed to see whether they are faster than one.
 - **A full store** that gives data away, and one that runs full while it takes some. In the new way, only
   a copy that does not fit is tested, and a full disk that drops one.
-- **Moves on a real disk.** All crashes of the new way are simulated. No real program was killed during
-  a move, and the measured moves were between two folders on one SSD.
+- **Moves and clearing out on a real disk.** All crashes of these are simulated. No real program was killed
+  during a move or while something was cleared out, and the measured moves were between two folders on one
+  SSD.
+- **Clearing out a large disk.** The largest one had 1 GB. How long it takes with 1 TB, and how much that
+  slows down reads that really come from the SSD, was not measured.
+- **A disk that cannot read a table** for another reason than damage leaves it alone until the next number
+  or the next opening, and tells nobody. Only `cleared` stays where it is.
 - **Damage in a copy.** Nobody reads the copy back before the old disk gives the partitions away. If the
   SSD has damaged it, that is noticed when it is read. Until the release, the old disk still has all of it.
 - **Other systems.** Nothing was tried on Linux yet.

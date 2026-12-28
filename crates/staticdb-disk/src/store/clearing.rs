@@ -38,16 +38,9 @@ pub(super) struct Next<'a> {
 }
 
 impl Store {
-    /// From now on, only objects for which this function gives `true` are needed. All others are
-    /// removed in the background, together with what is known about deleted keys. The number has to be
-    /// higher than all before, or nothing happens.
-    ///
-    /// Whoever calls this promises for each key that is not needed:
-    ///
-    /// - It is never needed again, not even with a higher number. See [`Shared::cleared`].
-    /// - No commit from after this call changes it, and nobody asks for it any more.
-    /// - Every later opening is told the same number or a higher one. See
-    ///   [`Opening::clearing`](super::Opening::clearing).
+    /// See [`crate::Store::clear_out`], which also says what the caller promises. Only the thread that
+    /// makes the commits calls this. So whatever was sent before is in memory by now, and nothing that is
+    /// not needed comes after it.
     pub fn clear_out(&mut self, number: ClearingNo, is_needed: IsNeeded) {
         let clearing = self.shared.clearing.write();
         let mut clearing = clearing.unwrap_or_else(PoisonError::into_inner);
@@ -67,12 +60,8 @@ impl Shared {
         Arc::clone(&clearing.unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Nothing that was not needed at this number can be on the disk any more. That stays true, also
-    /// after a crash, and if a copy arrives that another store made before. Once all stores say it,
-    /// it no longer matters what the function says about those keys.
-    ///
-    /// Something can hold it back for long: a table with too little to write it again, a damaged one,
-    /// or a copy from another store that nobody uses yet.
+    /// See [`crate::Store::cleared`]. Something can hold it back for long: a table with too little to
+    /// write it again, a damaged one, or a copy from another store that nobody uses yet.
     pub fn cleared(&self) -> ClearingNo {
         // A failed flush can have saved more than anybody knows here.
         if self.is_stopped() {

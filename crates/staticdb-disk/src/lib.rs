@@ -7,7 +7,8 @@
 //! It knows which keys it has, but nothing about other stores. Whoever uses several of them
 //! decides which one gets a commit, lets them save joint commits, and moves keys with a
 //! [`Transfer`]. Whole partitions move in small steps, from [`Store::close_partitions`] to
-//! [`Store::release_partitions`]. No file format is visible from outside.
+//! [`Store::release_partitions`]. Objects that nobody needs any more are removed in the background,
+//! see [`Store::clear_out`]. No file format is visible from outside.
 //!
 //! Only `staticdb` is meant for programs. This crate can change at any time.
 
