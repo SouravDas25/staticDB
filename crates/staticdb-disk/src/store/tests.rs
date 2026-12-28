@@ -3,6 +3,7 @@
 
 mod cached;
 mod checks;
+mod moves;
 mod versions;
 
 use super::commits::*;
