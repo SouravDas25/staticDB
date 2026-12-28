@@ -97,18 +97,16 @@ async fn closing_ends_a_pass_and_opening_goes_on() {
     store.compact().await.unwrap();
     let count = store.shared.saved_objects();
     let asked = Arc::new(AtomicU64::new(0));
-    let slow = |time: Duration| -> IsNeeded {
+    let slow = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |key| {
-            thread::sleep(time);
+        move |key: &[u8]| {
+            thread::sleep(Duration::from_millis(20));
             asked.fetch_add(1, Ordering::Relaxed);
             collection_of(key) >= 1
-        })
+        }
     };
     // One table alone would take more than two seconds.
-    store
-        .store
-        .clear_out(ClearingNo(1), slow(Duration::from_millis(20)));
+    store.store.clear_out(ClearingNo(1), Arc::new(slow));
     wait_for("a few questions", || asked.load(Ordering::Relaxed) > 5).await;
     let start = Instant::now();
     store.close().await;
@@ -117,7 +115,7 @@ async fn closing_ends_a_pass_and_opening_goes_on() {
 
     let opening = Arc::new(disk.after_kill());
     let (store, recovery) = store::Store::open_with(opening, SMALL, None, |opening| {
-        opening.clearing(ClearingNo(1), slow(Duration::ZERO))
+        opening.clearing(ClearingNo(1), from(1))
     })
     .unwrap();
     let store = super::super::Store::start(store, recovery).unwrap();
