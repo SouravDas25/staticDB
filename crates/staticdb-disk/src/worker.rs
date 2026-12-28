@@ -225,11 +225,6 @@ impl Store {
         self.shared.is_stopped()
     }
 
-    /// Whether it accepts only deletes.
-    pub fn is_full(&self) -> bool {
-        self.shared.is_full()
-    }
-
     /// How many tables are waiting to be merged, with those that came from other stores.
     pub fn waiting_tables(&self) -> usize {
         self.shared.waiting_tables()

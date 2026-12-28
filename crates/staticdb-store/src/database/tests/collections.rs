@@ -9,6 +9,7 @@ use crate::collections::{
     COLLECTIONS, CollectionNo, Collections, Entry, Keys, Lists, entries_on, make_list,
 };
 use crate::opening::{Source, open_stores};
+use staticdb_disk::OpenStore;
 use staticdb_files::fake::Work;
 use staticdb_types::testing::Random;
 
@@ -53,14 +54,14 @@ fn check_unique(lists: &[BTreeSet<(String, u32, bool)>]) {
 
 /// A database without threads, of which only the lists of collections are used. It opens the same
 /// way as any other.
-struct Quiet {
-    collections: Collections,
+pub(super) struct Quiet {
+    pub(super) collections: Collections,
     lists: Lists,
-    stores: usize,
+    pub(super) stores: Vec<(OpenStore, Recovery)>,
 }
 
 impl Quiet {
-    fn open(disks: &[FakeDisk], without_missing: bool) -> Result<Self, Error> {
+    pub(super) fn open(disks: &[FakeDisk], without_missing: bool) -> Result<Self, Error> {
         let source = |disk: &FakeDisk| {
             let disk = disk.clone();
             Source {
@@ -76,7 +77,7 @@ impl Quiet {
         Ok(Self {
             collections,
             lists,
-            stores: opened.stores.len(),
+            stores: opened.stores,
         })
     }
 
@@ -87,7 +88,7 @@ impl Quiet {
 
 /// What a program knows about the collections that it has created.
 #[derive(Debug, Clone, Default)]
-struct Story {
+pub(super) struct Story {
     /// It was told that these are there.
     sure: BTreeMap<String, (Keys, u32)>,
     /// These can be there or not. Each name can only be there with one of these kinds of keys.
@@ -103,7 +104,7 @@ impl Story {
     }
 
     /// The same with the real thing.
-    async fn create_in(
+    pub(super) async fn create_in(
         &mut self,
         database: &Database,
         name: &str,
@@ -168,7 +169,7 @@ impl Story {
     }
 
     /// The database was opened again. Whatever is there now was wanted, and stays.
-    fn after_opening(&mut self, collections: &Collections) {
+    pub(super) fn after_opening(&mut self, collections: &Collections) {
         for (name, keys, number) in collections.all().iter().map(fields) {
             let maybe = self.maybe.get(&name);
             assert!(
@@ -428,7 +429,7 @@ fn random_lives(seed: u64) -> [usize; 5] {
         fail_some(&mut random, &disks, 40);
         match Quiet::open(&disks, false) {
             Ok(mut database) => {
-                assert_eq!(database.stores, disks.len());
+                assert_eq!(database.stores.len(), disks.len());
                 story.after_opening(&database.collections);
                 fail_some(&mut random, &disks, 12);
                 for _ in 0..random.below(8) {
@@ -511,7 +512,11 @@ async fn a_failed_flush_ends_creating_until_the_next_opening() {
             .create_in(&database, "first", Keys::Plain)
             .await
             .unwrap();
-        database.commit(set("key", *b"value")).await.unwrap();
+        let first = database.collection("first").unwrap();
+        database
+            .commit(set(&first, "key", *b"value"))
+            .await
+            .unwrap();
         database.close().await;
         let mut database = reopen(&disks, &mut story, None);
         assert!(story.sure.contains_key("second"));
@@ -572,7 +577,9 @@ async fn every_store_is_needed_to_create_something() {
         .unwrap();
     let key = key_in(&database, 2, 0);
     disks[1].plan(Fault::Fail(2));
-    let error = database.commit(set(&key, *b"value")).await.unwrap_err();
+    let first = database.collection("first").unwrap();
+    let error = database.commit(set(&first, &key, *b"value")).await;
+    let error = error.unwrap_err();
     assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
     let result = story.create_in(&database, "second", Keys::Plain).await;
     assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
@@ -882,8 +889,12 @@ fn it_works_without_a_runtime() {
             .create_collection("orders", Keys::Plain)
             .await
             .unwrap();
-        database.commit(set("key", *b"value")).await.unwrap();
-        assert_eq!(value(&database, "key").await.unwrap(), b"value");
+        let orders = database.collection("orders").unwrap();
+        database
+            .commit(set(&orders, "key", *b"value"))
+            .await
+            .unwrap();
+        assert_eq!(value(&orders, "key").await.unwrap(), b"value");
         database.close().await;
     });
 }

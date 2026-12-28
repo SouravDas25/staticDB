@@ -1,6 +1,7 @@
 //! A database: several stores, usually one on each SSD, that are used as one.
 //!
-//! This is what programs use. Which store gets what is decided by the [`Router`].
+//! This is what programs use, together with the collections in it. Which store has what is known to
+//! the [`Router`].
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -11,18 +12,18 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::options::{Folder, Options, Settings};
-use crate::problems::{VALUE_TOO_LARGE, in_store, no_answer};
-use tokio::io::AsyncRead;
+use crate::problems::no_answer;
 use tokio::sync::oneshot;
 
+use crate::changes::Changes;
 use crate::collection::Collection;
 use crate::collections::Keys;
 use crate::mover::Mover;
 use crate::opening::{Source, open_stores};
 use crate::router::Router;
-use staticdb_disk::{BufferPool, Changes, Found, Recovery, Status, Upload, ValueStream};
+use staticdb_disk::{BufferPool, Recovery, Status};
 use staticdb_files::RealDisk;
-use staticdb_types::{Error, Object};
+use staticdb_types::Error;
 
 /// An open database.
 ///
@@ -31,16 +32,19 @@ use staticdb_types::{Error, Object};
 /// ```no_run
 /// # use staticdb_store as staticdb;
 /// # async fn example() -> Result<(), staticdb::Error> {
-/// use staticdb::{Changes, Database, DataType};
+/// use staticdb::{Changes, Database, DataType, Keys};
 ///
 /// let database = Database::open("my-data").await?;
+/// let users = database.create_collection("users", Keys::Plain).await?;
+/// let orders = database.create_collection("orders", Keys::WithPartition).await?;
 ///
+/// // Both have the partition key `user1`, so they can be saved together.
 /// let mut changes = Changes::new();
-/// changes.set("user1", *b"Ana", DataType::label("text/plain")?)?;
-/// changes.delete("user2")?;
+/// changes.set(&users, "user1", *b"Ana", DataType::label("text/plain")?)?;
+/// changes.set(&orders, ("user1", "order-17"), *b"2 lamps", DataType::Block)?;
 /// database.commit(changes).await?;
 ///
-/// let user = database.get("user1").await?.expect("it was just saved");
+/// let user = users.get("user1").await?.expect("it was just saved");
 /// assert_eq!(&user.bytes[..], b"Ana");
 /// database.close().await;
 /// # Ok(())
@@ -170,25 +174,26 @@ impl Database {
     /// * [`Error::TooLarge`]: there are a million collections already.
     pub async fn create_collection(&self, name: &str, keys: Keys) -> Result<Collection, Error> {
         let entry = self.router.create_collection(name, keys).await?;
-        Ok(Collection::new(entry))
+        Ok(Collection::new(&self.router, entry))
     }
 
     /// The collection with this name, if there is one. It only looks in memory.
     #[must_use]
     pub fn collection(&self, name: &str) -> Option<Collection> {
         let entry = self.router.collections().find(name)?;
-        Some(Collection::new(entry))
+        Some(Collection::new(&self.router, entry))
     }
 
     /// All collections, in the order of their names.
     #[must_use]
     pub fn collections(&self) -> Vec<Collection> {
         let all = self.router.collections().all().into_iter();
-        all.map(Collection::new).collect()
+        all.map(|entry| Collection::new(&self.router, entry))
+            .collect()
     }
 
-    /// Saves all of these changes together or none of them, whichever folders they are in.
-    /// Once it returns `Ok`, they survive a crash or power cut.
+    /// Saves all of these changes together or none of them. Once it returns `Ok`, they survive a
+    /// crash or power cut.
     ///
     /// Commits that are waiting at the same time are saved with one flush.
     ///
@@ -201,120 +206,16 @@ impl Database {
     /// * [`Error::StoreFull`]: nothing changed. Deleting still works.
     /// * [`Error::TooLarge`]: a value is over [`Options::largest_value`], or the places of all
     ///   large values together do not fit in one commit.
-    /// * [`Error::Invalid`]: a value was uploaded to another database.
+    /// * [`Error::Invalid`]: a collection or an uploaded value is from another database.
     /// * [`Error::ResultUnknown`]: opening the database again shows whether it was saved.
-    /// * [`Error::Unavailable`]: nothing changed. A folder is missing, or the database has to
-    ///   be opened again.
+    /// * [`Error::Unavailable`]: nothing changed. The folder for this partition key is missing, or
+    ///   the database has to be opened again.
     pub async fn commit(&self, changes: Changes) -> Result<(), Error> {
-        let result = self.router.commit(changes).await;
+        let Some((partition_key, changes)) = changes.for_disk(&self.router)? else {
+            return Ok(());
+        };
+        let result = self.router.commit(&partition_key, changes).await;
         self.router.count_refused(result)
-    }
-
-    /// Reads a value from this stream and writes it to the disk while it arrives, so it
-    /// never has to fit in memory. It belongs to no key until it is committed with
-    /// [`Changes::set_uploaded`].
-    ///
-    /// The key says on which disk it is written. If the value is committed for another key
-    /// after all, it may have to be copied.
-    ///
-    /// Give the size if it is known. Then there is certain to be room for all of it, and an
-    /// upload that ends too early is noticed.
-    ///
-    /// Unless the size is known to be under 255 KiB, it waits if too many streams are open. See
-    /// [`Options::stream_memory`].
-    ///
-    /// If this fails or the caller stops waiting, nothing is left behind.
-    ///
-    /// ```no_run
-    /// # use staticdb_store as staticdb;
-    /// # async fn example(database: staticdb::Database) -> Result<(), staticdb::Error> {
-    /// # let video: &[u8] = &[];
-    /// use staticdb::{Changes, DataType};
-    ///
-    /// let value = database.upload("video1", video, None).await?;
-    /// let mut changes = Changes::new();
-    /// changes.set_uploaded("video1", value, DataType::label("video/mp4")?)?;
-    /// database.commit(changes).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// * [`Error::Input`]: the stream could not be read.
-    /// * [`Error::Invalid`]: the value does not have the size that was given, or this can never
-    ///   be a key.
-    /// * [`Error::TooLarge`]: it is over the limit for one value.
-    /// * [`Error::StoreFull`]: there is no room for it.
-    /// * [`Error::NotSaved`]: it could not be written. It is safe to try again.
-    /// * [`Error::Unavailable`]: a folder is missing, or the database has to be opened again.
-    pub async fn upload(
-        &self,
-        key: impl AsRef<[u8]>,
-        input: impl AsyncRead,
-        size: Option<u64>,
-    ) -> Result<Upload, Error> {
-        let router = &self.router;
-        let store = router.store_of(key.as_ref())?;
-        if size.is_some_and(|size| size > router.largest_value()) {
-            return Err(VALUE_TOO_LARGE);
-        }
-        let upload = store.upload(input, size, router.largest_value(), router.buffers());
-        router.count_refused(upload.await)
-    }
-
-    /// The object of this key, or `None` if there is none. It never waits for commits. The key
-    /// can be text or any other bytes.
-    ///
-    /// The whole value is read into memory. See [`Database::get_stream`] for large ones.
-    ///
-    /// # Errors
-    ///
-    /// * [`Error::Invalid`] or [`Error::TooLarge`]: this can never be a key.
-    /// * [`Error::Damaged`]: the disk no longer has what was written to it. Other keys
-    ///   can still be read.
-    /// * [`Error::Unavailable`]: the folder that has the key is missing, or nobody can tell
-    ///   whether its last change was saved.
-    /// * [`Error::Io`]: the disk could not be read.
-    pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Object>, Error> {
-        self.find(key.as_ref()).await
-    }
-
-    async fn find(&self, key: &[u8]) -> Result<Option<Object>, Error> {
-        let mut route = self.router.route(key)?;
-        loop {
-            let store = self.router.next_store(&mut route)?;
-            let found = store.get(key).await;
-            let found = found.map_err(|error| in_store(error, store.number()))?;
-            if let Found::Here(object) = found {
-                return Ok(object);
-            }
-        }
-    }
-
-    /// The value of this key as a stream, or `None` if there is none. Large values are read
-    /// bit by bit, so they never have to fit in memory.
-    ///
-    /// It waits if too many streams of large values are open. See
-    /// [`Options::stream_memory`].
-    ///
-    /// # Errors
-    ///
-    /// The same as for [`Database::get`].
-    pub async fn get_stream(&self, key: impl AsRef<[u8]>) -> Result<Option<ValueStream>, Error> {
-        self.find_stream(key.as_ref()).await
-    }
-
-    async fn find_stream(&self, key: &[u8]) -> Result<Option<ValueStream>, Error> {
-        let mut route = self.router.route(key)?;
-        loop {
-            let store = self.router.next_store(&mut route)?;
-            let found = store.get_stream(key, self.router.buffers()).await;
-            let found = found.map_err(|error| in_store(error, store.number()))?;
-            if let Found::Here(value) = found {
-                return Ok(value);
-            }
-        }
     }
 
     /// Merges everything, so that replaced and deleted data takes no space any more. It
@@ -411,11 +312,13 @@ impl Database {
         all
     }
 
-    /// Saves the commits that are waiting and unlocks the folders.
+    /// Saves the commits that are waiting and unlocks the folders. A [`Collection`] that somebody
+    /// still has does not keep them locked. It gives [`Error::Unavailable`] from now on, and so do
+    /// reads and uploads that have begun, if they still need the disk.
     ///
-    /// Dropping the database does the same in the background. No confirmed commit is lost
-    /// either way, but only after `close` is it certain that the folders can be opened
-    /// again.
+    /// Dropping the database does the same in the background, but then reads and uploads that have
+    /// begun keep the folders locked until they end. No confirmed commit is lost either way, but
+    /// only after `close` is it certain that the folders can be opened again.
     pub async fn close(mut self) {
         if let Some(mover) = self.mover.take() {
             // It finishes the step that it is at.
@@ -430,6 +333,7 @@ impl Database {
             }
         }
         self.router.close_lists().await;
+        self.router.end();
         let stores = self.router.stores().iter();
         let closed: Vec<_> = stores.filter_map(|store| store.close()).collect();
         drop(self);
@@ -437,5 +341,13 @@ impl Database {
             // It fails only if the thread panicked, and then it is gone as well.
             let _ = closed.await;
         }
+    }
+}
+
+impl Drop for Database {
+    /// Nobody can use a collection any more. The stores close themselves once nobody works with
+    /// them.
+    fn drop(&mut self) {
+        self.router.end();
     }
 }

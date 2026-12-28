@@ -11,6 +11,8 @@
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod address;
+mod changes;
 mod collection;
 mod collections;
 mod database;
@@ -23,9 +25,11 @@ mod placement;
 mod problems;
 mod router;
 
+pub use address::Address;
+pub use changes::Changes;
 pub use collection::Collection;
 pub use collections::Keys;
 pub use database::Database;
 pub use options::{Folder, Options};
-pub use staticdb_disk::{Changes, Fill, Recovery, Status, Upload, ValueStream};
+pub use staticdb_disk::{Fill, Recovery, Status, Upload, ValueStream};
 pub use staticdb_types::{DataType, Error, Label, Object};

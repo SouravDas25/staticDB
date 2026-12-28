@@ -4,15 +4,19 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::*;
+use crate::address::Address;
+use crate::changes::Changes;
+use crate::collection::Collection;
+use crate::collections::Keys;
 use crate::database::Database;
 use crate::database::tests::{
-    SMALL_STEPS, key_in, new_disks, open, open_with, set, some_cache, value,
+    SMALL_STEPS, key_in, new_disks, open, open_with, plain, pull_the_plug, set, some_cache, value,
 };
 use crate::members::StoreFile;
 use crate::options::{Options, Settings};
 use crate::placement::{ByRoom, tests::RoundRobin};
 use staticdb_files::fake::{FakeDisk, Fault};
-use staticdb_types::testing::{ODD_GROUP, Random, in_group, odd_key};
+use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
 use staticdb_types::{DataType, Key, KeyHash};
 
 fn range(first: u64, last: u64) -> HashRange {
@@ -321,63 +325,119 @@ fn value_of(number: u64, round: u64) -> Vec<u8> {
     value
 }
 
-fn key(number: u64) -> Key {
+/// The partition key and the key of an object.
+fn place_of(number: u64) -> (Key, Key) {
     let odd = odd_key(number as usize);
+    let text = number.to_string().into_bytes();
     match number % 10 {
-        // Two large groups that have to stay together.
-        0 => in_group("group", number.to_string()),
-        1 => in_group(ODD_GROUP, odd),
-        2 | 3 => odd,
-        _ => Key::from(format!("key{number}").as_bytes()),
+        // Two large partitions. The first one has large values, so it is larger than a step.
+        0 => (b"group".into(), text),
+        1 => (ODD_GROUP.into(), odd),
+        2 | 3 => (odd, b"one".into()),
+        _ => (format!("user{}", number / 10).into_bytes(), text),
     }
 }
 
 const KEYS: u64 = 1500;
 
-/// Tasks that change random keys all the time and read them back, until they are stopped. A
-/// key must always have the value that was confirmed last.
+/// Every object is in both of these collections, under the same address. Only the last byte of the
+/// value says in which one.
+async fn both(database: &Database) -> [Collection; 2] {
+    let mut all = Vec::new();
+    for name in ["orders", "notes"] {
+        let created = database.create_collection(name, Keys::WithPartition).await;
+        all.push(created.unwrap());
+    }
+    all.try_into().unwrap()
+}
+
+/// Changes these objects, which have the same partition key, in both collections.
+fn change(both: &[Collection; 2], numbers: &[(u64, u64)]) -> Changes {
+    let mut changes = Changes::new();
+    for &(number, round) in numbers {
+        let (partition_key, key) = place_of(number);
+        for (collection, mark) in both.iter().zip([1, 2]) {
+            let mut value = value_of(number, round);
+            *value.last_mut().unwrap() = mark;
+            let address = (&partition_key, &key);
+            let result = changes.set(collection, address, value, DataType::Block);
+            result.unwrap();
+        }
+    }
+    changes
+}
+
+/// Whether both collections have the value of this round.
+async fn is_there(both: &[Collection; 2], number: u64, round: u64) -> bool {
+    let (partition_key, key) = place_of(number);
+    let mut is_right = true;
+    for (collection, mark) in both.iter().zip([1, 2]) {
+        let mut expected = value_of(number, round);
+        *expected.last_mut().unwrap() = mark;
+        is_right &= value(collection, (&partition_key, &key)).await == Some(expected);
+    }
+    is_right
+}
+
+/// Tasks that change random objects all the time and read them back, until they are stopped. An
+/// object must always have the value that was confirmed last.
 struct Load {
     is_over: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// The last round that was confirmed, for each key.
+    /// The last round that was confirmed, for each object.
     rounds: Arc<Vec<AtomicU64>>,
 }
 
 impl Load {
     async fn start(database: &Arc<Database>) -> Self {
-        let mut changes = Changes::new();
+        let all = both(database).await;
+        // Objects with the same partition key can change together.
+        let mut groups = std::collections::BTreeMap::<Key, Vec<u64>>::new();
         for number in 0..KEYS {
-            let value = value_of(number, 0);
-            changes.set(key(number), value, DataType::Block).unwrap();
+            groups.entry(place_of(number).0).or_default().push(number);
         }
-        database.commit(changes).await.unwrap();
+        for numbers in groups.values() {
+            let numbers: Vec<_> = numbers.iter().map(|number| (*number, 0)).collect();
+            database.commit(change(&all, &numbers)).await.unwrap();
+        }
         let is_over = Arc::<AtomicBool>::default();
         let rounds: Arc<Vec<_>> = Arc::new((0..KEYS).map(|_| AtomicU64::new(0)).collect());
         let tasks = (0..8).map(|task| {
-            let database = Arc::clone(database);
+            let (database, all) = (Arc::clone(database), all.clone());
             let (is_over, rounds) = (Arc::clone(&is_over), Arc::clone(&rounds));
+            // Each task has objects of its own, but the large partitions are shared by all.
+            let own = groups.values().map(|numbers| -> Vec<_> {
+                let own = numbers.iter().filter(|number| *number % 8 == task);
+                own.copied().collect()
+            });
+            let own: Vec<_> = own.filter(|numbers| !numbers.is_empty()).collect();
             tokio::spawn(async move {
                 let mut random = Random(task);
-                // Each task has keys of its own.
-                let mut own = || {
-                    let number = random.below(KEYS as usize / 8) as u64;
-                    number * 8 + task
-                };
                 while !is_over.load(Ordering::Relaxed) {
-                    let mut numbers: Vec<_> = (0..4).map(|_| own()).collect();
+                    // A store gets nothing while many of its tables are not merged yet. Without any
+                    // break, these tasks could keep it like that for a long time.
+                    let is_busy = |store: Status| store.unmerged_tables > 4;
+                    while database.stores().into_iter().any(is_busy) {
+                        tokio::task::yield_now().await;
+                    }
+                    // The large partitions change more often than others.
+                    let group = match random.chance(20) {
+                        true => own.iter().max_by_key(|numbers| numbers.len()).unwrap(),
+                        false => &own[random.below(own.len())],
+                    };
+                    let mut numbers: Vec<_> =
+                        (0..2).map(|_| group[random.below(group.len())]).collect();
                     numbers.sort_unstable();
                     numbers.dedup();
-                    let mut changes = Changes::new();
-                    for &number in &numbers {
-                        let round = rounds[number as usize].load(Ordering::Relaxed) + 1;
-                        let value = value_of(number, round);
-                        changes.set(key(number), value, DataType::Block).unwrap();
-                    }
-                    database.commit(changes).await.unwrap();
-                    for number in numbers {
-                        let round = rounds[number as usize].fetch_add(1, Ordering::Relaxed) + 1;
-                        let found = value(&database, &key(number)).await;
-                        assert!(found == Some(value_of(number, round)), "key {number}");
+                    let next = |&number: &u64| {
+                        let round = rounds[number as usize].load(Ordering::Relaxed);
+                        (number, round + 1)
+                    };
+                    let next: Vec<_> = numbers.iter().map(next).collect();
+                    database.commit(change(&all, &next)).await.unwrap();
+                    for (number, round) in next {
+                        rounds[number as usize].store(round, Ordering::Relaxed);
+                        assert!(is_there(&all, number, round).await, "object {number}");
                     }
                 }
             })
@@ -401,9 +461,9 @@ impl Load {
 }
 
 async fn check(database: &Database, rounds: &[u64]) {
+    let all = both(database).await;
     for (number, &round) in (0..).zip(rounds) {
-        let found = value(database, &key(number)).await;
-        assert!(found == Some(value_of(number, round)), "key {number}");
+        assert!(is_there(&all, number, round).await, "object {number}");
     }
 }
 
@@ -455,8 +515,82 @@ async fn move_to_new_folders(options: Options) {
         .iter()
         .map(|store| store.large_values)
         .sum::<usize>();
-    assert_eq!(large as u64, KEYS / 50);
+    // Each of them is in two collections.
+    assert_eq!(large as u64, 2 * KEYS / 50);
     database.close().await;
+}
+
+/// Tasks create collections and use them at once, while others change objects all the time and data
+/// moves to two new disks. Then the power goes off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn collections_are_created_while_partitions_move() {
+    const MADE: u32 = 60;
+    for seed in 0..3 {
+        let options = some_cache(seed);
+        let mut disks = new_disks(1);
+        let database = Arc::new(open(&disks, options.clone()).await.unwrap());
+        Load::start(&database).await.stop().await;
+        Arc::into_inner(database).unwrap().close().await;
+        disks.extend([20, 30].map(FakeDisk::new));
+        let database = Arc::new(open(&disks, options.clone()).await.unwrap());
+        let load = Load::start(&database).await;
+        let kind = |number: u32| [Keys::Plain, Keys::WithPartition][number as usize % 2];
+        let tasks = (0..12).map(|task| {
+            let database = Arc::clone(&database);
+            tokio::spawn(async move {
+                let mut saved = Vec::new();
+                for round in 0..40 {
+                    let number = (task * 7 + round) % MADE;
+                    let name = format!("made {number}");
+                    let made = database.create_collection(&name, kind(number)).await;
+                    let made = made.unwrap();
+                    let user = format!("user{task}-{round}");
+                    let text = format!("{name} {user}").into_bytes();
+                    let changes = match kind(number) {
+                        Keys::Plain => set(&made, &user, text.clone()),
+                        Keys::WithPartition => set(&made, (&user, "one"), text.clone()),
+                    };
+                    database.commit(changes).await.unwrap();
+                    saved.push((name, user, text));
+                }
+                saved
+            })
+        });
+        let tasks: Vec<_> = tasks.collect();
+        let mut saved = Vec::new();
+        for task in tasks {
+            saved.extend(task.await.unwrap());
+        }
+        let is_fair = |share: &f64| (share - 1.0 / 3.0).abs() < 0.1;
+        wait_for("equal shares", || shares(&database).iter().all(is_fair)).await;
+        let rounds = load.stop().await;
+        disks = pull_the_plug(&disks, &mut Random(seed));
+        drop(database);
+
+        let database = open(&disks, options).await.unwrap();
+        check(&database, &rounds).await;
+        assert_eq!(database.collections().len(), MADE as usize + 2);
+        for (name, user, text) in &saved {
+            let made = database.collection(name).unwrap();
+            let found = match made.keys() {
+                Keys::Plain => value(&made, user).await,
+                Keys::WithPartition => value(&made, (user, "one")).await,
+            };
+            assert_eq!(found.as_ref(), Some(text));
+        }
+        // Each object is in its own collection only.
+        for made in database.collections() {
+            let (_, user, text) = &saved[made.entry().number.0 as usize];
+            let found = match made.keys() {
+                Keys::Plain => value(&made, user).await,
+                Keys::WithPartition => value(&made, (user, "one")).await,
+            };
+            let is_its_own =
+                String::from_utf8_lossy(text).starts_with(&format!("{} ", made.name()));
+            assert_eq!(found.is_some(), is_its_own);
+        }
+        database.close().await;
+    }
 }
 
 /// Everything moves out of one folder. Afterwards, the database works without it.
@@ -512,9 +646,10 @@ async fn nothing_moves_to_a_store_that_may_be_off_the_list() {
     for step in 1..60 {
         let disks = new_disks(3);
         let database = open(&disks, Options::default()).await.unwrap();
+        let plain = plain(&database).await;
         let keys: Vec<_> = (0..30).map(|number| format!("key{number}")).collect();
         for key in &keys {
-            database.commit(set(key, *b"old")).await.unwrap();
+            database.commit(set(&plain, key, *b"old")).await.unwrap();
         }
         // Only what happens on the last disk fails. The second one gets the list before it.
         disks[2].plan(Fault::Fail(step));
@@ -531,7 +666,7 @@ async fn nothing_moves_to_a_store_that_may_be_off_the_list() {
         let mut expected = Vec::with_capacity(keys.len());
         for key in &keys {
             // If the disk has stopped, some of these are refused.
-            let result = database.commit(set(key, *b"new")).await;
+            let result = database.commit(set(&plain, key, *b"new")).await;
             expected.push(if result.is_ok() { b"new" } else { b"old" });
         }
         if result.is_err() {
@@ -546,12 +681,9 @@ async fn nothing_moves_to_a_store_that_may_be_off_the_list() {
         let is_gone = disks[1..].iter().any(|disk| !is_listed(disk));
         let some = &disks[usize::from(is_gone)..];
         let database = open(some, Options::default()).await.unwrap();
+        let plain = database.collection("plain").unwrap();
         for (key, expected) in keys.iter().zip(&expected) {
-            assert_eq!(
-                value(&database, key).await.unwrap(),
-                *expected,
-                "step {step}"
-            );
+            assert_eq!(value(&plain, key).await.unwrap(), *expected, "step {step}");
         }
         database.close().await;
     }
@@ -592,10 +724,7 @@ async fn any_strategy_is_safe() {
         rounds = load.stop().await;
         check(&database, &rounds).await;
         // The program ends in the middle of moving.
-        disks = disks
-            .iter()
-            .map(|disk| disk.after_power_cut(seed))
-            .collect();
+        disks = pull_the_plug(&disks, &mut Random(seed));
         drop(database);
     }
     // Any other strategy can go on from there.
@@ -610,17 +739,19 @@ async fn any_strategy_is_safe() {
 async fn emptying_can_fail() {
     let disks = new_disks(2);
     let database = open(&disks, Options::default()).await.unwrap();
+    let plain = plain(&database).await;
     let key = key_in(&database, 1, 0);
-    database.commit(set(&key, *b"value")).await.unwrap();
+    database.commit(set(&plain, &key, *b"value")).await.unwrap();
     disks[0].plan(Fault::Fail(2));
-    let error = database.commit(set(&key, *b"new")).await.unwrap_err();
+    let error = database.commit(set(&plain, &key, *b"new")).await;
+    let error = error.unwrap_err();
     assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
     let error = database.drain(1).await.unwrap_err();
     assert!(matches!(error, Error::Unavailable), "{error}");
     // The other one has nowhere to go to.
     let error = database.drain(2).await.unwrap_err();
     assert!(matches!(error, Error::StoreFull(_)), "{error}");
-    assert_eq!(value(&database, &key).await.unwrap(), b"value");
+    assert_eq!(value(&plain, &key).await.unwrap(), b"value");
     database.close().await;
 }
 
@@ -633,22 +764,32 @@ async fn a_scan_finds_the_same_as_readers() {
     let hasher = shared.hasher();
     let mut random = Random(5);
     let mut model = std::collections::BTreeMap::new();
-    for _ in 0..120 {
+    let all = both(&database).await;
+    for _ in 0..500 {
+        // All changes of a commit have the same partition key.
+        let (partition_key, _) = place_of(random.below(300) as u64);
         let mut changes = Changes::new();
-        for _ in 0..10 {
-            let name = key(random.below(300) as u64);
-            let place = (hasher.hash(&name), name.clone());
+        for _ in 0..1 + random.below(5) {
+            let collection = &all[random.below(2)];
+            let key = odd_key(random.below(10));
+            let address = Address::from((&partition_key, &key));
+            let name = address.key_in(collection.entry()).unwrap();
+            let place = (hasher.hash(&name), name);
             if random.chance(30) {
-                changes.delete(&name).unwrap();
+                changes.delete(collection, address).unwrap();
                 model.remove(&place);
             } else {
                 let count = random.below(400);
                 let bytes = random.bytes(count);
-                changes.set(&name, bytes.clone(), DataType::Block).unwrap();
+                let result = changes.set(collection, address, bytes.clone(), DataType::Block);
+                result.unwrap();
                 model.insert(place, bytes);
             }
         }
         database.commit(changes).await.unwrap();
+        if model.is_empty() {
+            continue;
+        }
 
         let mut ends = [KeyHash(random.next()), KeyHash(random.next())];
         ends.sort_unstable();

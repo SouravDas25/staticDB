@@ -14,8 +14,7 @@ pub const MAX_CHANGES: usize = 64 << 20;
 pub const CHANGE_HEAD: usize = 8;
 
 /// A value that was uploaded, but does not belong to a key yet. A large one is on the disk
-/// already. Made with `Database::upload`, and used with
-/// [`Changes::set_uploaded`].
+/// already. Made with `Collection::upload`, and used with `Changes::set_uploaded`.
 ///
 /// If it is dropped without being committed, its space is free again.
 #[derive(Debug)]
@@ -39,7 +38,7 @@ impl Upload {
     }
 }
 
-/// Changes that are saved together or not at all.
+/// Changes that are saved together or not at all, all of them in one store.
 ///
 /// Each key is held once, with its last change. Cloning does not copy the values,
 /// so it is cheap to keep a copy for trying again.
@@ -85,7 +84,7 @@ impl Changes {
     /// Adds or replaces a value. The key can be text or any other bytes.
     ///
     /// Values over 256 KiB are written to the disk on their own before the commit. If they
-    /// do not fit in memory, use `Database::upload` instead.
+    /// do not fit in memory, use [`crate::Store::upload`] instead.
     ///
     /// # Errors
     ///
@@ -129,7 +128,6 @@ impl Changes {
     }
 
     /// What one store saves when keys move.
-    #[doc(hidden)]
     pub fn handing_over(handover: Handover) -> Result<Self, Error> {
         let size = CHANGE_HEAD + handover.encode().len();
         if size > MAX_CHANGES {
@@ -142,47 +140,11 @@ impl Changes {
         })
     }
 
-    #[doc(hidden)]
     pub fn handover(&self) -> Option<&Handover> {
         self.handover.as_deref()
     }
 
-    /// Adds a change that was in another commit before.
-    #[doc(hidden)]
-    pub fn add(&mut self, key: Key, change: Change) {
-        self.size += change_size(&key, &change);
-        let before = self.by_key.insert(key, change);
-        assert!(before.is_none(), "each key is only in one of them");
-    }
-
-    /// Splits a commit by what this says about each key.
-    #[doc(hidden)]
-    pub fn split(self, part_of: impl Fn(&[u8]) -> usize) -> Vec<(usize, Self)> {
-        let mut parts = BTreeMap::<usize, Self>::new();
-        for (key, change) in self.by_key {
-            parts.entry(part_of(&key)).or_default().add(key, change);
-        }
-        parts.into_iter().collect()
-    }
-
-    /// Puts a commit together again that was split.
-    #[doc(hidden)]
-    pub fn join(parts: Vec<(usize, Self)>) -> Self {
-        let mut all = Self::default();
-        for (_, part) in parts {
-            if all.by_key.is_empty() {
-                all = part;
-                continue;
-            }
-            for (key, change) in part.by_key {
-                all.add(key, change);
-            }
-        }
-        all
-    }
-
     /// The keys whose value was uploaded, but not to this place.
-    #[doc(hidden)]
     pub fn uploaded_elsewhere(&self, is_here: impl Fn(&Place) -> bool) -> Vec<(Key, Arc<Place>)> {
         let mut elsewhere = Vec::new();
         for (key, change) in &self.by_key {
@@ -207,31 +169,26 @@ impl Changes {
         self.by_key.is_empty() && self.handover.is_none()
     }
 
-    #[doc(hidden)]
     pub const fn size(&self) -> usize {
         self.size
     }
 
-    #[doc(hidden)]
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Change)> {
         self.by_key.iter().map(|(key, change)| (&**key, change))
     }
 
     /// Whether there are values that need room, other than those that are on the disk
     /// already.
-    #[doc(hidden)]
     pub fn needs_room(&self) -> bool {
         let mut changes = self.by_key.values();
         changes.any(|change| matches!(change, Change::Set(_)))
     }
 
     /// Whether there are values that were uploaded before.
-    #[doc(hidden)]
     pub fn has_uploaded(&self) -> bool {
         self.uploaded().next().is_some()
     }
 
-    #[doc(hidden)]
     pub fn uploaded(&self) -> impl Iterator<Item = &Place> {
         self.by_key.values().filter_map(|change| match change {
             Change::SetLarge(_, large) => Some(&**large),
@@ -240,7 +197,6 @@ impl Changes {
     }
 
     /// The size of the largest value that is not on the disk yet.
-    #[doc(hidden)]
     #[must_use]
     pub fn largest(&self) -> u64 {
         let sizes = self.by_key.values().map(|change| match change {
@@ -251,13 +207,11 @@ impl Changes {
     }
 
     /// The keys that are changed.
-    #[doc(hidden)]
     pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
         self.by_key.keys().map(|key| &**key)
     }
 
     /// The values that are too large for sorted tables, but not on the disk yet.
-    #[doc(hidden)]
     pub fn large(&self, most_small: usize) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.by_key
             .iter()
@@ -270,7 +224,6 @@ impl Changes {
     }
 
     /// Puts a value that is on the right disk now in the place of the one from before.
-    #[doc(hidden)]
     pub fn set_large(&mut self, key: &[u8], large: Place) -> Result<(), Error> {
         let data_type = match self.by_key.get(key) {
             Some(Change::Set(object)) => object.data_type.clone(),

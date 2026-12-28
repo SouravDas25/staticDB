@@ -5,9 +5,10 @@ use tokio::io::AsyncReadExt;
 use super::*;
 use staticdb_types::testing::Random;
 
-fn uploaded(key: &str, value: Upload) -> Changes {
+fn uploaded(collection: &Collection, key: &str, value: Upload) -> Changes {
     let mut changes = Changes::new();
-    changes.set_uploaded(key, value, DataType::Block).unwrap();
+    let result = changes.set_uploaded(collection, key, value, DataType::Block);
+    result.unwrap();
     changes
 }
 
@@ -39,9 +40,10 @@ async fn streams_and_copies_share_one_pair_of_buffers() {
     };
     let database = open(&new_disks(3), options).await.unwrap();
     let buffers = Arc::clone(database.router.buffers());
+    let plain = plain(&database).await;
     let database = Arc::new(database);
     let tasks = (0..30).map(|task| {
-        let database = Arc::clone(&database);
+        let (database, plain) = (Arc::clone(&database), plain.clone());
         tokio::spawn(async move {
             let mut random = Random(task);
             for round in 0..5 {
@@ -50,10 +52,11 @@ async fn streams_and_copies_share_one_pair_of_buffers() {
                 let size = random.chance(50).then_some(count as u64);
                 // Most of the time, the second key belongs to another store.
                 let first = format!("first {task} {round}");
-                let value = database.upload(&first, &bytes[..], size).await.unwrap();
+                let value = plain.upload(&first, &bytes[..], size).await.unwrap();
                 let key = format!("key {task} {round}");
-                database.commit(uploaded(&key, value)).await.unwrap();
-                let mut stream = database.get_stream(&key).await.unwrap().unwrap();
+                let changes = uploaded(&plain, &key, value);
+                database.commit(changes).await.unwrap();
+                let mut stream = plain.get_stream(&key).await.unwrap().unwrap();
                 let mut found = Vec::with_capacity(count);
                 stream.read_to_end(&mut found).await.unwrap();
                 assert!(found == bytes);

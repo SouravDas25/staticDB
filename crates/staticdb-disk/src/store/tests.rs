@@ -1442,10 +1442,21 @@ fn save_all(store: &mut Store) -> Result<(), Error> {
 /// Only the changes to keys that the store has.
 fn own_changes(store: &Store, random: &mut Random) -> Changes {
     let territory = store.shared().territory();
-    let is_elsewhere = |key: &[u8]| !territory.own.contains(store.shared().hasher.hash(key));
-    let parts = random_changes(random).split(|key| usize::from(is_elsewhere(key)));
-    let own = parts.into_iter().find(|(part, _)| *part == 0);
-    own.map(|(_, changes)| changes).unwrap_or_default()
+    let mut own = Changes::new();
+    for (key, change) in random_changes(random).iter() {
+        if !territory.own.contains(store.shared().hasher.hash(key)) {
+            continue;
+        }
+        let result = match change {
+            KeyChange::Set(object) => {
+                own.set(key, Arc::clone(&object.bytes), object.data_type.clone())
+            }
+            KeyChange::Delete => own.delete(key),
+            KeyChange::SetLarge(..) => panic!("it is only used before the commit"),
+        };
+        result.unwrap();
+    }
+    own
 }
 
 /// Keys that are not text come back from everywhere: from memory, the WAL, new and merged

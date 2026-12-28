@@ -1,14 +1,14 @@
-//! Decides which store gets what: which one has a key, where the parts of a commit go, and in
-//! which order.
+//! Finds the store for everything that has to be read or saved, and is what all parts of an open
+//! database share.
 //!
-//! Every key belongs to one store. A commit is split by where its keys belong. If all of them
-//! are in one store, that store saves it on its own. Otherwise it is a joint commit, which all
-//! of its stores save together or not at all.
+//! All changes of a commit have the same partition key, so they are in one partition. It is always
+//! in one store, which saves the commit on its own. Only a partition that moves needs two stores at
+//! the same time. They hand it over with a joint commit, which both save or none.
 
 use std::io;
 use std::ops::RangeInclusive;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 
 use crate::problems::{VALUE_TOO_LARGE, no_answer, wrong};
@@ -20,7 +20,7 @@ use crate::opening::Opened;
 use crate::partitions::{Partitioner, Table};
 use staticdb_disk::{BufferPool, Changes, QueuePlace, Store, Ticket};
 use staticdb_joint::{JointHead, JointNo, Reply, Then};
-use staticdb_types::{Error, Partition, check_key, split_key};
+use staticdb_types::{Error, Partition};
 
 /// What everybody shares who works for the database.
 pub(crate) struct Router {
@@ -31,9 +31,7 @@ pub(crate) struct Router {
     routing: RwLock<Routing>,
     /// Told when partitions that were closed for writes are open again.
     reopened: Notify,
-    /// The number of the last joint commit. It is locked while one is put into the queues of
-    /// its stores. So all joint commits are in the same order in every queue, and two of them
-    /// can never wait for each other.
+    /// The number of the last joint commit. Only the mover makes them, one after the other.
     last_joint: Mutex<JointNo>,
     largest_value: u64,
     /// The memory for all streams.
@@ -52,14 +50,16 @@ struct StoreList {
     is_everywhere: bool,
 }
 
-/// Where new commits go.
+/// Where everything goes.
 struct Routing {
     table: Table,
     /// Commits to these partitions wait, because they are moving to another store.
     closed: Option<RangeInclusive<u16>>,
+    /// The database is closed. Nothing may begin any more, whoever still has a collection.
+    has_ended: bool,
 }
 
-/// The part of a commit for one store, as a place in the list of stores.
+/// What one store has to do when partitions move, as a place in the list of stores.
 pub(crate) type Part = (usize, Changes);
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -90,6 +90,7 @@ impl Router {
             routing: RwLock::new(Routing {
                 table,
                 closed: None,
+                has_ended: false,
             }),
             reopened: Notify::new(),
             last_joint: Mutex::new(JointNo {
@@ -155,10 +156,13 @@ impl Router {
         if let Some(entry) = self.collections.find_with(name, keys)? {
             return Ok(entry);
         }
-        for store_no in lists.stores() {
-            if self.numbered(store_no)?.is_stopped() {
-                return Err(Error::Unavailable);
-            }
+        // A missing store is the more useful reason. Others can have stopped because of it.
+        let is_stopped = |store_no| {
+            self.numbered(store_no)
+                .is_ok_and(|store| store.is_stopped())
+        };
+        if self.missing.is_empty() && lists.stores().any(is_stopped) {
+            return Err(Error::Unavailable);
         }
         self.collections.create(lists, name, keys)
     }
@@ -178,17 +182,15 @@ impl Router {
         self.routing.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Which partition this key is in.
-    fn partition(&self, key: &[u8]) -> Partition {
-        let field = split_key(key).map_or(key, |(field, _)| field);
-        self.partitioner.partition(field)
+    fn change_routing(&self) -> RwLockWriteGuard<'_, Routing> {
+        self.routing.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The store that has this key now.
-    pub fn store_of(&self, key: &[u8]) -> Result<&Arc<Store>, Error> {
-        check_key(key)?;
-        let at = self.routing().table.find(self.partition(key))?;
-        Ok(&self.stores[at])
+    /// From now on, nothing begins any more. All commits that were not refused are in the queues of
+    /// their stores by then.
+    pub fn end(&self) {
+        self.change_routing().has_ended = true;
+        self.reopened.notify_waiters();
     }
 
     pub fn stores(&self) -> &[Arc<Store>] {
@@ -200,13 +202,11 @@ impl Router {
         struct Closed<'a>(&'a Router);
         impl Drop for Closed<'_> {
             fn drop(&mut self) {
-                let routing = self.0.routing.write();
-                routing.unwrap_or_else(PoisonError::into_inner).closed = None;
+                self.0.change_routing().closed = None;
                 self.0.reopened.notify_waiters();
             }
         }
-        let routing = self.routing.write();
-        routing.unwrap_or_else(PoisonError::into_inner).closed = Some(partitions);
+        self.change_routing().closed = Some(partitions);
         Closed(self)
     }
 
@@ -226,11 +226,27 @@ impl Router {
     ) {
         let inner = Arc::clone(self);
         let then = move || {
-            let routing = inner.routing.write();
-            let mut routing = routing.unwrap_or_else(PoisonError::into_inner);
-            routing.table.give(partitions, to);
+            inner.change_routing().table.give(partitions, to);
         };
-        self.start_joint(parts, Vec::new(), reply, Some(Box::new(then)));
+        self.start_joint(parts, reply, Box::new(then));
+    }
+
+    /// Puts all parts of a joint commit into the queues. `then` is done at the moment when readers
+    /// can see it.
+    fn start_joint(&self, parts: Vec<Part>, reply: Reply, then: Then) {
+        let stores = || parts.iter().map(|(at, _)| &self.stores[*at]);
+        let numbers = stores().map(|store| store.number()).collect();
+        let wake = stores().map(|store| store.wake()).collect();
+        let mut last = lock(&self.last_joint);
+        last.count += 1;
+        let head = JointHead {
+            number: *last,
+            stores: numbers,
+        };
+        let tickets = Ticket::joint(head, wake, reply, Some(then));
+        for ((at, changes), ticket) in parts.into_iter().zip(tickets) {
+            self.stores[at].send(changes, ticket, None);
+        }
     }
 
     /// Whether this store was emptied and taken off the list. It can also be that only some disks have
@@ -292,127 +308,54 @@ impl Router {
         store.ok_or(Error::Invalid("there is no store with this number"))
     }
 
-    pub async fn commit(&self, changes: Changes) -> Result<(), Error> {
-        if changes.is_empty() {
-            return Ok(());
-        }
+    /// Saves a commit in the store that has this partition key.
+    pub async fn commit(&self, partition_key: &[u8], mut changes: Changes) -> Result<(), Error> {
         if changes.largest() > self.largest_value {
             return Err(VALUE_TOO_LARGE);
         }
-        let mut changes = changes;
+        let partition = self.partitioner.partition(partition_key);
         loop {
-            let (version, mut parts) = self.split(changes)?;
-            for (at, part) in &mut parts {
-                self.stores[*at]
-                    .prepare(part, &self.stores, &self.buffers)
-                    .await?;
-            }
-            let mut places = Vec::with_capacity(parts.len());
-            for (at, _) in &parts {
-                places.push(self.stores[*at].place().await?);
-            }
-            // It has to listen before it looks, or it could miss that the range is open again.
+            let at = self.routing().find(partition)?;
+            let store = &self.stores[at];
+            // If the partition has moved since the last round, this copies large values.
+            store
+                .prepare(&mut changes, &self.stores, &self.buffers)
+                .await?;
+            let place = store.place().await?;
+            // It has to listen before it looks, or it could miss that the partition is open again.
             let mut reopened = pin!(self.reopened.notified());
             reopened.as_mut().enable();
-            match self.start_commit(version, parts, places)? {
-                Started::Waiting(result) => {
-                    return result.await.map_err(|_| no_answer())?;
-                }
-                Started::Closed(parts) => {
-                    changes = Changes::join(parts);
+            match self.send(changes, place, partition, at)? {
+                Sent::Waiting(result) => return result.await.map_err(|_| no_answer())?,
+                Sent::Moved(back) => changes = back,
+                Sent::Closed(back) => {
+                    changes = back;
                     reopened.await;
                 }
-                Started::Moved(parts) => changes = Changes::join(parts),
             }
         }
     }
 
-    /// Splits a commit by where its keys belong. Also gives the version of the table.
-    fn split(&self, changes: Changes) -> Result<(u64, Vec<Part>), Error> {
-        let routing = self.routing();
-        let table = &routing.table;
-        let store = |key: &[u8]| table.find(self.partition(key));
-        let mut stores = changes.keys().map(store);
-        let first = stores.next().expect("there are changes")?;
-        let mut is_split = false;
-        for store in stores {
-            is_split |= store? != first;
-        }
-        if !is_split {
-            return Ok((table.version(), vec![(first, changes)]));
-        }
-        let parts = changes.split(|key| store(key).expect("it was found before"));
-        Ok((table.version(), parts))
-    }
-
-    /// Puts a commit into the queues of its stores, unless its keys have moved since it was
-    /// split. From here on, it is saved even if the caller stops waiting.
-    fn start_commit(
+    /// Puts a commit into the queue of this store, if it still has the partition. From then on, it is
+    /// saved even if the caller stops waiting.
+    fn send(
         &self,
-        version: u64,
-        mut parts: Vec<Part>,
-        mut places: Vec<QueuePlace>,
-    ) -> Result<Started, Error> {
+        changes: Changes,
+        place: QueuePlace,
+        partition: Partition,
+        at: usize,
+    ) -> Result<Sent, Error> {
         // As long as this is locked, no partition can move, and none can be closed.
         let routing = self.routing();
-        if routing.table.version() != version {
-            return Ok(Started::Moved(parts));
+        if routing.is_closed(partition) {
+            return Ok(Sent::Closed(changes));
         }
-        if let Some(closed) = &routing.closed {
-            let is_closed = |key: &[u8]| closed.contains(&self.partition(key).0);
-            let has_closed = |part: &Changes| part.keys().any(is_closed);
-            if parts.iter().any(|(_, part)| has_closed(part)) {
-                return Ok(Started::Closed(parts));
-            }
+        if routing.find(partition)? != at {
+            return Ok(Sent::Moved(changes));
         }
         let (reply, result) = oneshot::channel();
-        if parts.len() == 1 {
-            let (at, changes) = parts.remove(0);
-            self.stores[at].send(changes, Ticket::Own(reply), places.pop());
-            return Ok(Started::Waiting(result));
-        }
-        // The writers would notice it too, but only after others have saved their part.
-        for (at, changes) in &parts {
-            let store = &self.stores[*at];
-            if store.is_stopped() {
-                return Err(Error::Unavailable);
-            }
-            if changes.needs_room() && store.is_full() {
-                let error = Error::StoreFull(store.number());
-                return Err(error);
-            }
-        }
-        self.start_joint(parts, places, reply, None);
-        Ok(Started::Waiting(result))
-    }
-
-    /// Puts all parts of a joint commit into the queues. `then` is done at the moment when
-    /// readers can see it.
-    fn start_joint(
-        &self,
-        parts: Vec<Part>,
-        places: Vec<QueuePlace>,
-        reply: Reply,
-        then: Option<Then>,
-    ) {
-        let stores = || parts.iter().map(|(at, _)| &self.stores[*at]);
-        let numbers = stores().map(|store| store.number()).collect();
-        let wake = stores().map(|store| store.wake()).collect();
-        let mut last = lock(&self.last_joint);
-        last.count += 1;
-        let head = JointHead {
-            number: *last,
-            stores: numbers,
-        };
-        let tickets = Ticket::joint(head, wake, reply, then);
-        // Only the mover comes without places.
-        let places = places
-            .into_iter()
-            .map(Some)
-            .chain(std::iter::repeat_with(|| None));
-        for (((at, changes), ticket), place) in parts.into_iter().zip(tickets).zip(places) {
-            self.stores[at].send(changes, ticket, place);
-        }
+        self.stores[at].send(changes, Ticket::Own(reply), Some(place));
+        Ok(Sent::Waiting(result))
     }
 
     pub fn count_refused<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
@@ -424,17 +367,16 @@ impl Router {
         result
     }
 
-    /// Starts to look for the store that has this key.
-    pub fn route(&self, key: &[u8]) -> Result<Route, Error> {
-        check_key(key)?;
-        Ok(Route {
-            partition: self.partition(key),
+    /// Starts to look for the store that has this partition key.
+    pub fn route(&self, partition_key: &[u8]) -> Route {
+        Route {
+            partition: self.partitioner.partition(partition_key),
             last_version: None,
-        })
+        }
     }
 
-    /// The store that has the key now. If it says that it does not, the key has just moved. By
-    /// then, the table knows where to.
+    /// The store that has the partition now. If it says that it does not, the partition has just
+    /// moved. By then, the table knows where to.
     pub fn next_store(&self, route: &mut Route) -> Result<&Arc<Store>, Error> {
         let routing = self.routing();
         let version = Some(routing.table.version());
@@ -442,22 +384,44 @@ impl Router {
             return Err(wrong("no store has this key"));
         }
         route.last_version = version;
-        Ok(&self.stores[routing.table.find(route.partition)?])
+        Ok(&self.stores[routing.find(route.partition)?])
     }
 }
 
-/// The way to the store that has a key.
+impl Route {
+    #[cfg(test)]
+    pub const fn partition(&self) -> Partition {
+        self.partition
+    }
+}
+
+impl Routing {
+    /// The store that has this partition, as a place in the list of stores.
+    fn find(&self, partition: Partition) -> Result<usize, Error> {
+        match self.has_ended {
+            true => Err(Error::Unavailable),
+            false => self.table.find(partition),
+        }
+    }
+
+    fn is_closed(&self, partition: Partition) -> bool {
+        let closed = self.closed.as_ref();
+        closed.is_some_and(|closed| closed.contains(&partition.0))
+    }
+}
+
+/// What became of the attempt to put a commit into a queue.
+enum Sent {
+    Waiting(oneshot::Receiver<Result<(), Error>>),
+    /// Another store has the partition now.
+    Moved(Changes),
+    /// The partition is closed for a moment.
+    Closed(Changes),
+}
+
+/// The way to the store that has a partition.
 pub(crate) struct Route {
     partition: Partition,
     /// The version of the table that was used last.
     last_version: Option<u64>,
-}
-
-/// What became of the attempt to start a commit.
-enum Started {
-    Waiting(oneshot::Receiver<Result<(), Error>>),
-    /// Some of its keys are closed for a moment.
-    Closed(Vec<Part>),
-    /// The table has changed since the commit was split.
-    Moved(Vec<Part>),
 }

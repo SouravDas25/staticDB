@@ -1,6 +1,7 @@
 //! Which folders belong to a database, and what happens if some are missing, new or wrong.
 
 use super::*;
+use crate::collections::{Keys, entries_on, make_list};
 use crate::members::{Members, StoreFile, write};
 use staticdb_types::testing::Random;
 use staticdb_types::{HashRange, KeyHash, Partition, Ranges};
@@ -14,7 +15,7 @@ fn without_missing() -> Options {
     }
 }
 
-/// A database with one key in each store. Gives the disks and the keys.
+/// A database with two collections, and one key in each store. Gives the disks and the keys.
 async fn filled(count: u32) -> (Vec<FakeDisk>, Vec<String>) {
     fill(new_disks(count.into())).await
 }
@@ -25,18 +26,31 @@ async fn fill(disks: Vec<FakeDisk>) -> (Vec<FakeDisk>, Vec<String>) {
         .take(disks.len())
         .map(|store_no| key_in(&database, store_no, 0))
         .collect();
-    let mut changes = Changes::new();
+    let plain = plain(&database).await;
+    let orders = database.create_collection("orders", Keys::WithPartition);
+    let orders = orders.await.unwrap();
     for key in &keys {
-        changes.set(key, key.as_bytes(), DataType::Block).unwrap();
+        let mut changes = set(&plain, key, key.as_bytes());
+        let value = key.to_uppercase().into_bytes();
+        let result = changes.set(&orders, (key, "order"), value, DataType::Block);
+        result.unwrap();
+        database.commit(changes).await.unwrap();
     }
-    database.commit(changes).await.unwrap();
     database.close().await;
     (disks, keys)
 }
 
+/// These keys are there, and both collections have the numbers that they have always had.
 async fn check(database: &Database, keys: &[String]) {
+    let numbers = database.collections().into_iter();
+    let numbers: Vec<_> = numbers.map(|one| one.entry().number.0).collect();
+    assert_eq!(numbers, [2, 1]);
+    let [orders, plain] = ["orders", "plain"].map(|name| database.collection(name).unwrap());
     for key in keys {
-        assert_eq!(value(database, key).await.unwrap(), key.as_bytes());
+        assert_eq!(value(&plain, key).await.unwrap(), key.as_bytes());
+        let order = value(&orders, (key, "order")).await.unwrap();
+        assert_eq!(order, key.to_uppercase().as_bytes());
+        assert_eq!(value(&orders, (key, key)).await, None);
     }
 }
 
@@ -65,29 +79,29 @@ async fn a_missing_folder_is_never_overlooked() {
     let database = open(&disks[..2], without_missing()).await.unwrap();
     assert_eq!(database.missing(), [3]);
     check(&database, &keys[..2]).await;
-    let mut both = set(&keys[2], *b"new");
+    let plain = database.collection("plain").unwrap();
+    let orders = database.collection("orders").unwrap();
+    let missing = &keys[2];
     let unavailable = [
-        database.get(&keys[2]).await.map(drop),
-        database.get_stream(&keys[2]).await.map(drop),
-        database.upload(&keys[2], &b"new"[..], None).await.map(drop),
-        database.commit(both.clone()).await,
-        {
-            both.set(&keys[0], *b"new", DataType::Block).unwrap();
-            database.commit(both).await
-        },
+        plain.get(missing).await.map(drop),
+        // Never "not found", because nobody can know that.
+        orders.get((missing, "no such order")).await.map(drop),
+        plain.get_stream(missing).await.map(drop),
+        plain.upload(missing, &b"new"[..], None).await.map(drop),
+        database.commit(set(&plain, missing, *b"new")).await,
     ];
     for result in unavailable {
         assert!(matches!(result, Err(Error::Unavailable)));
     }
-    // The others can still be used, also together.
-    let mut changes = set(&keys[0], *b"new");
-    changes.set(&keys[1], *b"new", DataType::Block).unwrap();
+    // The others can still be used.
+    let changes = set(&plain, &keys[0], *b"new");
     database.commit(changes).await.unwrap();
     database.close().await;
 
     let database = open(&disks, Options::default()).await.unwrap();
-    assert_eq!(value(&database, &keys[0]).await.unwrap(), b"new");
-    check(&database, &keys[2..]).await;
+    let plain = database.collection("plain").unwrap();
+    assert_eq!(value(&plain, &keys[0]).await.unwrap(), b"new");
+    check(&database, &keys[1..]).await;
     database.close().await;
 }
 
@@ -187,6 +201,12 @@ fn making_and_adding_can_be_interrupted_anywhere() {
                         check(&database, &keys).await;
                     }
                     database.close().await;
+                    // Every disk has the whole list of collections, the new ones too.
+                    let count = if has_data { 2 } else { 0 };
+                    for (disk, store_no) in disks.iter().zip(1..) {
+                        let list = entries_on(disk, store_no).unwrap();
+                        assert_eq!(list.len(), count, "store {store_no}, step {step}");
+                    }
                     if !was_interrupted {
                         break;
                     }
@@ -226,7 +246,7 @@ fn disks_with(stores: &[Ranges]) -> Vec<FakeDisk> {
     };
     for ((disk, own), store_no) in disks.iter().zip(stores).zip(1..) {
         staticdb_disk::create(disk, store_no, own.clone()).unwrap();
-        crate::collections::make_list(disk, store_no, &[]).unwrap();
+        make_list(disk, store_no, &[]).unwrap();
         write(disk, store_no, &file).unwrap();
     }
     disks
@@ -242,7 +262,11 @@ async fn every_partition_has_to_be_on_one_disk_as_a_whole() {
     let end = Partition(7000).range().last.0;
     let good = disks_with(&[range(0, end), range(end + 1, u64::MAX)]);
     let database = open(&good, Options::default()).await.unwrap();
-    database.commit(set("key", *b"value")).await.unwrap();
+    let plain = plain(&database).await;
+    database
+        .commit(set(&plain, "key", *b"value"))
+        .await
+        .unwrap();
     database.close().await;
 
     let next = Partition(7001).range().last.0;

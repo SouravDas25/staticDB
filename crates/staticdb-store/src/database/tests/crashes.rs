@@ -1,7 +1,8 @@
-//! Commits over several stores, with crashes, broken disks and missing stores.
+//! Commits and moves of several stores, with crashes, broken disks and missing stores.
 //!
-//! Every commit also sets a key of its own in each of its stores. So it can be seen for each
-//! store whether the commit is there, and it has to be the same in all of them.
+//! Every commit has one partition key and several objects, usually in several collections. One of
+//! them is new each time. So it can be seen whether the commit is there, and all of its other
+//! changes have to be there too, or none.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
@@ -9,6 +10,8 @@ use std::sync::Mutex;
 use tokio::sync::oneshot;
 
 use super::super::*;
+use crate::address::Address;
+use crate::collections::{CollectionNo, Entry, Keys};
 use crate::mover::{Choice, Chooser};
 use crate::opening::{Opened, open_stores};
 use crate::partitions::Table;
@@ -18,22 +21,51 @@ use staticdb_disk::testing::{
     Answer, Change, NO_LIMIT, Objects, SMALL, Waiting, check_readers, check_slots, objects, read,
     waiting, with_cache,
 };
-use staticdb_disk::{OpenStore, Ticket, Transfer};
+use staticdb_disk::{Changes, Found, OpenStore, Ticket, Transfer};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_joint::{JointHead, JointNo, Reply, Then, Wake};
-use staticdb_types::testing::{ODD_GROUP, Random, in_group, odd_key};
-use staticdb_types::{DataType, HashRange, Key, KeyHash, Partition};
+use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
+use staticdb_types::{DataType, HashRange, Key, KeyHash, Object, Partition};
 
-/// How many keys the commits share.
-const KEYS: usize = 60;
+/// How many partition keys the commits share.
+const GROUPS: usize = 40;
+/// How many objects each of them has. More come and go with each commit.
+const EACH: usize = 5;
 
-/// Some of them are not text, and some of those are in one group.
-fn key(number: usize) -> Key {
+/// Many of them are not text, and some look like others.
+fn partition_key(number: usize) -> Key {
     match number {
-        0..40 => Key::from(format!("key{number}").as_bytes()),
-        40..50 => odd_key(number - 40),
-        _ => in_group(ODD_GROUP, odd_key(number - 50)),
+        0..20 => Key::from(format!("user{number}").as_bytes()),
+        20 => ODD_GROUP.into(),
+        _ => odd_key(number - 21),
     }
+}
+
+/// The key for the disk. Collection 1 has only keys, 2 and 3 have partition keys too.
+fn key_in(number: u32, address: Address<'_>) -> Key {
+    let collection = Entry {
+        number: CollectionNo(number),
+        keys: match number {
+            1 => Keys::Plain,
+            _ => Keys::WithPartition,
+        },
+        name: "name".into(),
+    };
+    address.key_in(&collection).unwrap()
+}
+
+/// One of the objects with this partition key. The same keys are in two collections.
+fn key(group: usize, number: usize) -> Key {
+    let first = partition_key(group);
+    let second = [&b"a"[..], b"\x01\0\0\0"][number % 2];
+    match number {
+        0..4 => key_in(2 + number as u32 / 2, (&first, second).into()),
+        _ => key_in(1, (&first).into()),
+    }
+}
+
+fn all_keys() -> impl Iterator<Item = Key> {
+    (0..GROUPS).flat_map(|group| (0..EACH).map(move |number| key(group, number)))
 }
 
 /// What the caller of a commit was told.
@@ -47,8 +79,8 @@ enum Told {
 
 struct Commit {
     changes: Changes,
-    /// The key of its own in each store.
-    marks: Vec<(usize, String)>,
+    /// The key that no other commit has.
+    mark: Key,
     result: oneshot::Receiver<Result<(), Error>>,
     told: Told,
 }
@@ -152,33 +184,23 @@ impl Stores {
         moving.is_some_and(|(range, _)| range.contains(self.hash(key)))
     }
 
-    /// A key that is on this disk and was never used before, unless the store has too few keys.
-    fn new_key(&mut self, at: usize) -> Option<String> {
-        for _ in 0..500 {
-            self.names += 1;
-            let key = format!("mark{}", self.names);
-            if self.place(key.as_bytes()) == Some(at) && !self.is_closed(key.as_bytes()) {
-                return Some(key);
-            }
-        }
-        None
-    }
-
-    /// Starts a commit with random changes in these stores.
-    fn start(&mut self, places: &[usize], random: &mut Random) {
-        let marks = places.iter().map(|&at| Some((at, self.new_key(at)?)));
-        let marks: Vec<_> = marks.collect::<Vec<_>>().into_iter().flatten().collect();
-        if marks.is_empty() {
+    /// Starts a commit with random changes in this store.
+    fn start(&mut self, at: usize, random: &mut Random) {
+        let is_here = |group: &usize| {
+            let key = key(*group, 0);
+            self.place(&key) == Some(at) && !self.is_closed(&key)
+        };
+        let mut groups = (0..20).map(|_| random.below(GROUPS));
+        let Some(group) = groups.find(is_here) else {
             return;
-        }
-        let places: Vec<_> = marks.iter().map(|(at, _)| *at).collect();
+        };
+        self.names += 1;
+        let mark = format!("mark{}", self.names);
+        let mark = key_in(3, (&partition_key(group), &mark).into());
         let mut changes = Changes::new();
         for _ in 0..random.below(8) {
-            let key = key(random.below(KEYS));
-            let is_here = self.place(&key).is_some_and(|at| places.contains(&at));
-            if !is_here || self.is_closed(&key) {
-                continue;
-            }
+            let key = key(group, random.below(EACH));
+            assert_eq!(self.place(&key), Some(at));
             let size = match random.below(10) {
                 0..7 => random.below(300),
                 7..9 => random.below(3000),
@@ -191,40 +213,24 @@ impl Stores {
                 changes.set(&key, value, DataType::Block).unwrap();
             }
         }
-        for (_, mark) in &marks {
-            changes.set(mark, *b"here", DataType::Block).unwrap();
-        }
+        changes.set(&mark, *b"here", DataType::Block).unwrap();
 
-        let (reply, mut result) = oneshot::channel();
+        let (reply, result) = oneshot::channel();
         let all = changes.clone();
-        let parts = changes.split(|key| self.place(key).unwrap());
-        let mut written = Vec::new();
-        for (at, mut part) in parts {
-            if let Err(error) = write_large(self.store(at).unwrap(), &mut part) {
-                let (reply, failed) = oneshot::channel();
-                reply.send(Err(error)).unwrap();
-                result = failed;
-                written.clear();
-                break;
-            }
-            written.push((at, part));
-        }
-        if let [_] = written[..] {
-            let (at, changes) = written.remove(0);
-            let ticket = Ticket::Own(reply);
-            self.queues[at].push_back(waiting(changes, ticket));
-        } else if !written.is_empty() {
-            self.start_joint(written, reply, None);
+        match write_large(self.store(at).unwrap(), &mut changes) {
+            Ok(()) => self.queues[at].push_back(waiting(changes, Ticket::Own(reply))),
+            Err(error) => reply.send(Err(error)).unwrap(),
         }
         self.commits.push(Commit {
             changes: all,
-            marks,
+            mark,
             result,
             told: Told::Unknown,
         });
     }
 
-    fn start_joint(&mut self, parts: Vec<(usize, Changes)>, reply: Reply, then: Option<Then>) {
+    /// Only a move needs two stores at the same time.
+    fn start_joint(&mut self, parts: Vec<(usize, Changes)>, reply: Reply, then: Then) {
         self.last_joint.count += 1;
         let numbers = parts.iter().map(|(at, _)| {
             let mut stores = self.stores.iter();
@@ -236,7 +242,7 @@ impl Stores {
             stores: numbers.collect(),
         };
         let wake = parts.iter().map(|_| Arc::new(|| {}) as Wake).collect();
-        let tickets = Ticket::joint(head, wake, reply, then);
+        let tickets = Ticket::joint(head, wake, reply, Some(then));
         for ((at, changes), ticket) in parts.into_iter().zip(tickets) {
             self.queues[at].push_back(waiting(changes, ticket));
         }
@@ -290,7 +296,7 @@ impl Stores {
         let partitions = range.partitions().expect("only whole partitions move");
         let then = move || lock(&table).give(partitions, to);
         let parts = vec![(self.stores[from].0, give), (self.stores[to].0, take)];
-        self.start_joint(parts, reply, Some(Box::new(then)));
+        self.start_joint(parts, reply, Box::new(then));
         self.moving = Some((range, result));
     }
 
@@ -337,15 +343,11 @@ impl Stores {
             if random.chance(5) {
                 self.start_move(random);
             }
-            if random.chance(25) {
-                let chosen = there.iter().copied().filter(|_| random.chance(60));
-                let mut places: Vec<_> = chosen.collect();
-                if places.is_empty() {
-                    places.push(there[random.below(there.len())]);
-                }
-                self.start(&places, random);
+            if random.chance(50) {
+                self.start(there[random.below(there.len())], random);
             }
             self.work(there[random.below(there.len())], random);
+            self.check_partitions();
             if random.chance(3) {
                 self.check_readers();
             }
@@ -355,12 +357,28 @@ impl Stores {
         }
     }
 
+    /// Whatever has moved so far, every partition is in one store as a whole, and the table says in
+    /// which.
+    fn check_partitions(&self) {
+        let table = lock(&self.table);
+        for (at, (_, store)) in self.stores.iter().enumerate() {
+            for range in store.territory().own.iter() {
+                let mut partitions = range.partitions().expect("whole partitions");
+                // The ends are enough to notice a mistake.
+                let ends = [partitions.next(), partitions.next_back()];
+                for partition in ends.into_iter().flatten().map(Partition) {
+                    assert_eq!(table.find(partition).unwrap(), at);
+                }
+            }
+        }
+    }
+
     /// Whatever has moved, been saved or failed so far, readers find what the stores have.
     fn check_readers(&self) {
         for (_, store) in &self.stores {
             // Until everything is settled, readers do not see all of it, and some may be in doubt.
             if !store.has_pending() && !store.shared().is_stopped() {
-                check_readers(store, (0..KEYS).map(key));
+                check_readers(store, all_keys());
             }
         }
     }
@@ -419,18 +437,7 @@ impl Stores {
         }
         let mut unknown = [0; 2];
         for commit in std::mem::take(&mut self.commits) {
-            let there: Vec<_> = commit
-                .marks
-                .iter()
-                .map(|(_, mark)| found.contains_key(mark.as_bytes()))
-                .collect();
-            let is_there = there[0];
-            assert!(
-                there.iter().all(|other| *other == is_there),
-                "half a commit is there: {:?}, {there:?}, {:?}",
-                commit.marks,
-                commit.told
-            );
+            let is_there = found.contains_key(&commit.mark);
             match commit.told {
                 Told::Saved => assert!(is_there, "a confirmed commit is missing"),
                 Told::NotSaved => assert!(!is_there, "a commit is there that was not saved"),
@@ -440,7 +447,7 @@ impl Stores {
                 apply(&mut self.objects, &commit.changes);
             }
         }
-        // The values are too long for a message.
+        // If only a part of a commit is there, this notices it. The values are too long for a message.
         let keys = found.keys().chain(self.objects.keys());
         let wrong: Vec<_> = keys
             .filter(|key| found.get(*key) != self.objects.get(*key))
@@ -471,23 +478,18 @@ impl Stores {
     }
 
     /// Checks what can be read while a store is missing. Whatever is in doubt gives an error,
-    /// and everything else is right. Gives of how many commits a part is in doubt.
+    /// and everything else is right. Gives how many stores have a move that is in doubt.
     fn check_without(&mut self) -> usize {
-        let mut in_doubt = 0;
         let mut newest = self.objects.clone();
         // Keys of commits about which nothing can be found out.
         let mut unsure = HashSet::new();
         for commit in &self.commits {
-            // By now, a mark can be in another store, or in doubt because its range was moving.
-            let marks = commit.marks.iter().map(|(_, mark)| mark.as_bytes());
-            let there = marks.filter_map(|mark| Some(self.read(self.place(mark)?, mark)));
-            let there: Vec<_> = there.collect();
-            let certain = there.iter().flatten().map(Option::is_some);
-            let certain: Vec<_> = certain.collect();
-            assert!(certain.iter().all(|other| *other == certain[0]));
-            in_doubt += usize::from(certain.len() < there.len());
+            // By now, it can be in another store, or in doubt because its partition was moving.
+            let place = self.place(&commit.mark);
+            let found = place.map(|at| self.read(at, &commit.mark));
+            let is_there = found.and_then(Result::ok).map(|found| found.is_some());
             let keys = commit.changes.iter().map(|(key, _)| Key::from(key));
-            match certain.first() {
+            match is_there {
                 None => unsure.extend(keys),
                 Some(true) => {
                     assert_ne!(commit.told, Told::NotSaved);
@@ -499,7 +501,7 @@ impl Stores {
                 Some(false) => assert_ne!(commit.told, Told::Saved),
             }
         }
-        for key in (0..KEYS).map(key) {
+        for key in all_keys() {
             let Some(at) = self.place(&key) else { continue };
             match self.read(at, &key) {
                 Ok(_) if unsure.contains(&key) => {}
@@ -515,7 +517,12 @@ impl Stores {
                 Err(error) => panic!("{error}"),
             }
         }
-        in_doubt
+        // Nothing has failed since the opening, so this is the only reason why one can have stopped.
+        let stopped = self
+            .stores
+            .iter()
+            .filter(|(_, store)| store.shared().is_stopped());
+        stopped.count()
     }
 
     /// Reads the way a program does.
@@ -602,6 +609,11 @@ fn random_lives(seeds: std::ops::Range<u64>) -> [usize; 9] {
             });
             let all: Vec<_> = (0..count).collect();
             stores.random_work(&all, random.below(120), &mut random);
+            if random.chance(40) {
+                // It ends somewhere in the middle of a move.
+                stores.start_move(&mut random);
+                stores.random_work(&all, random.below(10), &mut random);
+            }
             let has_power = !stores.disks.iter().any(FakeDisk::power_is_off);
             if has_power && random.chance(50) {
                 stores.finish(&mut random);
