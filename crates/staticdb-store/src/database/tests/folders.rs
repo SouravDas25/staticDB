@@ -226,6 +226,7 @@ fn disks_with(stores: &[Ranges]) -> Vec<FakeDisk> {
     };
     for ((disk, own), store_no) in disks.iter().zip(stores).zip(1..) {
         staticdb_disk::create(disk, store_no, own.clone()).unwrap();
+        crate::collections::make_list(disk, store_no, &[]).unwrap();
         write(disk, store_no, &file).unwrap();
     }
     disks

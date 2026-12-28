@@ -9,10 +9,12 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::thread;
 
 use crate::problems::{VALUE_TOO_LARGE, no_answer, wrong};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{self, Notify, oneshot};
 
+use crate::collections::{Collections, Entry, Keys, Lists, check_name};
 use crate::members::{self, StoreFile};
 use crate::opening::Opened;
 use crate::partitions::{Partitioner, Table};
@@ -38,6 +40,9 @@ pub(crate) struct Router {
     buffers: Arc<BufferPool>,
     /// What the `STORE` files say. Stores that are not in it any more are empty.
     file: Mutex<StoreFile>,
+    collections: Collections,
+    /// The files with the list of collections. Only one is created at a time.
+    lists: Arc<sync::Mutex<Lists>>,
 }
 
 /// Where new commits go.
@@ -69,6 +74,8 @@ impl Router {
         let start = |(store, recovery)| Store::start(store, recovery).map(Arc::new);
         let stores = opened.stores.into_iter().map(start);
         let stores = stores.collect::<io::Result<_>>()?;
+        let missing = opened.missing.first().copied();
+        let (collections, lists) = opened.collections.finish(missing);
         Ok(Self {
             stores,
             missing: opened.missing,
@@ -85,6 +92,8 @@ impl Router {
             largest_value,
             buffers,
             file: Mutex::new(opened.file),
+            collections,
+            lists: Arc::new(sync::Mutex::new(lists)),
         })
     }
 
@@ -98,6 +107,55 @@ impl Router {
 
     pub const fn buffers(&self) -> &Arc<BufferPool> {
         &self.buffers
+    }
+
+    pub const fn collections(&self) -> &Collections {
+        &self.collections
+    }
+
+    /// Creates a collection, or finds the one that is there. It has a thread of its own for that,
+    /// because it waits for the disks. So it is finished even if the caller stops waiting.
+    pub async fn create_collection(
+        self: &Arc<Self>,
+        name: &str,
+        keys: Keys,
+    ) -> Result<Entry, Error> {
+        check_name(name).map_err(Error::Invalid)?;
+        if let Some(entry) = self.collections.find_with(name, keys)? {
+            return Ok(entry);
+        }
+        let mut lists = Arc::clone(&self.lists).lock_owned().await;
+        let (router, name) = (Arc::clone(self), name.to_owned());
+        let (reply, result) = oneshot::channel();
+        let create = move || {
+            let result = router.create_now(&mut lists, &name, keys);
+            // Whoever gets the answer can close the database right after it.
+            drop((lists, router));
+            // The caller may have stopped waiting.
+            let _ = reply.send(result);
+        };
+        let thread = thread::Builder::new().name("staticdb-collections".to_owned());
+        let started = thread.spawn(create);
+        started.map_err(|error| Error::NotSaved(Arc::new(error)))?;
+        result.await.map_err(|_| no_answer())?
+    }
+
+    fn create_now(&self, lists: &mut Lists, name: &str, keys: Keys) -> Result<Entry, Error> {
+        // Somebody else may have created it meanwhile.
+        if let Some(entry) = self.collections.find_with(name, keys)? {
+            return Ok(entry);
+        }
+        for store_no in lists.stores() {
+            if self.numbered(store_no)?.is_stopped() {
+                return Err(Error::Unavailable);
+            }
+        }
+        self.collections.create(lists, name, keys)
+    }
+
+    /// Waits until the collection that is just being created is finished, and closes the lists.
+    pub async fn close_lists(&self) {
+        self.lists.lock().await.close();
     }
 
     /// Whether only one store belongs to the database.
@@ -188,6 +246,8 @@ impl Router {
         for result in results {
             result.blocking_recv().map_err(|_| no_answer())??;
         }
+        // Meanwhile, no collection is created. After this, the store does not get any new ones.
+        let mut lists = self.lists.blocking_lock();
         let mut file = lock(&self.file);
         let mut new = file.clone();
         new.members.version += 1;
@@ -202,6 +262,7 @@ impl Router {
             }
         }
         *file = new;
+        lists.remove_store(store_no);
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 //! Tests with several stores. Those in `crashes` run on one thread and repeat exactly.
 
+mod collections;
 mod crashes;
 mod folders;
 mod streams;

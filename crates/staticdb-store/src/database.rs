@@ -15,6 +15,8 @@ use crate::problems::{VALUE_TOO_LARGE, in_store, no_answer};
 use tokio::io::AsyncRead;
 use tokio::sync::oneshot;
 
+use crate::collection::Collection;
+use crate::collections::Keys;
 use crate::mover::Mover;
 use crate::opening::{Source, open_stores};
 use crate::router::Router;
@@ -147,6 +149,42 @@ impl Database {
             .spawn(open)?;
         let stopped = |_| io::Error::other("the thread that opens the database stopped");
         result.await.map_err(stopped)?
+    }
+
+    /// Creates a collection with this name. If there is one already with the same kind of keys, this
+    /// gives that one. The name is text of 1 to 255 bytes without control characters.
+    ///
+    /// Once this returns `Ok`, the collection is on every SSD, and survives a crash or power cut.
+    /// If the caller stops waiting, it is created all the same.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::Invalid`]: this cannot be a name, or there is a collection with this name and
+    ///   another kind of keys.
+    /// * [`Error::NotSaved`]: nothing has changed, and it is safe to try again.
+    /// * [`Error::ResultUnknown`]: it is not there now, but it can be there later, at the latest
+    ///   once the database was opened again. Creating the same one again finishes it.
+    /// * [`Error::Missing`]: this is not possible while a store is missing.
+    /// * [`Error::Unavailable`]: nothing has changed. A flush has failed before, so the database
+    ///   has to be opened again.
+    /// * [`Error::TooLarge`]: there are a million collections already.
+    pub async fn create_collection(&self, name: &str, keys: Keys) -> Result<Collection, Error> {
+        let entry = self.router.create_collection(name, keys).await?;
+        Ok(Collection::new(entry))
+    }
+
+    /// The collection with this name, if there is one. It only looks in memory.
+    #[must_use]
+    pub fn collection(&self, name: &str) -> Option<Collection> {
+        let entry = self.router.collections().find(name)?;
+        Some(Collection::new(entry))
+    }
+
+    /// All collections, in the order of their names.
+    #[must_use]
+    pub fn collections(&self) -> Vec<Collection> {
+        let all = self.router.collections().all().into_iter();
+        all.map(Collection::new).collect()
     }
 
     /// Saves all of these changes together or none of them, whichever folders they are in.
@@ -360,6 +398,7 @@ impl Database {
     #[must_use]
     pub fn recovery(&self) -> Recovery {
         let mut all = Recovery::default();
+        all.ignored_bytes = self.router.collections().ignored_bytes();
         for store in self.router.stores() {
             let one = store.recovery();
             all.commits += one.commits;
@@ -386,6 +425,7 @@ impl Database {
                 let _ = result.await;
             }
         }
+        self.router.close_lists().await;
         let stores = self.router.stores().iter();
         let closed: Vec<_> = stores.filter_map(|store| store.close()).collect();
         drop(self);

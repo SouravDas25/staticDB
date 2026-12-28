@@ -6,8 +6,8 @@
 //! This is the only crate that is meant for programs. The work is done in `staticdb-store`.
 
 pub use staticdb_store::{
-    Changes, DataType, Database, Error, Fill, Folder, Label, Object, Options, Recovery, Status,
-    Upload, ValueStream,
+    Changes, Collection, DataType, Database, Error, Fill, Folder, Keys, Label, Object, Options,
+    Recovery, Status, Upload, ValueStream,
 };
 
 /// The version of this library.

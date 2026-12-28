@@ -4,6 +4,7 @@ use std::io;
 use std::sync::Arc;
 use std::thread;
 
+use crate::collections;
 use crate::members::{self, Member, Place, StoreFile};
 use crate::partitions::Partitioner;
 use crate::placement::Placement;
@@ -56,6 +57,7 @@ pub(crate) struct Opened {
     pub opening: u64,
     pub file: StoreFile,
     pub partitioner: Box<dyn Partitioner>,
+    pub collections: collections::Opening,
 }
 
 /// Opens all stores, or makes a new database. `placement` gives out the partitions of a new one.
@@ -113,5 +115,6 @@ pub(crate) fn open_stores(
         opening,
         file: found.file,
         partitioner: found.partitioner,
+        collections: found.collections,
     })
 }

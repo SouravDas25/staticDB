@@ -248,6 +248,9 @@ fn plan(stores: &[Weight]) -> Option<Plan> {
             takers.push(taker(at, room));
         }
     }
+    if takers.is_empty() {
+        return None;
+    }
     // A strategy can also say that something stays where it is.
     takers.push(taker(from, missing(from)));
     let amount = -missing(from);

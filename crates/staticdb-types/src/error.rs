@@ -19,8 +19,9 @@ pub enum Error {
     Input(Arc<io::Error>),
     /// Writing failed and nothing changed. It is safe to try again.
     NotSaved(Arc<io::Error>),
-    /// The commit may or may not have been saved. The stores that it is for refuse new commits
-    /// until the database is opened again, which settles the question.
+    /// The commit may or may not have been saved, or the collection may or may not be there. Opening
+    /// the database again settles the question. Until then, the store that a commit is for refuses
+    /// new ones.
     ResultUnknown(Arc<io::Error>),
     /// The commit is based on a version of an object that is not the current one any more. Nothing
     /// changed. After reading the object again, the change can be made and tried again. No
@@ -75,7 +76,7 @@ impl fmt::Display for Error {
             Self::Input(error) => write!(f, "the value could not be read: {error}"),
             Self::NotSaved(error) => write!(f, "nothing was saved: {error}"),
             Self::ResultUnknown(error) => {
-                write!(f, "the commit may or may not have been saved: {error}")
+                write!(f, "it may or may not have been saved: {error}")
             }
             Self::Changed => f.write_str("nothing was saved, because an object has changed since"),
             Self::Unavailable => f.write_str(
