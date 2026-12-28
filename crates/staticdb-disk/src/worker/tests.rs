@@ -1,5 +1,6 @@
 mod buffers;
 mod full;
+mod moves;
 mod space;
 mod streams;
 mod versions;
