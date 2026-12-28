@@ -516,8 +516,11 @@ async fn endless_writer() {
     let store = open_folder(folder).await.unwrap();
     let mut out = std::io::stdout().lock();
     writeln!(out, "\nready").unwrap();
-    let found = store.store.get_with_version(b"{pair}a").await.unwrap();
-    let mut version = here(found).map(|(_, version)| version);
+    let read_version = async || {
+        let found = store.store.get_with_version(b"{pair}a").await.unwrap();
+        here(found).map(|(_, version)| version)
+    };
+    let mut version = read_version().await;
     for round in 0..=u64::MAX {
         let mut changes = Changes::new();
         for key in ["{pair}a", "{pair}b"] {
@@ -533,9 +536,14 @@ async fn endless_writer() {
             let large = vec![round.to_le_bytes()[0]; 100_000];
             changes.set("large", large, DataType::Block).unwrap();
         }
-        // Each save is based on the one before, which has given its version.
-        let saved = store.save_if(changes, check("{pair}a", version)).await;
-        version = Some(saved.unwrap());
+        // Every second one is based on the one before.
+        if round % 2 == 0 {
+            store.commit(changes).await.unwrap();
+            version = read_version().await;
+        } else {
+            let saved = store.save_if(changes, check("{pair}a", version)).await;
+            version = Some(saved.unwrap());
+        }
         writeln!(out, "saved {round}").unwrap();
     }
 }
