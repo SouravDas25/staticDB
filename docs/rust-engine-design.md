@@ -85,9 +85,9 @@ the same data on one machine
 
 ## Planned: collections and partition keys
 
-Decided on 2026-12-27. The first six steps are built, the rest is not, see
-[Order of work](#order-of-work). The goal is the simplest logic that is still safe, with little
-CPU and memory. Where this section says something else than the ones below it, this one is the plan
+Decided on 2026-12-27. The first six steps and the first part of the seventh are built, the rest is
+not, see [Order of work](#order-of-work). The goal is the simplest logic that is still safe, with
+little CPU and memory. Where this section says something else than the ones below it, this one is the plan
 and the others describe the code as it is now.
 
 **The model.** Every object is in a collection, which is like a table. There is no global one. An
@@ -222,47 +222,104 @@ database opens. Every partition has to be on exactly one disk.
 
 ### Moving a partition
 
-From disk A to disk B, with one moment that decides:
+From disk A to disk B, with one moment that decides. The disks can do this already. The store uses it
+from step 9 on, and until then it moves ranges as described under [Several SSDs](#several-ssds).
 
-1. The data is copied to B. Large values go first, while everything stays in use. Then new writes to
-   this partition wait, and those that A has already queued are finished. After that, the small objects
-   are copied, also those that only A's memory has so far, and the large values that came meanwhile.
-   Once B has everything, it writes down that the copy is complete, but does not use it yet.
-2. **A writes down that it has given the partition away to B.** This one flush decides it.
-3. The store changes its table, and the writes go on in B. The first of them is flushed together with
-   the note that the partition is B's own. If none comes, B writes the note alone.
-4. Only when that note is safe, A deletes its data. Its own note goes last.
+Some partitions move together, as one move with a number that is never used twice. Each disk only
+does its own part, and saves it as a note in its WAL, in the order of its commits. Whoever moves the
+partitions calls these one after another:
 
-| After a crash or without one SSD | What it means |
-|---|---|
-| A still says that the partition is its own | A has it. Only then, B deletes the copy |
-| A has written down that it gave it away | B has it, with a complete copy |
-| A is missing, B has only the copy | Nobody can tell. This one partition gives an error until A is back |
-| B is missing | A knows whether it still has the partition. If not, it gives an error |
+```rust
+let mut transfer = Transfer::between(&a, &b)?;
+transfer.prepare_partitions(partitions)?;                       // 1. large values, all stays in use
+let moving = a.close_partitions(number, partitions).await?;     // 2. A refuses changes from here on
+let copy = transfer.copy_closed(&moving)?;                      // 3. the rest, then a flush
+b.save_copy(copy).await?;                                       // 4. B: "the copy is complete"
+a.give_partitions(&moving, b.number()).await?;                  // 5. A: "given to B". This decides
+b.own_copy(number).await?;                                      // 6. B: "they are mine"
+// ... the store changes its table, and waits until nobody uses the old one ...
+a.release_partitions(number).await?;                            // 7. A: "released"
 
-**If a flush fails without a crash,** nobody can tell whether the note is on the SSD:
+b.drop_copy(number).await?;                                     // instead of 5, together with
+a.open_partitions(number).await?;                               // this one, to give the move up
+```
 
-- In step 2, A accepts no more writes, as after any failed flush, but the partition is still read from
-  it. Neither A nor B deletes anything until the database is opened again and can look.
-- In step 3, B accepts no more writes in the same way. A keeps its note and its data.
+1. **Large values** are copied first, while everything stays in use.
+2. **A closes the partitions.** This has its place in the order of all commits. Once it answers,
+   everything from before is saved and visible, and later changes are refused. It is only in memory:
+   after a crash, A can change them again. The answer has the number of A's last commit.
+3. **The rest is copied:** the small objects, also those that only A's memory has so far, and the large
+   values that came meanwhile. Every object keeps its commit number, because that is its
+   [version](#two-saves-at-the-same-time).
+4. **B notes that the copy is complete,** with A's last commit number. Nobody can read it, merging does
+   not touch it, and it stays after a restart. It is never mixed with anything else, so if it is
+   dropped, its room is free at once.
+5. **A notes that it has given the partitions to B.** This one flush decides it. A never changes them
+   again, but still reads them, because reads can still use the store's old table.
+6. **B notes that they are its own.** The copy becomes one of its tables, and it takes changes to them.
+   Its commit numbers go on above both A's last one and its own. This is a flush of its own. It could
+   share the one of the first change, but that would be more to go wrong for one flush less.
+7. **A notes that they are released,** once nobody reads them there any more. From here on, its data is
+   old and is cleaned up. A disk takes a partition back only when nothing of its old data is left.
 
-**Both notes have the number of the move,** which is never used twice, so that notes of different moves
-cannot be mixed up. A copy that was given up counts as old data. B's note also has the last commit
-number of A, and B goes on above it, also after a restart. Otherwise a new object could have a lower
-number than the copy of the old one, and the old one would win.
+**After a crash or a failed flush,** the store asks all disks what they have, and goes on from there:
+
+| A | B | Then |
+|---|---|---|
+| Has not given them away with this number | Has a copy | B drops the copy |
+| Has given them to B with this number | Has the copy with this number | B owns it, and after that A releases them |
+| Has given them to B | Has no copy any more | B has owned it. A releases them, if B or a disk that got them later has them |
+| Is missing | Has a copy | Nobody can tell. It stays, and these partitions give an error until A is back |
+| Has given them to B | Is missing | The same, until B is back |
+
+A disk with a failed flush does not know what is on its SSD. It counts as missing here until it was
+opened again. The function for this table is `unfinished_moves` in `staticdb-disk`. It only gives what
+is safe to do right now, and is asked again after each round, so another crash in between changes
+nothing. So far only tests use it.
+
+**If something fails without a crash:**
+
+- Before step 5, or if step 5 was certainly not saved, the move is given up. A can be changed again, and
+  B drops the copy.
+- If the flush in step 5 fails, nobody can tell whether the note is on the SSD. A stops, as after any
+  failed flush, but the partitions are still read from it. Neither A nor B deletes anything until both
+  were opened again.
+- If the flush in step 6 fails, B stops in the same way. A keeps its note and its data.
+- A step that makes no sense gives an error and changes nothing: giving what is not closed, owning a
+  copy that is not there, a copy of what the disk has or still has old data of, or a number that is
+  used already.
+- A copy that does not fit gives an error, and nothing is left of it. Even a disk that is too full to
+  save its memory can still note that a copy is dropped.
+
+**Numbers.** Commit numbers of two disks meet in B's tables. That is safe because all numbers in the copy
+are at most A's last one, and everything that B does with these keys after step 6 is above it. So the
+newest version of a key is still the one with the highest number, and no version comes twice for a key,
+also after many moves. Objects of different keys can have the same number.
 
 The store looks at its table again at the moment when a commit gets into the queue of a disk, because
-the partition may have moved while the commit was waiting.
+the partition may have moved while the commit was waiting. If it still comes too late, the disk refuses
+it.
 
 A read keeps the table that it started with, and A deletes nothing while a read still uses the old
-one. So a disk never has to answer that a key is somewhere else. A disk does not take a partition
-back before its old data is gone. Nothing moves while an SSD is missing. Small partitions move many at
-a time, in one step.
+one. So a disk never has to answer that a key is somewhere else. Nothing moves while an SSD is missing.
+Small partitions move many at a time, in one step.
 
-**Writes wait for a moment,** from the second half of step 1 until step 3. Reads and the writes to all
-other partitions go on. A step takes no more than about 64 MiB of small objects, so that the wait stays
-short. Only a single partition with more than that takes longer. Following every change during the
-copy would avoid the wait, but it is more code, with more that can go wrong.
+**Changes wait for a moment,** from step 2 until step 6. Reads and the changes to all other partitions go
+on. A step should take no more than about 64 MiB of small objects, so that the wait stays short. Only a
+single partition with more than that takes longer. Following every change during the copy would avoid
+the wait, but it is more code, with more that can go wrong.
+
+On the test machine, both disks on the same SSD, with objects of 100 bytes, each measured three times:
+
+| Small objects | Partitions next to each other | Changes wait | Partitions far apart | Changes wait |
+|---|---|---|---|---|
+| 1 MiB | 512 | 16 ms | 512 | 80 ms |
+| 16 MiB | 8,192 | 41 to 43 ms | 8,192 | 1.1 s |
+| 64 MiB | 32,768 | 116 to 133 ms | | |
+
+About 12 ms of that are the three flushes of steps 4 to 6. Partitions that are not next to each other
+are read one by one, which takes about 0.1 ms for each. With thousands of them, noting a move also gets
+slow, and all reads of A waited for up to 0.18 s in step 7. So it is better to move neighbours.
 
 ### Full, dead and missing SSDs
 
@@ -371,7 +428,7 @@ let version = disk.save_if(changes, checks).await?;  // the new version of all t
   checks of one commit can take 1 MiB, which is enough for 17,000 keys of 20 bytes.
 - The disk checks right before it writes the commit to the WAL, in the order of the commits. A commit
   also sees the ones that are flushed together with it. If that flush fails, all of them fail. A commit
-  whose check fails takes no commit number, because the numbers in the WAL have no gaps.
+  whose check fails takes no commit number, because a gap in the WAL's numbers looks like damage.
 - **The check itself never waits for the SSD,** because all other commits would wait with it. It takes
   two steps:
   1. Before the commit gets into the queue, its versions are looked up. The last commit that could be
@@ -385,9 +442,9 @@ let version = disk.save_if(changes, checks).await?;  // the new version of all t
   one again, and fail again.
 - **Joint commits,** until they are gone: a commit with checks is never a part of one. If the last change
   to a key is a joint commit that is not decided yet, the check fails. Reading again does no harm.
-- When a partition moves, its objects keep their versions, and the new disk goes on with higher commit
-  numbers than both disks had. So the same key never gets the same version twice. This comes with
-  step 9.
+- When a [partition moves](#moving-a-partition), its objects keep their versions, and the new disk goes
+  on with higher commit numbers than both disks had. So the same key never gets the same version twice.
+  The store moves partitions in this way from step 9 on.
 - A plain `put` checks nothing. It is for programs that do not read the object first.
 - Over HTTP, this is what `ETag` and `If-Match` are for.
 
@@ -556,9 +613,10 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
 5. **Done.** The pool of buffers for streams, and a flush every 64 MiB during an upload.
 6. **Done.** Checking versions, inside a disk. The store can offer it only after step 9, because only the
    new way of moving keeps the versions of objects.
-7. What a disk has to do when a partition moves: copy it out and in, give it away, own it and drop it.
-   With crash tests: a crash and a failed flush at every step. Dropping old data is made new here, and
-   can also ask for each key whether it is still needed.
+7. What a disk has to do when a partition moves, in two parts:
+   - **Done.** Copy it out and in, give it away, own it and drop it. With crash tests: a crash and a
+     failed flush at every step. Files have format version 4.
+   - Dropping old data is made new, and can also ask for each key whether it is still needed.
 
 **The store and the API**
 
@@ -1049,7 +1107,7 @@ Every file except `LOCK` starts with these 40 bytes:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Signature: `89 53 44 42 0D 0A 1A 0A` |
-| 8 | 2 | Format version, `3`. Stores with an older one cannot be opened |
+| 8 | 2 | Format version, `4`. Stores with an older one cannot be opened |
 | 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
@@ -1109,7 +1167,7 @@ Each entry is one commit, or a note about joint commits:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 8 | Commit number within the store, up by one each time. `0` for a note |
+| 0 | 8 | Commit number within the store, up by one each time. `0` for a note about joint commits |
 | 8 | 1 | Kind |
 | 9 | 3 | Reserved, `0` |
 | 12 | 4 | Length of the rest |
@@ -1132,7 +1190,7 @@ And each change:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 1 | Kind: `1` Put, `2` Delete, `3` Put large, `4` Give, `5` Take |
+| 0 | 1 | Kind: `1` Put, `2` Delete, `3` Put large, `4` Give, `5` Take, and `6` to `10` for moving partitions |
 | 1 | 1 | Data type length. `0` means `block`. Always `0` for Delete |
 | 2 | 2 | Key length |
 | 4 | 4 | Value length, `0` for Delete |
@@ -1156,9 +1214,32 @@ hashes to another store. For Give, the value is the first and the last hash (8 e
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 16 | First and last hash |
-| 16 | 4 | Length of the next field, `0` if there are no objects |
-| 20 | | The sorted table with the objects, as in the manifest |
+| 16 | | The copied objects |
+
+The copied objects are written like this, here and in the manifest:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | Length of the next field, `0` if there is no table |
+| 4 | | The sorted table with the objects, as in the manifest |
 | | | For each large value its length here (4), then the same as in the manifest |
+
+**When [partitions move](#moving-a-partition),** each step is a commit of its own with nothing else in it.
+It has no key and no data type, and is never a part of a joint commit. Its value is:
+
+| Kind | Meaning | Value |
+|---|---|---|
+| `6` | A copy is complete | Number of the move (16), number of the old store (4), last commit number of that store (8), ranges, the copied objects |
+| `7` | Given to another store | Number of the move (16), number of the new store (4), ranges |
+| `8` | A copy is the store's own | Number of the move (16), last commit number of the old store (8) |
+| `9` | A copy is dropped | Number of the move (16) |
+| `10` | Released | Number of the move (16) |
+
+The number of a move is that of the opening (8) and a counter (8). Ranges are their count (4), then the
+first and the last hash of each (8 each).
+
+Commit numbers have no gaps, with one exception. A commit of kind `8` has the number after the higher one
+of the last commit before it and the last one of the old store. Any other gap is damage.
 
 ### Page file
 
@@ -1194,7 +1275,7 @@ byte 2, or `65535` if none does. For each object:
 |---|---|
 | Kind in the lowest 2 bits, `1` Put, `2` Delete, `3` Put large. Above it the number of the data type | 1 byte, or more from the 32nd data type of the table on |
 | Key length | 1 to 3 bytes |
-| Commit number, as the distance from the lowest one in the table | 1 byte or more |
+| Commit number, as the distance from the one in the footer | 1 byte or more |
 | Value length, only for Put | 1 byte or more |
 | Key, then value. For Put large, the owner number (8) and size (8) of the large value | |
 
@@ -1227,7 +1308,7 @@ in the sort order.
 | 0 | 4 | Flags, `0` for now, kept for compression |
 | 4 | 4 | Number of blocks with objects |
 | 8 | 8 | Length of the objects |
-| 16 | 8 | Lowest commit number in the table |
+| 16 | 8 | The commit number from which the objects save the distance. None of them is lower |
 | 24 | 4 | Length of the index |
 | 28 | 4 | Length of the data types |
 | 32 | 4 | Length of the filter |
@@ -1257,10 +1338,23 @@ change, so for example a finished compaction happens entirely or not at all. Its
 | `5` Table start | Owner number (8), start |
 | `6` Large value | Long hash of the key (16), its hash (8), place |
 | `7` No large value | Long hash of the key (16) |
-| `8` Ranges | Number of own ranges (4), first and last hash of each (8 each). Then for each range that was given away: first and last hash (8 each) and the commit number of that (8) |
+| `8` Ranges | Everything that the store knows about ranges, see below |
 | `9` Opening | Number of the opening (8), the oldest one that can still have commits in doubt (8) |
 | `10` Settled | A joint number (16). There is one for each opening |
 | `11` Given up | A joint number (16) |
+| `12` Copy | Number of the move (16), the copied objects as in the WAL |
+| `13` Copy gone | Number of the move (16). The copy was dropped, or is among the tables now |
+
+The ranges are four lists, each with its count (4) in front:
+
+| List | For each entry |
+|---|---|
+| Ranges that the store can read | First and last hash (8 each) |
+| Ranges with old data, because they were given away | First and last hash (8 each), commit number of that (8) |
+| Partitions that belong to another store but are not released yet. They are in the first list too | The same as in the WAL for kind `7` |
+| Partitions of which the store has a complete copy that is not in use | The same as in the WAL for kind `6`, without the copied objects |
+
+Each copy in the last list has one entry of kind `12`, and there is no other one.
 
 A place is an owner number (8), a size in bytes (8), and its slots in order: first slot (4) and count
 (4), for each row of slots next to each other. In the WAL, a large value is saved in the same way.
@@ -1273,7 +1367,7 @@ The deepest level is `1`. New tables have level `0`, and are listed from oldest 
 
 The long hash of a key is SipHash-2-4 with 128 bits and the store's secret. Large values are recorded
 when their memory table is saved. Until then, they are only in the WAL. The same goes for ranges,
-for tables that came with them, and for the notes about joint commits.
+for tables and copies that came with them, and for the notes about joint commits.
 
 A table is clean up to a commit number if it has nothing from ranges that were given away up to
 then. A range that was given away stays listed until every table is clean up to that commit, or
@@ -1556,10 +1650,11 @@ Roughly from the top layer down:
 | | `opening` | Opens all stores, and lets them settle what a crash left open |
 | | `members` | Which stores belong to a database. Makes, adds and removes them |
 | `staticdb-disk` | `worker` | A store's threads and queues. This is the store that others use |
-| | `transfer` | Copies a range of keys to another store, and prepares the handover |
+| | `transfer` | Copies a range of keys or whole partitions to another store |
+| | `unfinished` | Decides how to go on with moves after a crash. Only for tests, until step 9 of the plan |
 | | `stream` | Values as streams, for upload and download |
 | | `buffers` | The pool of buffers for streams |
-| | `store` | A store's logic: `opening` and recovery, `commits`, their `checks`, and in `shared` reading, saving tables and merging |
+| | `store` | A store's logic: `opening` and recovery, `commits`, which of them are allowed (`planned`), their `checks`, and in `shared` reading, saving tables and merging |
 | | `compaction` | Chooses and merges sorted tables |
 | | `levels` | Which sorted tables there are, and which of them can hold a key |
 | | `memtable` | Recent changes in memory |
@@ -1569,14 +1664,15 @@ Roughly from the top layer down:
 | | `space` | How much space a store may take, and when it is full |
 | | `manifest` | Which tables, ranges and places are in use |
 | | `wal`, `entries` | Writes and replays the WAL, and what its entries look like |
-| | `changes`, `handover` | The changes of a commit, and what it says when a range moves |
+| | `changes`, `handover` | The changes of a commit, and what it says when a range or partitions move |
 | `staticdb-joint` | | Decides about joint commits |
 | `staticdb-files` | `log`, `groups` | A file of groups with one flush each, used for the WAL and the manifest |
 | | `pages` | Places in `pages.dat`: takes their room, writes and reads them in checked blocks |
 | | `slots` | Who has which slots, so that none has two owners |
 | | `disk` | The only module that touches files. Tests swap in a fake one |
 | `staticdb-bitmap` | | The map of free slots |
-| `staticdb-types` | `hash`, `ranges` | Key hash, key groups and hash ranges |
+| `staticdb-types` | `hash`, `ranges` | Key hash, key groups, hash ranges and partitions |
+| | `territory` | Which keys belong to a store, and which partitions are moving |
 | | `object`, `error`, `bytes` | Objects with their versions and data types, all errors, and reading numbers from files |
 
 ### Tokio and threads
@@ -1877,6 +1973,30 @@ These need nothing above them:
 - **Deliberate breaks.** Twenty-four rules were broken, one at a time. The tests noticed twenty-three at
   once, and the last one after a test for it was added.
 
+**[Moving partitions](#moving-a-partition)**
+
+- **Step by step.** After each step, everything that makes no sense then is tried on both disks. It gives
+  an error and changes nothing. Who can read and change what is checked too, with the notes in memory,
+  in a memory table that waits, in the manifest, and after merging.
+- **Power cuts** at every step of a whole move, on either disk, with six outcomes each. Then the disks
+  decide how to go on, in a third of the cases first without the one and in a third without the other.
+  Each partition has one owner, every object has its last confirmed version, and no slot is lost. Both
+  disks then move everything back, with another power cut right after.
+- **Failures** in every way in which a disk can fail, at every step on either disk, without and with
+  opening them again. Until then, everything can still be read, and nothing is deleted.
+- **During the decision.** The same power cuts and failures while the disks are opened and decide.
+- **Versions and slow reads.** A partition goes there, back and there again, with changes in between. What
+  was looked up, and reads that began, at any moment end at every later one.
+- **Random use** of two to four disks: commits with and without checks, slow reads, saving, merging, up to
+  three moves at once, moves that are given up, failures, power cuts and missing disks. 600 runs with
+  1,900 moves are part of the usual tests. `MOVES_SEEDS=<first>..<last>` does more. By hand, 40,000
+  more runs were done, with 122,000 moves and 3.5 million confirmed commits. Nothing was lost.
+- **With threads.** Many tasks raise the same few numbers while their partitions go round between three
+  disks. At the end, the numbers are exactly right, nobody has ever seen one go down, and no version
+  came twice. The same with failures and power cuts.
+- **Deliberate breaks.** Thirty-three rules were broken, one at a time, among them the order of the notes
+  and each row of the table. The tests noticed all of them. For one, a test had been added just before.
+
 **Space limits**
 
 - **Fill it up.** Write until refused. The limit must never be passed, and reads and deletes must
@@ -1948,16 +2068,22 @@ those about joint commits are then no longer needed.
 Step 6 works and has tests for all of its parts, but these checks were put off while the code was
 split into several crates:
 
-- **Longer crash runs with moves.** So far, 6,000 random runs with five lives each were done, with
-  46,000 moves and 352,000 confirmed commits. Nothing was lost. Large values that move, and stores
-  that are nearly full, are rare in them.
-- **Power cuts at every step** of a move, of emptying a store and of taking it off the list.
+- **Longer crash runs with moves of today's store.** So far, 6,000 random runs with five lives each were
+  done, with 46,000 moves and 352,000 confirmed commits. Nothing was lost. Large values that move, and
+  stores that are nearly full, are rare in them.
+- **Power cuts at every step** of emptying a store and of taking it off the list. For moving partitions
+  in the new way, this is done, but only for the disks, without the store.
 - **Deliberate breaks.** Break each safety rule of joint commits, moves and cleaning up, one at a
   time. A test has to notice every one.
 - **Reviews** of joint commits, moves and opening by somebody who did not write them.
 - **Speed.** Commits over several stores, the wait for keys that are moving, and whether anything
   got slower for a single store. Two real SSDs are needed to see whether they are faster than one.
-- **A full store** that gives data away, and one that runs full while it takes some.
+- **A full store** that gives data away, and one that runs full while it takes some. In the new way, only
+  a copy that does not fit is tested, and a full disk that drops one.
+- **Moves on a real disk.** All crashes of the new way are simulated. No real program was killed during
+  a move, and the measured moves were between two folders on one SSD.
+- **Damage in a copy.** Nobody reads the copy back before the old disk gives the partitions away. If the
+  SSD has damaged it, that is noticed when it is read. Until the release, the old disk still has all of it.
 - **Other systems.** Nothing was tried on Linux yet.
 
 ## Building on Windows
