@@ -16,14 +16,29 @@ const WITH_RESERVE: Settings = Settings {
     ..SMALL
 };
 
-/// Compared to a step of merging, this reserve is about as large as in `Settings::NORMAL`.
+/// Compared to a step of merging, this reserve is about as large as in `Settings::NORMAL`. With less,
+/// it can be used up while nothing can be freed yet, and then not even deletes are saved any more.
 const SMALL_RESERVE: Settings = Settings {
     reserve: Reserve {
-        merging: 3 << 19,
+        merging: 5 << 19,
         ..WITH_RESERVE.reserve
     },
     ..SMALL
 };
+
+/// A full store can always save one more memory table and then merge it. Everything that makes room in
+/// a full store relies on this.
+#[test]
+fn the_reserve_is_enough_for_a_table_and_a_step_of_merging() {
+    for settings in [Settings::NORMAL, SMALL_RESERVE] {
+        let table = staticdb_files::room_for(settings.memory_table as u64);
+        let needed = table + settings.merging.most_room();
+        let reserve = settings.reserve.merging;
+        assert!(needed <= reserve, "{needed} of {reserve}");
+        // Otherwise, the tests would be easier than what programs use.
+        assert!(needed > reserve / 5 * 4, "{needed} of {reserve}");
+    }
+}
 
 fn delete(key: &str) -> Changes {
     let mut changes = Changes::new();
