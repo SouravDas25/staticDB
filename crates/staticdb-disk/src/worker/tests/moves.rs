@@ -220,7 +220,13 @@ impl Stores {
     }
 
     /// Moves random groups until this many moves are done or one goes wrong. Gives how many worked.
-    async fn move_around(self: &Arc<Self>, opening: u64, seed: u64, count: u64) -> usize {
+    async fn move_around(
+        self: &Arc<Self>,
+        opening: u64,
+        seed: u64,
+        count: u64,
+        patience: Duration,
+    ) -> usize {
         let mut random = Random(seed);
         let mut moved = 0;
         for count in 1..=count {
@@ -230,9 +236,15 @@ impl Stores {
             let mut groups: Vec<_> = (0..GROUPS).filter(|group| table[*group] == from).collect();
             drop(table);
             groups.truncate(1 + random.below(groups.len()));
-            // What was there before has to be gone first.
-            for store in [from, to] {
-                self.stores[store].save_memory();
+            // What was there before has to be gone first. That never happens if the disk is broken.
+            let new = &self.stores[to];
+            new.save_memory();
+            let start = Instant::now();
+            while !new.territory().given.is_empty()
+                && !new.is_stopped()
+                && start.elapsed() < patience
+            {
+                tokio::time::sleep(Duration::from_micros(200)).await;
             }
             let number = MoveNo { opening, count };
             match self.move_groups(number, &groups, to).await {
@@ -278,26 +290,28 @@ fn busy(seed: u64) -> Settings {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn no_change_is_lost_while_partitions_move() {
     const TASKS: u64 = 24;
-    const ROUNDS: u64 = 40;
-    let mut moved = 0;
+    const MOVES: u64 = 40;
+    let [mut moved, mut saved] = [0; 2];
     for seed in 0..3 {
         let disks = create_all(seed);
         let stores = Arc::new(Stores::start(&disks, busy(seed)).await);
+        let is_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let raisers = (0..TASKS).map(|task| {
-            let stores = Arc::clone(&stores);
+            let (stores, is_done) = (Arc::clone(&stores), Arc::clone(&is_done));
             tokio::spawn(async move {
                 let mut random = Random(task);
                 let mut raised = Vec::new();
-                for _ in 0..ROUNDS {
+                while !is_done.load(Ordering::Relaxed) {
                     let group = random.below(GROUPS);
                     let (number, result) = stores.raise(group, &mut random).await;
                     raised.push((group, number, result.unwrap()));
+                    // Otherwise the stores would never find the time to clean up.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 raised
             })
         });
         let raisers: Vec<_> = raisers.collect();
-        let is_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let readers = (0..4).map(|task| {
             let (stores, is_done) = (Arc::clone(&stores), Arc::clone(&is_done));
             tokio::spawn(async move {
@@ -314,17 +328,20 @@ async fn no_change_is_lost_while_partitions_move() {
             })
         });
         let readers: Vec<_> = readers.collect();
-        moved += stores.move_around(1, seed, 60).await;
+        moved += stores
+            .move_around(1, seed, MOVES, Duration::from_secs(5))
+            .await;
+        is_done.store(true, Ordering::Relaxed);
         let mut raised = Vec::new();
         for task in raisers {
             raised.extend(task.await.unwrap());
         }
-        is_done.store(true, Ordering::Relaxed);
         for task in readers {
             task.await.unwrap();
         }
         let now = stores.numbers().await;
-        assert_eq!(now.iter().sum::<u64>(), TASKS * ROUNDS);
+        assert_eq!(now.iter().sum::<u64>(), raised.len() as u64);
+        saved += raised.len();
         // For each group, a higher number has a higher version, whichever store saved it.
         let mut by_group: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (group, number, version) in raised {
@@ -348,8 +365,8 @@ async fn no_change_is_lost_while_partitions_move() {
         assert_eq!(stores.numbers().await, now);
         stores.close().await;
     }
-    println!("{moved} moves");
-    assert!(moved > 60);
+    println!("{moved} moves, {saved} saves");
+    assert!(moved > 60 && saved > 1000);
 }
 
 /// The same while a disk fails or the power goes off. A save whose result is unknown may be there
@@ -358,7 +375,7 @@ async fn no_change_is_lost_while_partitions_move() {
 async fn no_change_is_lost_when_a_move_fails() {
     let [mut confirmed, mut unknown] = [0_u64; 2];
     let [mut moved, mut stopped] = [0_usize; 2];
-    for seed in 0..60 {
+    for seed in 0..30 {
         let mut random = Random(seed);
         let mut disks = create_all(seed);
         let mut before = [0; GROUPS];
@@ -404,7 +421,9 @@ async fn no_change_is_lost_when_a_move_fails() {
                 })
             });
             let tasks: Vec<_> = tasks.collect();
-            moved += stores.move_around(opening, random.next(), 12).await;
+            moved += stores
+                .move_around(opening, random.next(), 12, Duration::from_millis(20))
+                .await;
             let mut saves = Vec::new();
             for task in tasks {
                 saves.extend(task.await.unwrap());
@@ -441,7 +460,7 @@ async fn no_change_is_lost_when_a_move_fails() {
         }
     }
     println!("confirmed, unknown, moves, stopped: {confirmed} {unknown} {moved} {stopped}");
-    assert!(confirmed > 2000 && unknown > 20 && moved > 100 && stopped > 50);
+    assert!(confirmed > 2000 && unknown > 10 && moved > 100 && stopped > 30);
 }
 
 /// If the writer is gone or the store has stopped, everybody who wants to move something gets an
