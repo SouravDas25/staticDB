@@ -360,75 +360,169 @@ fn closing_waits_for_its_turn() {
 /// for it, because it may change them. If it comes later, it is given up in all stores.
 #[test]
 fn closing_waits_for_joint_commits() {
+    let mut stores = Stores::new(2, 1, SMALL);
+    let mut story = Story::default();
+    fill(&mut stores, &mut story, 3);
+    move_all(&mut stores, 1, 0, 1, &PARTITIONS[4..]);
+    let keys = [&KEYS[1][0], &KEYS[5][0]];
+    let joint = |count: u64| {
+        let (reply, result) = oneshot::channel();
+        let head = JointHead {
+            number: JointNo { opening: 0, count },
+            stores: [1, 2].into(),
+        };
+        let nobody: staticdb_joint::Wake = Arc::new(|| {});
+        let tickets = Ticket::joint(head, vec![nobody; 2], reply, None).into_iter();
+        let parts = tickets
+            .zip(keys)
+            .map(|(ticket, key)| waiting(set(key, b"joint"), ticket));
+        let parts: [Waiting; 2] = parts.collect::<Vec<_>>().try_into().ok().unwrap();
+        (parts, Caller::Plain(result))
+    };
+    let ([part, other], mut caller) = joint(1);
+    // The other part is not saved yet, so this one is undecided.
+    let last = stores.at(0).last_saved();
+    let old = stores.at_mut(0);
+    old.save(vec![part]);
+    let (closing, mut closed) = Waiting::closing(number(2), [Partition(1000)], 1);
+    old.save(vec![closing]);
+    assert!(closed.try_recv().is_err());
+    stores.at_mut(1).save(vec![other]);
+    stores.at_mut(0).settle();
+    stores.at_mut(1).settle();
+    assert_eq!(caller.told(), Some(Told::Saved(None)));
+    let moving = closed.try_recv().unwrap().unwrap();
+    assert_eq!(moving.last_commit, CommitNo(last.0 + 1));
+    for (at, key) in keys.into_iter().enumerate() {
+        let found = &versioned_objects(stores.at(at))[key];
+        assert_eq!(found.0.bytes[..], *b"joint");
+        story.sure.insert(key.clone(), found.clone());
+    }
+
+    // Now they are closed. Neither store keeps its part of the next one.
+    let ([part, other], mut caller) = joint(2);
+    stores.at_mut(1).save(vec![other]);
+    stores.at_mut(0).save(vec![part]);
+    stores.at_mut(1).settle();
+    assert_eq!(caller.told(), Some(Told::Invalid));
+    check(&stores, &story.sure);
+    // The copy has what the joint commit saved.
+    let (old, new) = (stores.at(0).shared(), stores.at(1).shared());
+    let copy = Transfer::new(old, new)
+        .unwrap()
+        .copy_closed(&moving)
+        .unwrap();
+    save_copy(stores.at_mut(1), copy).unwrap();
+    give(stores.at_mut(0), &moving, 2).unwrap();
+    own(stores.at_mut(1), number(2)).unwrap();
+    release(stores.at_mut(0), number(2)).unwrap();
+    check_all(&stores, &story.sure);
+    stores.restart(|disk| disk.after_power_cut(1));
+    stores.open_all().unwrap();
+    check_all(&stores, &story.sure);
+}
+
+/// Notes can wait behind a joint commit that is not decided yet. They are certain already, so the
+/// next ones go by them. Nobody gets an answer before it is their turn.
+#[test]
+fn notes_that_wait_count_for_the_next_ones() {
     for is_saved in [false, true] {
         let mut stores = Stores::new(2, 1, SMALL);
         let mut story = Story::default();
         fill(&mut stores, &mut story, 3);
         move_all(&mut stores, 1, 0, 1, &PARTITIONS[4..]);
-        let keys = [&KEYS[1][0], &KEYS[5][0]];
-        let joint = |count: u64| {
-            let (reply, result) = oneshot::channel();
-            let head = JointHead {
-                number: JointNo { opening: 0, count },
-                stores: [1, 2].into(),
-            };
-            let nobody: staticdb_joint::Wake = Arc::new(|| {});
-            let tickets = Ticket::joint(head, vec![nobody; 2], reply, None).into_iter();
-            let parts = tickets
-                .zip(keys)
-                .map(|(ticket, key)| waiting(set(key, b"joint"), ticket));
-            let parts: [Waiting; 2] = parts.collect::<Vec<_>>().try_into().ok().unwrap();
-            (parts, Caller::Plain(result))
+        let mut trip = Trip::new(number(5), 0, 1, &[MOVED[0]]);
+        while !matches!(trip.state, State::Complete(_)) {
+            trip.go_on(&mut stores).unwrap();
+        }
+        let State::Complete(moving) = &trip.state else {
+            unreachable!("it was just there");
         };
-        let ([mut part, other], mut caller) = joint(1);
-        if !is_saved {
-            part.refused = Some(Error::StoreFull(1));
+        let moved = &KEYS[1][0];
+        // The part of each store comes before everything else there. A third store has not saved
+        // its part, so nobody knows whether the commit counts.
+        let (reply, result) = oneshot::channel();
+        let head = JointHead {
+            number: JointNo {
+                opening: 0,
+                count: 1,
+            },
+            stores: [1, 2, 3].into(),
+        };
+        let nobody: staticdb_joint::Wake = Arc::new(|| {});
+        let mut tickets = Ticket::joint(head, vec![nobody; 3], reply, None);
+        let third = tickets.pop().unwrap();
+        let mut joint = Caller::Plain(result);
+        let keys = [&KEYS[2][0], &KEYS[5][0]];
+        for ((at, ticket), key) in (0..).zip(tickets).zip(keys) {
+            stores
+                .at_mut(at)
+                .save(vec![waiting(set(key, b"joint"), ticket)]);
         }
-        // The other part is not saved yet, so this one is undecided.
-        let last = stores.at(0).last_saved();
-        let old = stores.at_mut(0);
-        if is_saved {
-            old.save(vec![part]);
+        let leaving = Leaving {
+            number: moving.number,
+            to: 2,
+            ranges: moving.ranges.clone(),
+        };
+        let notes = [
+            (0, Note::Given(leaving.clone())),
+            (1, Note::Owns(moving.number, moving.last_commit)),
+            (0, Note::Released(moving.number)),
+        ];
+        let mut callers = Vec::new();
+        for (at, note) in notes {
+            let store = stores.at_mut(at);
+            for is_wrong in [false, true] {
+                // The second time, it is not possible any more.
+                let changes = Changes::handing_over(Handover::Note(note.clone())).unwrap();
+                let (waiting, mut caller) = send(changes, None);
+                store.save(vec![waiting]);
+                assert_eq!(caller.told(), is_wrong.then_some(Told::Invalid), "{note:?}");
+                if !is_wrong {
+                    callers.push(caller);
+                }
+            }
         }
-        let (closing, mut closed) = Waiting::closing(number(2), [Partition(1000)], 1);
-        old.save(vec![closing]);
-        assert_eq!(closed.try_recv().is_err(), is_saved);
-        assert!(!can_change(old, keys[0]) || is_saved);
-        if !is_saved {
-            continue;
-        }
-        stores.at_mut(1).save(vec![other]);
-        stores.at_mut(0).settle();
-        stores.at_mut(1).settle();
-        assert_eq!(caller.told(), Some(Told::Saved(None)));
-        let moving = closed.try_recv().unwrap().unwrap();
-        assert_eq!(moving.last_commit, CommitNo(last.0 + 1));
-        for (at, key) in keys.into_iter().enumerate() {
-            let found = &versioned_objects(stores.at(at))[key];
-            assert_eq!(found.0.bytes[..], *b"joint");
-            story.sure.insert(key.clone(), found.clone());
-        }
+        // Commits to the partition go by the notes too.
+        let (late, mut refused) = send(set(moved, b"late"), None);
+        stores.at_mut(0).save(vec![late]);
+        assert_eq!(refused.told(), Some(Told::Invalid));
+        let (new, caller) = send(set(moved, b"new"), None);
+        stores.at_mut(1).save(vec![new]);
+        callers.push(caller);
+        assert!(callers.iter_mut().all(|caller| caller.told().is_none()));
+        assert!(stores.at(1).last_saved() > moving.last_commit);
+        let last = stores.at(1).last_saved();
 
-        // Now they are closed. Neither store keeps its part of the next one.
-        let ([part, other], mut caller) = joint(2);
-        stores.at_mut(1).save(vec![other]);
-        stores.at_mut(0).save(vec![part]);
-        stores.at_mut(1).settle();
-        assert_eq!(caller.told(), Some(Told::Invalid));
-        check(&stores, &story.sure);
-        // The copy has what the joint commit saved.
-        let (old, new) = (stores.at(0).shared(), stores.at(1).shared());
-        let copy = Transfer::new(old, new)
-            .unwrap()
-            .copy_closed(&moving)
-            .unwrap();
-        save_copy(stores.at_mut(1), copy).unwrap();
-        give(stores.at_mut(0), &moving, 2).unwrap();
-        own(stores.at_mut(1), number(2)).unwrap();
-        release(stores.at_mut(0), number(2)).unwrap();
-        check_all(&stores, &story.sure);
-        stores.restart(|disk| disk.after_power_cut(1));
-        stores.open_all().unwrap();
+        let Ticket::Part(third) = third else {
+            unreachable!("all of them are parts");
+        };
+        if is_saved {
+            third.saved();
+            // The other two show it when the last one is ready. This one has nothing to show.
+            drop(third);
+        } else {
+            third.failed(Error::StoreFull(3));
+        }
+        for at in [0, 1, 0, 1] {
+            stores.at_mut(at).settle();
+        }
+        let expected = if is_saved {
+            Told::Saved(None)
+        } else {
+            Told::Full
+        };
+        assert_eq!(joint.told(), Some(expected));
+        for caller in &mut callers {
+            assert_eq!(caller.told(), Some(Told::Saved(None)));
+        }
+        let saved = [(0, keys[0]), (1, keys[1])];
+        for (at, key) in saved.into_iter().filter(|_| is_saved) {
+            let found = versioned_objects(stores.at(at))[key].clone();
+            assert_eq!(found.0.bytes[..], *b"joint");
+            story.sure.insert(key.clone(), found);
+        }
+        story.sure = versions_after(&story.sure, &[set(moved, b"new")], last);
         check_all(&stores, &story.sure);
     }
 }
