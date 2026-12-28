@@ -29,7 +29,7 @@ use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
 use staticdb_joint::Wake;
-use staticdb_types::{CommitNo, Error, Object, Territory};
+use staticdb_types::{CommitNo, Error, Object, Territory, Version};
 
 /// How many commits can wait, and how many reads. Past that, callers wait for a place in the
 /// queue.
@@ -287,7 +287,7 @@ impl Store {
     }
 
     /// Where the value of this key is, if the key belongs to this store.
-    async fn find(&self, key: &[u8]) -> Result<Found<Value>, Error> {
+    async fn find(&self, key: &[u8]) -> Result<Found, Error> {
         let search = match self.shared.get(key)? {
             Answer::Known(found) => return Ok(found),
             Answer::OnDisk(search) => search,
@@ -301,11 +301,20 @@ impl Store {
     /// The object of this key, if the key belongs to this store. The whole value is read into
     /// memory.
     pub async fn get(&self, key: &[u8]) -> Result<Found<Object>, Error> {
-        let (data_type, value) = match self.find(key).await? {
+        let found = self.get_with_version(key).await?;
+        Ok(found.without_version())
+    }
+
+    /// The same, and which version of the object it is.
+    pub async fn get_with_version(&self, key: &[u8]) -> Result<Found<(Object, Version)>, Error> {
+        let (value, version) = match self.find(key).await? {
             Found::Elsewhere => return Ok(Found::Elsewhere),
             Found::Here(None) => return Ok(Found::Here(None)),
-            Found::Here(Some(Value::Small(object))) => return Ok(Found::Here(Some(object))),
-            Found::Here(Some(Value::Large(data_type, value))) => (data_type, value),
+            Found::Here(Some(found)) => found,
+        };
+        let (data_type, value) = match value {
+            Value::Small(object) => return Ok(Found::Here(Some((object, version)))),
+            Value::Large(data_type, value) => (data_type, value),
         };
         let read = move |_: &Shared, file: &mut PageFile| {
             let mut bytes = Vec::new();
@@ -313,7 +322,8 @@ impl Store {
             Ok(bytes.into())
         };
         let bytes = self.on_disk(read).await?;
-        Ok(Found::Here(Some(Object { data_type, bytes })))
+        let object = Object { data_type, bytes };
+        Ok(Found::Here(Some((object, version))))
     }
 
     /// The same as a stream. A large value first waits for two of these buffers.
@@ -322,20 +332,34 @@ impl Store {
         key: &[u8],
         buffers: &Arc<BufferPool>,
     ) -> Result<Found<ValueStream>, Error> {
+        let found = self.get_stream_with_version(key, buffers).await?;
+        Ok(found.without_version())
+    }
+
+    /// The same, and which version of the object it is.
+    pub async fn get_stream_with_version(
+        &self,
+        key: &[u8],
+        buffers: &Arc<BufferPool>,
+    ) -> Result<Found<(ValueStream, Version)>, Error> {
         let mut pair = None;
         loop {
-            let (data_type, value) = match self.find(key).await? {
+            let (value, version) = match self.find(key).await? {
                 Found::Elsewhere => return Ok(Found::Elsewhere),
                 Found::Here(None) => return Ok(Found::Here(None)),
-                Found::Here(Some(Value::Small(object))) => {
-                    return Ok(Found::Here(Some(ValueStream::small(object))));
+                Found::Here(Some(found)) => found,
+            };
+            let (data_type, value) = match value {
+                Value::Small(object) => {
+                    let stream = ValueStream::small(object);
+                    return Ok(Found::Here(Some((stream, version))));
                 }
-                Found::Here(Some(Value::Large(data_type, value))) => (data_type, value),
+                Value::Large(data_type, value) => (data_type, value),
             };
             if let Some(pair) = pair {
                 let disk = self.disk.downgrade();
                 let stream = ValueStream::large(data_type, value, disk, pair);
-                return Ok(Found::Here(Some(stream)));
+                return Ok(Found::Here(Some((stream, version))));
             }
             // It is looked up again after waiting. Until then, its room can be used again.
             drop(value);

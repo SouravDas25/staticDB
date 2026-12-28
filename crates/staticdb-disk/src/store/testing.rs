@@ -15,7 +15,7 @@ use crate::space::Reserve;
 use crate::stored::Stored;
 use staticdb_files::testing::SLOT;
 use staticdb_files::{Disk, PageFile, Place};
-use staticdb_types::{CommitNo, Error, HashRange, Key, Object};
+use staticdb_types::{CommitNo, Error, HashRange, Key, Object, Version};
 
 use crate::table::Cursor;
 use crate::wal::Recovery;
@@ -64,6 +64,8 @@ pub const fn with_cache(settings: Settings, seed: u64) -> Settings {
 }
 
 pub type Objects = BTreeMap<Key, Object>;
+/// The same with the version of each object.
+pub type Versioned = BTreeMap<Key, (Object, Version)>;
 
 /// The newest change to each key in some layers.
 type Newest = BTreeMap<Key, (CommitNo, Option<Stored>)>;
@@ -128,6 +130,12 @@ impl Store {
 /// Every key and its object, read from everywhere. It also checks that everything is where
 /// it belongs. What is left of keys that were given away does not count.
 pub fn objects(store: &Store) -> Objects {
+    let all = versioned_objects(store).into_iter();
+    all.map(|(key, (object, _))| (key, object)).collect()
+}
+
+/// The same, and which commit saved each object last.
+pub fn versioned_objects(store: &Store) -> Versioned {
     let shared = store.shared();
     let layers = shared.now().0;
     let mut file = shared.open_file().unwrap();
@@ -172,17 +180,18 @@ pub fn objects(store: &Store) -> Objects {
     }
 
     let mut large_values = 0;
-    let mut objects = Objects::new();
-    for (key, (_, stored)) in newest {
+    let mut objects = Versioned::new();
+    for (key, (commit_no, stored)) in newest {
         if !layers.territory.own.contains(shared.hasher.hash(&key)) {
             continue;
         }
-        let value = shared
+        let stored = stored.map(|stored| (stored, Version(commit_no)));
+        let found = shared
             .resolve(&key, stored)
             .expect("the store knows every large value that is not replaced");
-        large_values += usize::from(matches!(value, Some(Value::Large(..))));
-        if let Some(value) = value {
-            objects.insert(key, read(value, &mut file));
+        if let Some((value, version)) = found {
+            large_values += usize::from(matches!(value, Value::Large(..)));
+            objects.insert(key, (read(value, &mut file), version));
         }
     }
     assert_eq!(
@@ -224,7 +233,7 @@ fn check_cache(shared: &Shared, layers: &Layers, saved: &Newest) {
 /// wait to be shown to them.
 pub fn check_readers(store: &Store, keys: impl IntoIterator<Item = Key>) {
     let shared = store.shared();
-    let expected = objects(store);
+    let expected = versioned_objects(store);
     let mut file = shared.open_file().unwrap();
     for key in keys {
         // The second time, it usually comes from the cache.
@@ -237,13 +246,8 @@ pub fn check_readers(store: &Store, keys: impl IntoIterator<Item = Key>) {
                 assert!(!expected.contains_key(&key));
                 continue;
             };
-            let object = value.map(|value| read(value, &mut file));
-            assert_eq!(
-                object.as_ref(),
-                expected.get(&key),
-                "{}",
-                key.escape_ascii()
-            );
+            let found = value.map(|(value, version)| (read(value, &mut file), version));
+            assert_eq!(found.as_ref(), expected.get(&key), "{}", key.escape_ascii());
         }
     }
     // Reading has put more into the cache.

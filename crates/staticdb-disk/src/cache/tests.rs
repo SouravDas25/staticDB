@@ -56,7 +56,8 @@ impl Cache {
     }
 
     fn find(&self, key: &[u8]) -> Option<Stored> {
-        self.get(&hasher().with_hashes(key), LAST)
+        let found = self.get(&hasher().with_hashes(key), LAST);
+        found.map(|(stored, _)| stored)
     }
 }
 
@@ -114,8 +115,8 @@ fn compare(seed: u64, limit: usize, most: usize) -> [usize; 3] {
             _ => {
                 let expected = newest.get(&key);
                 match cache.get(&hashed, commit) {
-                    Some(found) => {
-                        assert_eq!(Some(&found), expected.map(|(_, stored)| stored));
+                    Some((stored, Version(commit))) => {
+                        assert_eq!(Some(&(commit, stored)), expected);
                         hits += 1;
                     }
                     None => misses += usize::from(expected.is_some()),
@@ -309,16 +310,17 @@ fn keys_with_the_same_hash_are_never_mixed_up() {
         cache.change().set(key, CommitNo(commit), stored);
         cache.check();
     };
+    let found = |bytes: &[u8], commit: u64| Some((small(bytes), Version(CommitNo(commit))));
     set(&a, 5, Some(&small(b"1")));
     assert_eq!(cache.get(&b, LAST), None);
     // This one is older, but it is another key.
     set(&b, 2, Some(&small(b"2")));
-    assert_eq!(cache.get(&b, LAST), Some(small(b"2")));
+    assert_eq!(cache.get(&b, LAST), found(b"2", 2));
     assert_eq!(cache.get(&a, LAST), None);
     set(&a, 6, None);
-    assert_eq!(cache.get(&b, LAST), Some(small(b"2")));
+    assert_eq!(cache.get(&b, LAST), found(b"2", 2));
     cache.keep(&a, CommitNo(5), &small(b"1"), cache.now());
-    assert_eq!(cache.get(&a, LAST), Some(small(b"1")));
+    assert_eq!(cache.get(&a, LAST), found(b"1", 5));
     assert_eq!(cache.get(&b, LAST), None);
     set(&a, 7, None);
     assert_eq!(cache.check(), 0);
@@ -380,9 +382,10 @@ fn readers_never_go_back_in_time() {
                         let (memory, saved) = layers.read().unwrap()[at];
                         let mut found = memory;
                         if memory == 0
-                            && let Some(Stored::Small(object)) = cache.get(&key, LAST)
+                            && let Some((Stored::Small(object), version)) = cache.get(&key, LAST)
                         {
                             found = u64::from_le_bytes(object.bytes[..].try_into().unwrap());
+                            assert_eq!(version, Version(CommitNo(found)));
                             hits.fetch_add(1, Ordering::Relaxed);
                         } else if memory == 0 {
                             if random.chance(10) {

@@ -38,7 +38,7 @@ fn finish(shared: &Shared, answer: Answer, file: &mut PageFile) -> Option<Option
         Answer::Known(found) => found,
         Answer::OnDisk(search) => shared.search(&search, file).unwrap(),
     };
-    match found {
+    match found.without_version() {
         Found::Elsewhere => None,
         Found::Here(value) => Some(value.map(|value| read(value, file).bytes.to_vec())),
     }

@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::stored::Stored;
-use staticdb_types::{CommitNo, HashedKey, Key};
+use staticdb_types::{CommitNo, HashedKey, Key, Version};
 
 /// Each part has a lock of its own, so that readers rarely wait for each other.
 const PARTS: usize = 64;
@@ -137,7 +137,7 @@ impl Cache {
     }
 
     /// The object of this key, unless it is not here or newer than this commit.
-    pub fn get(&self, key: &HashedKey<'_>, limit: CommitNo) -> Option<Stored> {
+    pub fn get(&self, key: &HashedKey<'_>, limit: CommitNo) -> Option<(Stored, Version)> {
         let mut part = self.part(key.whole)?;
         let at = part.find(key)?;
         let entry = &mut part.entries[at];
@@ -145,7 +145,7 @@ impl Cache {
             return None;
         }
         entry.is_used = true;
-        Some(entry.stored.clone())
+        Some((entry.stored.clone(), Version(entry.commit_no)))
     }
 
     /// Keeps what a read has found in the sorted tables, if it is still the moment from before the

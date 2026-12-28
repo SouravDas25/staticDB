@@ -2,6 +2,7 @@
 //! print a seed or step that repeats a failure exactly.
 
 mod cached;
+mod versions;
 
 use super::commits::*;
 use super::shared::*;
@@ -21,7 +22,9 @@ use crate::table::{Builder, Entry, UnflushedTable};
 use crate::wal;
 use staticdb_files::Disk;
 use staticdb_joint::{Joint, JointHead, JointNo};
-use staticdb_types::{CommitNo, DataType, Error, HashRange, Key, KeyHash, MAX_KEY, Object, Ranges};
+use staticdb_types::{
+    CommitNo, DataType, Error, HashRange, Key, KeyHash, MAX_KEY, Object, Ranges, Version,
+};
 
 use crate::entries::write_commits;
 use crate::table::TableInfo;
@@ -29,7 +32,7 @@ use crate::transfer::Transfer;
 use crate::wal::Recovery;
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::slots_in_use;
-use staticdb_files::{GROUP_HEAD, HEADER, Place, Room, Writing, write_group};
+use staticdb_files::{GROUP_HEAD, HEADER, PageFile, Place, Room, Writing, write_group};
 use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, joined, odd_key};
 
 const FIRST_WAL: &str = "wal/000001.wal";
@@ -145,8 +148,25 @@ fn after(objects: &Objects, group: &[Changes]) -> Objects {
     objects
 }
 
-/// Reads the way a program does, and compares every key that ever existed.
-fn check_reads(store: &Store, expected: &Objects) {
+/// The same with versions. The first commit of the group has this number.
+fn versions_after(objects: &Versioned, group: &[Changes], first: CommitNo) -> Versioned {
+    let mut objects = objects.clone();
+    for (number, changes) in (first.0..).map(CommitNo).zip(group) {
+        for (key, change) in changes.iter() {
+            match change {
+                KeyChange::Set(object) => {
+                    objects.insert(Key::from(key), (object.clone(), Version(number)))
+                }
+                KeyChange::Delete => objects.remove(key),
+                KeyChange::SetLarge(..) => panic!("it is only used before the commit"),
+            };
+        }
+    }
+    objects
+}
+
+/// Reads and compares every key that ever existed.
+fn check_reads(store: &Store, expected: &Versioned) {
     let missing = [
         &b"{group1}key4"[..],
         b"missing",
@@ -155,30 +175,40 @@ fn check_reads(store: &Store, expected: &Objects) {
         b"\xFF\xFF",
     ];
     let missing = missing.map(Key::from);
-    check_keys(
-        store,
-        (0..RANDOM_KEYS).map(random_key).chain(missing),
-        expected,
-    );
+    let mut file = store.shared().open_file().unwrap();
+    for key in (0..RANDOM_KEYS).map(random_key).chain(missing) {
+        let found = read_key(store, &key, &mut file);
+        assert_eq!(found.as_ref(), expected.get(&key), "{}", key.escape_ascii());
+    }
 }
 
 fn check_keys(store: &Store, keys: impl IntoIterator<Item = Key>, expected: &Objects) {
-    let shared = store.shared();
-    let mut file = shared.open_file().unwrap();
+    let mut file = store.shared().open_file().unwrap();
     for key in keys {
-        let value = match shared.get(&key).unwrap() {
-            Answer::Known(value) => value,
-            Answer::OnDisk(search) => shared.search(&search, &mut file).unwrap(),
-        };
-        let object = here(value).map(|value| read(value, &mut file));
+        let object = read_key(store, &key, &mut file).map(|(object, _)| object);
         let expected = expected.get(&key);
         assert_eq!(object.as_ref(), expected, "{}", key.escape_ascii());
     }
 }
 
+/// What a program sees for a key: the object and its version, if there is one.
+type Seen = Option<(Object, Version)>;
+
+/// Reads the way a program does.
+fn read_key(store: &Store, key: &[u8], file: &mut PageFile) -> Seen {
+    let found = match store.shared().get(key).unwrap() {
+        Answer::Known(found) => found,
+        Answer::OnDisk(search) => store.shared().search(&search, file).unwrap(),
+    };
+    match found {
+        Found::Here(found) => found.map(|(value, version)| (read(value, file), version)),
+        Found::Elsewhere => panic!("the key belongs to another store"),
+    }
+}
+
 /// The value, if the key belongs to the store.
 fn here(found: Found) -> Option<Value> {
-    match found {
+    match found.without_version() {
         Found::Here(value) => value,
         Found::Elsewhere => panic!("the key belongs to another store"),
     }
@@ -192,7 +222,7 @@ fn live(seed: u64) -> [u64; 8] {
     let mut random = Random(seed);
     let mut disk = FakeDisk::new(seed);
     let settings = with_cache(SMALL, seed);
-    let mut possible = vec![Objects::new()];
+    let mut possible = vec![Versioned::new()];
     let [mut saved, mut not_saved, mut unknown, mut failed_opens] = [0; 4];
     let [mut saved_tables, mut failed_tables] = [0; 2];
     let [mut merges, mut failed_merges] = [0; 2];
@@ -207,7 +237,7 @@ fn live(seed: u64) -> [u64; 8] {
         });
         match open(&disk, settings) {
             Ok((mut store, _)) => {
-                let mut now = objects(&store);
+                let mut now = versioned_objects(&store);
                 assert!(possible.contains(&now), "a commit was lost or invented");
                 possible = vec![now.clone()];
                 check_slots(&store);
@@ -216,7 +246,7 @@ fn live(seed: u64) -> [u64; 8] {
                 let mut uploads: Vec<Writing> = Vec::new();
                 let mut reading: Vec<(Arc<Place>, Vec<u8>)> = Vec::new();
                 // Reads that take long, with every value that their key had since they began.
-                let mut slow: Vec<(Search, Vec<Option<Object>>)> = Vec::new();
+                let mut slow: Vec<(Search, Vec<Seen>)> = Vec::new();
                 for _ in 0..random.below(20) {
                     if random.chance(15) {
                         let size = random.chance(50).then(|| 1 + random.below(200_000) as u64);
@@ -252,9 +282,13 @@ fn live(seed: u64) -> [u64; 8] {
                     if !slow.is_empty() && random.chance(30) {
                         let (search, values) = slow.swap_remove(random.below(slow.len()));
                         let found = store.shared().search(&search, &mut file).unwrap();
-                        let object = here(found).map(|value| read(value, &mut file));
+                        let Found::Here(found) = found else {
+                            panic!("it has all keys");
+                        };
+                        let object =
+                            found.map(|(value, version)| (read(value, &mut file), version));
                         assert!(values.contains(&object), "{}", search.key.escape_ascii());
-                        assert_eq!(objects(&store), now);
+                        assert_eq!(versioned_objects(&store), now);
                     }
                     // Usually a full table is saved some time before it has to be.
                     if store.shared().has_full_table() && random.chance(30) {
@@ -262,19 +296,20 @@ fn live(seed: u64) -> [u64; 8] {
                             Ok(()) => saved_tables += 1,
                             Err(_) => failed_tables += 1,
                         }
-                        assert_eq!(objects(&store), now);
+                        assert_eq!(versioned_objects(&store), now);
                     }
                     if random.chance(30) {
                         match merge(&store, random.chance(20)) {
                             Ok(is_done) => merges += u64::from(is_done),
                             Err(_) => failed_merges += 1,
                         }
-                        assert_eq!(objects(&store), now);
+                        assert_eq!(versioned_objects(&store), now);
                     }
                     let group: Vec<_> = (0..=random.below(3))
                         .map(|_| random_changes(&mut random))
                         .collect();
-                    let next = after(&now, &group);
+                    let first = CommitNo(store.last_saved().0 + 1);
+                    let next = versions_after(&now, &group, first);
                     match commit(&mut store, &group) {
                         Ok(_) => {
                             now = next;
@@ -296,7 +331,7 @@ fn live(seed: u64) -> [u64; 8] {
                     if holds_nothing && !store.is_stopped() {
                         check_slots(&store);
                     }
-                    assert_eq!(objects(&store), now);
+                    assert_eq!(versioned_objects(&store), now);
                     check_reads(&store, &now);
                     if store.shared().is_stopped() {
                         // Nobody knows which slots the disk says are in use.
@@ -884,7 +919,8 @@ fn a_value_that_was_just_replaced_is_looked_up_again() {
     let Found::Here(Some(value)) = shared.search(&search, &mut file).unwrap() else {
         panic!("it has a new value");
     };
-    assert_eq!(read(value, &mut file).bytes[..], [2; 50_000]);
+    assert_eq!(read(value.0, &mut file).bytes[..], [2; 50_000]);
+    assert_eq!(value.1, Version(CommitNo(2)));
 
     let mut delete = Changes::new();
     delete.delete("key").unwrap();
@@ -1073,7 +1109,9 @@ fn check_whole_commits(settings: Settings) {
                                 Answer::Known(Found::Elsewhere) => panic!("there is no other"),
                                 Answer::OnDisk(search) => shared.find(&search, &mut file).unwrap(),
                             };
-                            u32::from_le_bytes(small(stored.unwrap())[..].try_into().unwrap())
+                            let (stored, version) = stored.unwrap();
+                            assert_eq!(version, Version(limit));
+                            u32::from_le_bytes(small(stored)[..].try_into().unwrap())
                         };
                         let first = read(&keys[0]);
                         assert_eq!(u64::from(first) + 1, limit.0);
@@ -1171,7 +1209,7 @@ fn check_layers_and_commits(settings: Settings) {
                             Answer::Known(Found::Elsewhere) => panic!("there is no other"),
                             Answer::OnDisk(search) => shared.find(&search, &mut file).unwrap(),
                         };
-                        small(stored.unwrap_or_else(|| panic!("{key} is missing")))
+                        small(stored.unwrap_or_else(|| panic!("{key} is missing")).0)
                     };
                     assert_eq!(read("last")[..], limit.0.to_le_bytes());
                     for number in limit.0.saturating_sub(older).max(1)..limit.0 {

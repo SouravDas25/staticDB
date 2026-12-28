@@ -2,6 +2,7 @@ mod buffers;
 mod full;
 mod space;
 mod streams;
+mod versions;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
