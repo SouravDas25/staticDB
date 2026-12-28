@@ -25,6 +25,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod buffers;
 mod cache;
 mod changes;
+mod clearing;
 mod compaction;
 mod entries;
 mod handover;
@@ -46,6 +47,7 @@ mod worker;
 
 pub use buffers::BufferPool;
 pub use changes::{Changes, Upload};
+pub use clearing::IsNeeded;
 pub use handover::Copied;
 pub use queue::QueuePlace;
 pub use space::Fill;

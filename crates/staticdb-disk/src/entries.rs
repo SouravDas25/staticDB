@@ -231,7 +231,7 @@ mod tests {
     use staticdb_files::{GROUP_HEAD, Marker, OwnerId, Pages, Room, write_group};
     use staticdb_joint::JointNo;
     use staticdb_types::testing::all_kinds_of_keys;
-    use staticdb_types::{KeyId, Leaving, MoveNo, Moving, Partition};
+    use staticdb_types::{ClearingNo, KeyId, Leaving, MoveNo, Moving, Partition};
 
     const MARKER: Marker = *b"\xFFmarker!";
 
@@ -373,6 +373,7 @@ mod tests {
             },
             table: None,
             large: places.collect(),
+            cleared: ClearingNo::MAX,
         };
         (copied, infos)
     }

@@ -1,16 +1,19 @@
 //! Partitions that move from one store to another, note by note. Every step is done by hand, on
 //! stores without threads.
 
+mod clearing;
 mod crashes;
 mod random;
 mod steps;
 mod versions;
 
+use super::clearing::{Gone, check_cleared};
 use super::*;
 use crate::handover::{Copied, Note};
 use crate::unfinished::{Todo, unfinished_moves};
 use staticdb_joint::settle;
 use staticdb_types::{KeyHasher, Leaving, MoveNo, Moving, Partition, Territory};
+use std::cell::Cell;
 use std::sync::LazyLock;
 
 /// Larger than what sorted tables have.
@@ -84,6 +87,10 @@ struct Stores {
     /// `None` if it is missing.
     open: Vec<Option<Store>>,
     settings: Settings,
+    /// Which objects are not needed any more, and up to which number each store has said that it has
+    /// none of them. That has to stay true, also after a crash.
+    gone: Gone,
+    said: Vec<Cell<ClearingNo>>,
 }
 
 impl Stores {
@@ -96,13 +103,30 @@ impl Stores {
             create(disk, number, own.into_iter().collect()).unwrap();
             disk.flush_names("").unwrap();
         }
-        let mut stores = Self {
-            open: disks.iter().map(|_| None).collect(),
-            disks,
-            settings,
-        };
+        let mut stores = Self::on(disks, settings);
         stores.open_all().unwrap();
         stores
+    }
+
+    /// The stores that are on these disks. None of them is open yet.
+    fn on(disks: Vec<FakeDisk>, settings: Settings) -> Self {
+        Self {
+            open: disks.iter().map(|_| None).collect(),
+            said: vec![Cell::default(); disks.len()],
+            gone: Gone::default(),
+            disks,
+            settings,
+        }
+    }
+
+    /// The same stores on other disks. They still have to keep what they have said.
+    fn after(&self, next: impl Fn(&FakeDisk) -> FakeDisk) -> Self {
+        let disks = self.disks.iter().map(next).collect();
+        Self {
+            gone: self.gone.clone(),
+            said: self.said.clone(),
+            ..Self::on(disks, self.settings)
+        }
     }
 
     fn open_one(&mut self, at: usize) -> Result<(), Error> {
@@ -111,6 +135,7 @@ impl Stores {
         disk.flush_names("")?;
         let number = at as u32 + 1;
         let opening = Opening::read(disk, lock, number, SECRET, self.settings, NO_LIMIT)?;
+        let opening = self.gone.tell(opening);
         let outcomes = settle(&[opening.standing()]).unwrap();
         let (store, _) = opening.finish(&outcomes)?;
         store.start();
@@ -136,6 +161,17 @@ impl Stores {
 
     fn at_mut(&mut self, at: usize) -> &mut Store {
         self.open[at].as_mut().expect("it is open")
+    }
+
+    /// Says to one of them what is still needed.
+    fn tell(&mut self, at: usize) {
+        self.gone
+            .tell_store(self.open[at].as_mut().expect("it is open"));
+    }
+
+    /// The highest number that this one has said.
+    fn said(&self, at: usize) -> u64 {
+        self.said[at].get().0
     }
 
     /// What those that are open say about their keys. One that has stopped counts as missing.
@@ -376,9 +412,13 @@ fn check(stores: &Stores, expected: &Versioned) -> Ranges {
         }
         kept.iter().for_each(|range| all.add(range));
         let is_kept = |partition: Partition| kept.covers(partition.range());
-        let found = only(&versioned_objects(store), is_kept);
+        let mut found = only(&versioned_objects(store), is_kept);
+        // A store can be told later than others.
+        found.retain(|key, _| stores.gone.is_needed(key));
         assert_eq!(found, only(expected, is_kept));
         check_ranges(store);
+        let said = &stores.said[store.shared().store_no as usize - 1];
+        said.set(check_cleared(store, &stores.gone, said.get()));
     }
     all
 }
@@ -514,6 +554,16 @@ impl Story {
                 self.count(&group);
             }
         }
+    }
+
+    /// Nobody needs this collection any more. No store has been told yet.
+    fn delete_all(&mut self, stores: &mut Stores, collection: &str) {
+        stores.gone.delete(collection);
+        self.sure.retain(|key, _| stores.gone.is_needed(key));
+        for group in &mut self.unknown {
+            group.keys.retain(|key| stores.gone.is_needed(key));
+        }
+        self.unknown.retain(|group| !group.keys.is_empty());
     }
 
     /// Saves this in the store that has the key, if one has it.

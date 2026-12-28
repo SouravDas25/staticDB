@@ -15,6 +15,7 @@ mod tests;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use crate::clearing::Marks;
 use crate::stored::{Pointer, Stored};
 use staticdb_files::{OwnerId, PIECE, PageFile, Place};
 use staticdb_types::{
@@ -114,6 +115,14 @@ impl<'a> Entry<'a> {
         }
     }
 
+    /// Which large value it stands for, if it does.
+    pub fn large_value(&self) -> Option<OwnerId> {
+        (self.kind == Kind::PutLarge).then(|| {
+            let owner = Input(self.bytes).u64();
+            OwnerId(owner.expect("the length was checked"))
+        })
+    }
+
     pub fn stored(&self) -> Option<Stored> {
         let data_type = self.data_type.clone();
         match self.kind {
@@ -160,6 +169,7 @@ impl Table {
             deletes: self.deletes,
             first_commit: self.first_commit,
             clean: CommitNo(0),
+            marks: Marks::default(),
             level,
             start,
             place: self.place.info(),

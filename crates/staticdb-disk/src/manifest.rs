@@ -35,12 +35,16 @@ const SETTLED: u8 = 10;
 const GIVEN_UP: u8 = 11;
 const COPY: u8 = 12;
 const NO_COPY: u8 = 13;
+const REPLACE_TABLE: u8 = 14;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// If the table is not in a level, its commits are newer than those in all others.
     AddTable(TableInfo),
     RemoveTable(OwnerId),
+    /// This one takes the place of the first one, also in the order. It has the same objects, or all
+    /// that are still needed. If it is the same table, only its marks are new.
+    ReplaceTable(OwnerId, TableInfo),
     /// From now on, a table counts only from this point on.
     TableStart(OwnerId, Bound),
     /// Everything before this is in sorted tables.
@@ -105,6 +109,17 @@ impl Contents {
             Change::RemoveTable(owner) => {
                 let at = self.position(owner)?;
                 self.tables.remove(at);
+            }
+            Change::ReplaceTable(owner, table) => {
+                let at = self.position(owner)?;
+                let before = &self.tables[at];
+                if (before.level, &before.start) != (table.level, &table.start) {
+                    return Err("a table took the place of one that was somewhere else");
+                }
+                if table.owner() != owner && self.position(table.owner()).is_ok() {
+                    return Err("a table is listed twice");
+                }
+                self.tables[at] = table;
             }
             Change::TableStart(owner, start) => {
                 let at = self.position(owner)?;
@@ -324,12 +339,17 @@ fn write_change(out: &mut Vec<u8>, change: &Change) {
         Change::GivenUp(_) => GIVEN_UP,
         Change::Copy(_, Some(_)) => COPY,
         Change::Copy(_, None) => NO_COPY,
+        Change::ReplaceTable(..) => REPLACE_TABLE,
     };
     out.extend_from_slice(&[kind, 0, 0, 0]);
     out.extend_from_slice(&[0; 4]); // The length is filled in below.
     match change {
         Change::AddTable(table) => write_table(out, table),
         Change::RemoveTable(owner) => out.extend_from_slice(&owner.0.to_le_bytes()),
+        Change::ReplaceTable(owner, table) => {
+            out.extend_from_slice(&owner.0.to_le_bytes());
+            write_table(out, table);
+        }
         Change::TableStart(owner, start) => {
             out.extend_from_slice(&owner.0.to_le_bytes());
             write_bound(out, start);
@@ -394,6 +414,10 @@ fn read_change(input: &mut Input<'_>) -> Result<Change, Problem> {
             Change::Copy(number, Some(CopyInfo::read(&mut input)?))
         }
         (NO_COPY, [0, 0, 0]) => Change::Copy(MoveNo::read(&mut input)?, None),
+        (REPLACE_TABLE, [0, 0, 0]) => {
+            let owner = OwnerId(input.u64().ok_or(SHORT)?);
+            Change::ReplaceTable(owner, read_table(&mut input)?)
+        }
         _ => return Err("a change is of an unknown kind"),
     };
     if !input.0.is_empty() {
@@ -405,11 +429,12 @@ fn read_change(input: &mut Input<'_>) -> Result<Change, Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clearing::Marks;
     use staticdb_files::PIECE;
     use staticdb_files::fake::{FakeDisk, Fault};
     use staticdb_files::testing::{SLOT_DATA, place_info};
     use staticdb_types::testing::{Random, odd_key};
-    use staticdb_types::{HashRange, Leaving, Moving, Partition};
+    use staticdb_types::{ClearingNo, HashRange, Leaving, Moving, Partition};
 
     fn table(random: &mut Random) -> TableInfo {
         let slots: Vec<_> = (0..=random.below(3))
@@ -428,10 +453,18 @@ mod tests {
             deletes: objects / 3,
             first_commit: CommitNo(random.next()),
             clean: CommitNo(random.next()),
+            marks: marks(random),
             level: u8::try_from(random.below(3)).unwrap(),
             start: bound(random),
             place: place_info(OwnerId(random.next()), size, &slots),
         }
+    }
+
+    fn marks(random: &mut Random) -> Marks {
+        let mut numbers = [random.next(), random.next()].map(ClearingNo);
+        numbers.sort_unstable();
+        let [cleared, read] = numbers;
+        Marks { cleared, read }
     }
 
     fn large(random: &mut Random) -> PlaceInfo {
@@ -550,7 +583,25 @@ mod tests {
         }
         if contents.tables.len() > 3 {
             let old = &contents.tables[random.below(contents.tables.len())];
-            changes.push(Change::RemoveTable(old.owner()));
+            changes.push(match random.below(4) {
+                // Only its marks are new, or it is another one.
+                0 => Change::ReplaceTable(
+                    old.owner(),
+                    TableInfo {
+                        marks: marks(random),
+                        ..old.clone()
+                    },
+                ),
+                1 => Change::ReplaceTable(
+                    old.owner(),
+                    TableInfo {
+                        level: old.level,
+                        start: old.start.clone(),
+                        ..table(random)
+                    },
+                ),
+                _ => Change::RemoveTable(old.owner()),
+            });
         }
         let key = KeyId(random.below(10) as u128);
         let is_large = random.chance(60);
@@ -559,7 +610,8 @@ mod tests {
         if let Some(table) = contents.tables.first() {
             let mut start = bound(random);
             start.hash.0 = start.hash.0.saturating_add(table.start.hash.0);
-            if start > table.start && !changes.contains(&Change::RemoveTable(table.owner())) {
+            let is_there = after(contents, &changes).position(table.owner()).is_ok();
+            if start > table.start && is_there {
                 changes.push(Change::TableStart(table.owner(), start));
             }
         }
@@ -584,6 +636,10 @@ mod tests {
                 deletes: 5,
                 first_commit: CommitNo(8),
                 clean: CommitNo(4),
+                marks: Marks {
+                    cleared: ClearingNo(9),
+                    read: ClearingNo(10),
+                },
                 level: 2,
                 start: Bound {
                     hash: KeyHash(6),
@@ -593,9 +649,10 @@ mod tests {
                 place: place_info(OwnerId(7), 159_156, &[(3, 2), (9, 1)]),
             }),
         );
-        let mut expected = vec![1, 0, 0, 0, 71, 0, 0, 0, 30, 0, 0, 0, 5, 0, 0, 0];
-        expected.extend_from_slice(&8_u64.to_le_bytes());
-        expected.extend_from_slice(&4_u64.to_le_bytes());
+        let mut expected = vec![1, 0, 0, 0, 87, 0, 0, 0, 30, 0, 0, 0, 5, 0, 0, 0];
+        for number in [8_u64, 4, 9, 10] {
+            expected.extend_from_slice(&number.to_le_bytes());
+        }
         expected.extend_from_slice(b"\x02\0\x03\0\x06\0\0\0\0\0\0\0abc");
         expected.extend_from_slice(&7_u64.to_le_bytes());
         expected.extend_from_slice(&159_156_u64.to_le_bytes());
@@ -603,6 +660,19 @@ mod tests {
             expected.extend_from_slice(&number.to_le_bytes());
         }
         assert_eq!(out, expected);
+
+        // The same with the number of another table in front.
+        let table = read_change(&mut Input(&out)).unwrap();
+        let Change::AddTable(table) = table else {
+            panic!("it was one");
+        };
+        let mut out = Vec::new();
+        write_change(&mut out, &Change::ReplaceTable(OwnerId(3), table));
+        assert_eq!(out[..8], [14, 0, 0, 0, 95, 0, 0, 0]);
+        assert_eq!(
+            (&out[8..16], &out[16..]),
+            (&3_u64.to_le_bytes()[..], &expected[8..])
+        );
 
         let mut out = Vec::new();
         write_change(&mut out, &Change::TableStart(OwnerId(7), Bound::START));
@@ -849,7 +919,11 @@ mod tests {
             level: 0,
             ..same_place.clone()
         };
-        assert!(contents.clone().apply(Change::AddTable(new)).is_ok());
+        let mut two = contents.clone();
+        two.apply(Change::AddTable(new)).unwrap();
+        let twice = Change::ReplaceTable(good.owner(), same_place.clone());
+        assert!(two.apply(twice.clone()).is_err());
+        assert!(contents.clone().apply(twice).is_ok());
         let unknown = MoveNo {
             opening: 1,
             count: 2,
@@ -860,6 +934,24 @@ mod tests {
             Change::RemoveTable(OwnerId(1)),
             Change::TableStart(OwnerId(1), good.start.clone()),
             Change::TableStart(good.owner(), good.start.clone()),
+            Change::ReplaceTable(OwnerId(1), good.clone()),
+            Change::ReplaceTable(
+                good.owner(),
+                TableInfo {
+                    level: 2,
+                    ..good.clone()
+                },
+            ),
+            Change::ReplaceTable(
+                good.owner(),
+                TableInfo {
+                    start: Bound {
+                        hash: KeyHash(good.start.hash.0 ^ 1),
+                        key: None,
+                    },
+                    ..good.clone()
+                },
+            ),
             Change::Opening(1, 2),
             Change::Copy(unknown, None),
         ] {
@@ -915,7 +1007,15 @@ mod tests {
             deletes: good.objects + 1,
             ..good.clone()
         };
-        for (table, is_good) in [(good, true), (wrong_size, false), (more_deletes, false)] {
+        let wrong_marks = TableInfo {
+            marks: Marks {
+                cleared: ClearingNo(2),
+                read: ClearingNo(1),
+            },
+            ..good.clone()
+        };
+        let tables = [good, wrong_size, more_deletes, wrong_marks];
+        for (table, is_good) in tables.into_iter().zip([true, false, false, false]) {
             let mut out = Vec::new();
             write_change(&mut out, &Change::AddTable(table));
             assert_eq!(read_change(&mut Input(&out)).is_ok(), is_good);
@@ -928,7 +1028,7 @@ mod tests {
         let size = out.len() - 16..out.len() - 8;
         out[size].copy_from_slice(&(SLOT_DATA + 1).to_le_bytes());
         assert!(read_change(&mut Input(&out)).is_err());
-        assert!(read_change(&mut Input(&[14, 0, 0, 0, 0, 0, 0, 0])).is_err());
+        assert!(read_change(&mut Input(&[15, 0, 0, 0, 0, 0, 0, 0])).is_err());
         assert!(read_change(&mut Input(&[3, 1, 0, 0, 0, 0, 0, 0])).is_err());
     }
 }

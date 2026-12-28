@@ -11,7 +11,7 @@ pub const HEADER: usize = 40;
 pub const GROUP_HEAD: usize = 24;
 
 const SIGNATURE: [u8; 8] = [0x89, b'S', b'D', b'B', 0x0D, 0x0A, 0x1A, 0x0A];
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 
 /// Random bytes in the header of a WAL or manifest file that start each of its groups.
 /// They keep data inside a value from being taken for a group.

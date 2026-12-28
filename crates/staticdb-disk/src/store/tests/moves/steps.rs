@@ -40,6 +40,7 @@ fn empty_copy(moving: Moving) -> Copied {
         moving,
         table: None,
         large: Vec::new(),
+        cleared: ClearingNo::MAX,
     }
 }
 
@@ -566,11 +567,7 @@ fn a_gap_in_the_numbers_is_damage() {
             .0
             .save(None, [(number, None, changes)])
             .unwrap();
-        let mut again = Stores {
-            disks: vec![stores.disks[0].after_kill(), disk],
-            open: vec![None, None],
-            settings: LARGE,
-        };
+        let mut again = Stores::on(vec![stores.disks[0].after_kill(), disk], LARGE);
         let result = again.open_one(1);
         if is_good {
             result.unwrap();

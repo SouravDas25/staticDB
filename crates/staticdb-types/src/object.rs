@@ -80,6 +80,16 @@ pub struct Object {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitNo(pub u64);
 
+/// Stands for a moment from which on some objects are no longer needed. It goes up each time that more
+/// of them are not needed any more, and means the same on all disks. With 0, everything is needed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClearingNo(pub u64);
+
+impl ClearingNo {
+    /// For something without any objects.
+    pub const MAX: Self = Self(u64::MAX);
+}
+
 /// Which version of an object this is: the number of the commit that saved it last. So no two
 /// versions of the same key are ever equal.
 ///

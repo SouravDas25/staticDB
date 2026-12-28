@@ -11,16 +11,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError, RwLockWriteGuard};
 
 use crate::changes::{Change as KeyChange, Changes};
+use crate::clearing::Marks;
 use crate::handover::{Copied, Handover, Note, next_commit};
 use crate::large::LargeValues;
 use crate::levels::Part;
+use crate::memtable::Memtable;
 use crate::table::Table;
 use crate::wal::Wal;
 use staticdb_files::{Lock, Place, SaveError};
 use staticdb_joint::{Joint, JointHead, JointNo, JointPart, Reply, Settled, Then, Verdict, Wake};
 use staticdb_types::{
-    Bound, CommitNo, Error, KeyHash, KeyHasher, KeyId, MoveNo, Moving, Partition, Ranges,
-    Territory, Version,
+    Bound, ClearingNo, CommitNo, Error, KeyHash, KeyHasher, KeyId, MoveNo, Moving, Partition,
+    Ranges, Territory, Version,
 };
 use tokio::sync::oneshot;
 
@@ -31,6 +33,9 @@ use super::shared::{Shared, lock};
 
 /// How many full memory tables can wait until they are saved. Then commits wait too.
 pub(super) const MOST_WAITING: usize = 1;
+
+/// The error for a copy that was made before some of its objects were no longer needed.
+const OLD_COPY: Error = Error::Invalid("the copy can have objects that are not needed any more");
 
 /// What a store shows to its readers when a commit becomes visible.
 pub struct Half {
@@ -118,7 +123,7 @@ impl Half {
             }
             Handover::Take(taken) => {
                 let table = taken.table.as_ref();
-                objects.take_in(table, &taken.large, self.number, layers);
+                objects.take_in(table, &taken.large, taken.cleared, self.number, layers);
             }
             Handover::Copied(copied) => {
                 let number = copied.moving.number;
@@ -129,7 +134,7 @@ impl Half {
             Handover::Note(Note::Owns(number, _)) => {
                 let copied = objects.end_copy(*number);
                 let table = copied.table.as_ref();
-                objects.take_in(table, &copied.large, self.number, layers);
+                objects.take_in(table, &copied.large, copied.cleared, self.number, layers);
             }
             Handover::Note(Note::Dropped(number)) => {
                 let copied = objects.end_copy(*number);
@@ -169,6 +174,7 @@ impl Objects<'_> {
         &mut self,
         table: Option<&Arc<Table>>,
         large: &[(KeyId, KeyHash, Arc<Place>)],
+        cleared: ClearingNo,
         number: CommitNo,
         layers: &mut Layers,
     ) {
@@ -185,6 +191,7 @@ impl Objects<'_> {
                 // it. Whatever is given away from now on has a higher number, and so do all commits
                 // that are saved from now on, wherever the ones in this table are from.
                 clean: number,
+                marks: Marks::cleared(cleared),
             };
             layers.tables.taken.push(part.clone());
             self.extra.taken.push(part);
@@ -507,6 +514,12 @@ impl Store {
                 && !copied.places().all(|place| self.shared.has(place))
             {
                 return Err(Error::Invalid("the copy is on the disk of another store"));
+            }
+            // The store may have said already that it has nothing unneeded up to its number. This is
+            // the thread that changes the number, so it cannot go up meanwhile.
+            let number = self.shared.clearing().number;
+            if handover.cleared().is_some_and(|cleared| cleared < number) {
+                return Err(OLD_COPY);
             }
             return planned.hand_over(handover, next, self.shared.store_no);
         }
@@ -891,7 +904,9 @@ impl Store {
         let result = self.wal.start_file();
         let next_wal = self.check_wal(result)?;
         self.shared.space.wal_grew(self.wal.size());
-        let recent = Arc::new(Recent::default());
+        // Commits to keys that are not needed any more all came before that was known.
+        let cleared = self.shared.clearing().number;
+        let recent = Arc::new(Recent::new(Memtable::default(), Extra::default(), cleared));
         let next = self.pending.front().map(|pending| pending.file_no);
         let full = FullTable {
             recent: std::mem::replace(&mut self.recent, Arc::clone(&recent)),

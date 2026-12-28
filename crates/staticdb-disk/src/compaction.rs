@@ -6,7 +6,8 @@
 //! completely. So a step never needs much free space, however large the store is.
 //!
 //! What a store has outside of its own ranges is dead: another store has it now. Tables with
-//! nothing else are dropped, and merging leaves dead objects out.
+//! nothing else are dropped, and merging leaves dead objects out. It also leaves out what is not
+//! needed any more, see [`crate::clearing`].
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
 use std::thread::{self, ScopedJoinHandle};
 
+use crate::clearing::{Clearing, Marks, Questions};
+use crate::large::LargeId;
 use crate::levels::{Part, Tables, with_ends};
 use crate::manifest::Change;
 use crate::table::{BLOCK, Builder, Cursor, Kind, UnflushedTable};
@@ -84,6 +87,8 @@ pub struct Borders {
     pub last_commit: CommitNo,
     /// Whether tables are written again only to get rid of dead data.
     pub is_cleaning: bool,
+    /// Which objects are not needed any more, wherever they are.
+    pub clearing: Arc<Clearing>,
 }
 
 impl Borders {
@@ -135,6 +140,8 @@ pub struct Merged {
     replaced: Vec<Part>,
     /// Where the next key in the tables of `from` is, or `None` if they are used up.
     rest: Option<Bound>,
+    /// The large values of the objects that were left out because they are not needed.
+    pub unneeded: Vec<LargeId>,
 }
 
 /// Why a step was not finished. The tables are as they were before.
@@ -237,7 +244,7 @@ fn step_for_dead(tables: &Tables, borders: &Borders) -> Option<Step> {
 
 /// Writes a table that is partly dead again, in the same place. The deeper it is, the more
 /// that can free.
-fn step_for_dirty(tables: &Tables, goal: Goal, borders: &Borders) -> Option<Step> {
+pub fn step_for_dirty(tables: &Tables, goal: Goal, borders: &Borders) -> Option<Step> {
     let levels = tables.levels.iter().enumerate();
     let mut all = levels.flat_map(|(level, parts)| {
         let parts = with_ends(parts);
@@ -486,7 +493,7 @@ fn overlap(level: &[Part], start: &Bound, end: Option<&Bound>) -> Range<usize> {
 }
 
 impl Step {
-    /// Merges the tables, except for what is dead. It uses one thread for each open file, as
+    /// Merges the tables, except for what is dead or not needed. It uses one thread for each open file, as
     /// far as there is enough to do. The borders are those that it was picked with.
     pub fn run(
         &self,
@@ -502,6 +509,7 @@ impl Step {
                 finished: Vec::new(),
                 replaced: Vec::new(),
                 rest: None,
+                unneeded: Vec::new(),
             });
         }
         if has_damage(&self.from) {
@@ -510,6 +518,7 @@ impl Step {
                 finished: self.from.clone(),
                 replaced: Vec::new(),
                 rest: None,
+                unneeded: Vec::new(),
             });
         }
         let ranges = self.ranges(hasher, &mut files[0], table_blocks)?;
@@ -533,8 +542,14 @@ impl Step {
             let count = count.min((size / table_blocks) as usize);
             slices.extend(range.clone().split(count, self.from_end.as_ref()));
         }
-        let from = self.from.iter().chain(&self.into);
-        let first_commit = from.map(|part| part.table.first_commit()).min();
+        let all = || self.from.iter().chain(&self.into);
+        let first_commit = all().map(|part| part.table.first_commit()).min();
+        let cleared = all().map(|part| part.marks.cleared).min();
+        // Usually all of them are cleared already. Then nobody has to ask again.
+        let kept = Kept {
+            own: &borders.territory.own,
+            questions: borders.clearing.ask(cleared.unwrap_or_default()),
+        };
         let merge = |slice: &Slice, file: &mut PageFile| {
             let size = self.size_of(slice, file)?;
             // All tables get about the same size, instead of a small one at the end.
@@ -546,23 +561,26 @@ impl Step {
                 first_commit: first_commit.expect("there is at least one table"),
                 first_start: slice.start.clone(),
                 building: None,
-                finished: Vec::new(),
+                finished: Finished::default(),
             };
-            let own = &borders.territory.own;
-            self.merge(slice, output, own, hasher, file, is_closing)
+            self.merge(slice, output, &kept, hasher, file, is_closing)
         };
-        let mut finished = Vec::with_capacity(slices.len());
+        let mut finished = Finished {
+            tables: Vec::with_capacity(slices.len()),
+            unneeded: Vec::new(),
+        };
         // There can be more slices than threads, if only some of the tables are needed.
         for slices in slices.chunks(files.len()) {
-            finished.extend(on_threads(slices, files, &merge)?);
+            finished.add(on_threads(slices, files, &merge)?);
         }
 
-        let (starts, tables): (Vec<_>, Vec<_>) = finished.into_iter().unzip();
+        let (starts, tables): (Vec<_>, Vec<_>) = finished.tables.into_iter().unzip();
         let tables = UnflushedTable::flush(tables, pages).map_err(Failure::Write)?;
         let parts = starts.into_iter().zip(tables).map(|(start, table)| Part {
             table: Arc::new(table),
             start,
             clean: borders.last_commit,
+            marks: Marks::cleared(kept.questions.cleared()),
         });
         Ok(Merged {
             finished: parts.collect(),
@@ -572,6 +590,7 @@ impl Step {
                 .cloned()
                 .collect(),
             rest,
+            unneeded: finished.unneeded,
         })
     }
 
@@ -644,7 +663,7 @@ impl Step {
         &self,
         slice: &Slice,
         mut output: Output<'_>,
-        own: &Ranges,
+        kept: &Kept<'_>,
         hasher: &KeyHasher,
         file: &mut PageFile,
         is_closing: &AtomicBool,
@@ -663,10 +682,16 @@ impl Step {
             {
                 break;
             }
-            // Nothing is below the deepest level, so a deleted key can be forgotten.
-            let is_needed = cursor.entry().kind != Kind::Delete || !is_deepest;
-            if is_needed && own.contains(key.hash) {
-                output.add(cursor)?;
+            if kept.own.contains(key.hash) {
+                let entry = cursor.entry();
+                if !kept.questions.is_needed(key.key) {
+                    let owner = entry.large_value();
+                    let value = owner.map(|owner| (hasher.id(key.key), owner));
+                    output.finished.unneeded.extend(value);
+                } else if entry.kind != Kind::Delete || !is_deepest {
+                    // Nothing is below the deepest level, so a deleted key can be forgotten.
+                    output.add(cursor)?;
+                }
             }
             // Older changes to the same key are gone from now on.
             for at in 0..runs.len() {
@@ -746,13 +771,30 @@ impl Step {
         let level = tables.level_mut(self.level);
         level.extend(merged.finished);
         level.sort_by(|a, b| a.start.cmp(&b.start));
-        while tables.levels.last().is_some_and(Vec::is_empty) {
-            tables.levels.pop();
-        }
+        tables.drop_empty_levels();
     }
 }
 
-type Finished = Vec<(Bound, UnflushedTable)>;
+/// Decides which objects stay.
+struct Kept<'a> {
+    own: &'a Ranges,
+    questions: Questions<'a>,
+}
+
+/// What was made of one or more slices, in order.
+#[derive(Default)]
+struct Finished {
+    tables: Vec<(Bound, UnflushedTable)>,
+    /// See [`Merged::unneeded`].
+    unneeded: Vec<LargeId>,
+}
+
+impl Finished {
+    fn add(&mut self, later: Self) {
+        self.tables.extend(later.tables);
+        self.unneeded.extend(later.unneeded);
+    }
+}
 
 /// Merges each slice on a thread of its own, and gives all new tables in order.
 fn on_threads(
@@ -772,9 +814,9 @@ fn on_threads(
         };
         threads.into_iter().map(join).collect()
     });
-    let mut finished = Vec::with_capacity(results.len());
+    let mut finished = Finished::default();
     for result in results {
-        finished.extend(result?);
+        finished.add(result?);
     }
     Ok(finished)
 }
@@ -911,7 +953,7 @@ impl Output<'_> {
         let (_, builder) = match &mut self.building {
             Some(building) => building,
             None => {
-                let start = if self.finished.is_empty() {
+                let start = if self.finished.tables.is_empty() {
                     self.first_start.clone()
                 } else {
                     // The key is needed only in the middle of a large key group.
@@ -929,7 +971,7 @@ impl Output<'_> {
 
     fn finish_table(&mut self) -> io::Result<()> {
         if let Some((start, builder)) = self.building.take() {
-            self.finished.push((start, builder.finish()?));
+            self.finished.tables.push((start, builder.finish()?));
         }
         Ok(())
     }

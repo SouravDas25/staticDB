@@ -118,6 +118,7 @@ impl Bench {
             table: Arc::new(table),
             start: Bound::START,
             clean,
+            marks: Marks::default(),
         });
     }
 
@@ -168,6 +169,7 @@ impl Bench {
             territory: Arc::new(self.territory.clone()),
             last_commit: CommitNo(self.last_commit),
             is_cleaning: self.is_cleaning,
+            clearing: Arc::default(),
         }
     }
 
@@ -733,6 +735,7 @@ fn overlapping_parts_are_found() {
             table: Arc::clone(&part.table),
             start: bound(start),
             clean: CommitNo(0),
+            marks: Marks::default(),
         })
         .into();
     for start in 0..50 {

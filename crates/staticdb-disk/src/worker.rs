@@ -20,20 +20,21 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::buffers::{BufferPool, read_full};
 use crate::changes::{Changes, Upload, Uploaded};
+use crate::clearing::IsNeeded;
 use crate::entries::{MAX_ENTRIES, MOST_ENTRY_HEAD};
 use crate::handover::{Copied, Handover, Note};
 use crate::queue::{Queue, QueuePlace, Received};
 use crate::space::Fill;
 use crate::store;
 use crate::store::{
-    Answer, Attempt, Checks, Found, LookUp, Looked, Shared, Ticket, Tried, Value, Waiting,
+    Answer, Attempt, Checks, Done, Found, LookUp, Looked, Shared, Ticket, Tried, Value, Waiting,
 };
 use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
 use staticdb_joint::Wake;
 use staticdb_types::{
-    CommitNo, Error, Leaving, MoveNo, Moving, Object, Partition, Territory, Version,
+    ClearingNo, CommitNo, Error, Leaving, MoveNo, Moving, Object, Partition, Territory, Version,
 };
 
 /// How many commits can wait, and how many reads. Past that, callers wait for a place in the
@@ -106,6 +107,8 @@ enum Job {
     SaveEarly,
     /// Save what is in memory as a sorted table, whatever it is.
     SaveMemory,
+    /// Only what this function says is needed from now on.
+    ClearOut(ClearingNo, IsNeeded),
     /// Another store has settled something.
     Settled,
 }
@@ -400,6 +403,40 @@ impl Store {
     /// Saves what is in memory as a sorted table, without waiting for it.
     pub fn save_memory(&self) {
         let _ = self.jobs.send(Job::SaveMemory);
+    }
+
+    /// From now on, only objects for which this function gives `true` are needed. The others are removed
+    /// in the background, without waiting for it. Large values go first. A table is written again only
+    /// if a tenth of it or more is not needed. The rest goes when it is merged anyway, or with
+    /// [`Store::compact`].
+    ///
+    /// The number stands for the answers of the function, and means the same on all stores. It has to be
+    /// higher than all before, or nothing happens.
+    ///
+    /// Whoever calls this promises for each key that is not needed:
+    ///
+    /// - It is never needed again, not even with a higher number. See [`Store::cleared`].
+    /// - No commit that is sent after this call changes it, and nobody asks for it any more.
+    /// - Every later opening is told the same number or a higher one. See [`Opening::clearing`]. So
+    ///   the number has to be safely on a disk before this call.
+    ///
+    /// The function is asked for keys of all kinds, also for those that belong to other stores by now,
+    /// by several threads at the same time. If it panics, the objects stay where they are.
+    ///
+    /// [`Opening::clearing`]: crate::Opening::clearing
+    pub fn clear_out(&self, number: ClearingNo, is_needed: IsNeeded) {
+        // Commits that were sent before this are saved before it.
+        let _ = self.jobs.send(Job::ClearOut(number, is_needed));
+    }
+
+    /// Nothing that was not needed at this number can be on this disk any more. That stays true, also
+    /// after a crash, and if a copy arrives that another store made before. Once all stores say it,
+    /// it no longer matters what the function says about those keys.
+    ///
+    /// In doubt, it is a lower number, so the same store can also say a lower one later. It is 0 after
+    /// a failed flush, until the store is opened again.
+    pub fn cleared(&self) -> ClearingNo {
+        self.shared.cleared()
     }
 
     /// Where the value of this key is, if the key belongs to this store.
@@ -798,9 +835,9 @@ fn start_saver(
     compactions: &Compactions,
 ) -> io::Result<Worker> {
     let (shared, compactions) = (Arc::clone(shared), Arc::clone(compactions));
-    let save = move || -> Result<bool, Arc<io::Error>> {
+    let save = move || -> Result<Next, Arc<io::Error>> {
         if !shared.has_full_table() || shared.is_closing() {
-            return Ok(false);
+            return Ok(Next::Wait);
         }
         let attempt = || {
             merger.wait_until(|| shared.has_room_for_table() || shared.is_closing())?;
@@ -818,7 +855,7 @@ fn start_saver(
         }
         result?;
         merger.wake();
-        Ok(true)
+        Ok(Next::GoOn)
     };
     let end = EndCompactions(Arc::clone(&compactions));
     Worker::start("staticdb-saver", move || {
@@ -859,21 +896,22 @@ fn start_merger(
         // While someone waits for everything to be merged, every second step is for that. The
         // others keep up with new commits.
         has_turn = !has_turn;
-        let mut result = Ok(false);
+        let start = Instant::now();
+        let mut result = Ok(Done::Nothing);
         if wanted.is_none() || !has_turn {
             result = shared.merge_tables(&mut files, None);
         }
         let mut is_merged = false;
-        if wanted.is_some() && matches!(result, Ok(false)) {
+        if wanted.is_some() && matches!(result, Ok(Done::Nothing)) {
             result = shared.merge_tables(&mut files, wanted);
-            is_merged = matches!(result, Ok(false));
+            is_merged = matches!(result, Ok(Done::Nothing));
             if is_merged && has_turn {
                 result = shared.merge_tables(&mut files, None);
             }
         }
         shared.shrink();
 
-        let has_ended = matches!(result, Ok(false));
+        let has_ended = matches!(result, Ok(Done::Nothing));
         if shared.has_full_table() || (has_ended && shared.should_save_early()) {
             // Saving a memory table can have failed while merging needed the room. The writer
             // sees to it, because only it can start a new one.
@@ -881,13 +919,19 @@ fn start_merger(
         } else if has_ended {
             shared.space().give_up(refused);
         }
-        let result = result.map_err(Arc::new);
+        let result = result.map_err(Arc::new).map(|done| match done {
+            Done::Nothing => Next::Wait,
+            Done::Step => Next::GoOn,
+            // It rests as long as it has worked, unless somebody waits for it.
+            Done::Cleared if wanted.is_none() => Next::Rest(start.elapsed()),
+            Done::Cleared => Next::GoOn,
+        });
         if let Some(last) = wanted {
             if is_merged && is_saved {
                 answer(&compactions, last, &Ok(()));
                 target = None;
                 // Others may have come since.
-                return result.map(|_| true);
+                return result.map(|_| Next::GoOn);
             } else if let Err(error) = &result {
                 target = None;
                 answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
@@ -901,6 +945,16 @@ fn start_merger(
 struct Worker {
     signal: Signal,
     thread: Option<JoinHandle<()>>,
+}
+
+/// What a background thread does after a piece of work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// There is no more work until somebody wakes it.
+    Wait,
+    GoOn,
+    /// The rest is not urgent. It goes on after this time, or as soon as somebody wakes it.
+    Rest(Duration),
 }
 
 /// Wakes a background thread, and waits for it.
@@ -921,11 +975,11 @@ struct Progress {
 }
 
 impl Worker {
-    /// `work` does one piece of work, and gives `false` if there is none. When it fails,
-    /// it is tried again the next time that somebody wakes the thread.
+    /// `work` does one piece of work. When it fails, it is tried again the next time that somebody
+    /// wakes the thread.
     fn start(
         name: &str,
-        mut work: impl FnMut() -> Result<bool, Arc<io::Error>> + Send + 'static,
+        mut work: impl FnMut() -> Result<Next, Arc<io::Error>> + Send + 'static,
     ) -> io::Result<Self> {
         /// Lets nobody wait for a thread that is gone, even if it panicked.
         struct End(Signal);
@@ -948,11 +1002,15 @@ impl Worker {
                 drop(now);
                 loop {
                     let result = work();
-                    if matches!(result, Ok(false)) {
+                    if matches!(result, Ok(Next::Wait)) {
                         // Somebody may wait for just that.
                         signal.change(|now| now.rounds += 1);
                         break;
                     }
+                    let rest = match result {
+                        Ok(Next::Rest(time)) => time,
+                        _ => Duration::ZERO,
+                    };
                     let mut must_stop = result.is_err();
                     signal.change(|now| {
                         now.rounds += 1;
@@ -963,6 +1021,7 @@ impl Worker {
                     if must_stop {
                         break;
                     }
+                    signal.rest(rest);
                 }
             }
         })?;
@@ -994,6 +1053,17 @@ impl Signal {
             .1
             .wait_while(lock(&self.0.0), condition)
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets the thread wait for this time, unless there is something new to do or it has to stop.
+    fn rest(&self, time: Duration) {
+        if !time.is_zero() {
+            let is_quiet = |now: &mut Progress| !now.wanted && !now.ended;
+            let result = self.0.1.wait_timeout_while(lock(&self.0.0), time, is_quiet);
+            let (mut now, _) = result.unwrap_or_else(PoisonError::into_inner);
+            // It looks for all kinds of work next, so this is done with it.
+            now.wanted = false;
+        }
     }
 
     /// Asks for all the work that there is, without waiting for it.
@@ -1154,6 +1224,11 @@ fn do_job(store: &mut store::Store, background: &Background, job: Job) {
         // This does not wake the merger, or both would keep waking each other if saving
         // fails.
         Job::SaveEarly => save_early_if_worth(store, saver),
+        Job::ClearOut(number, is_needed) => {
+            store.clear_out(number, is_needed);
+            save_early_if_worth(store, saver);
+            merger.wake();
+        }
         Job::SaveMemory => {
             // If this fails, it is saved once it is full.
             let _ = make_room(store, saver).and_then(|()| store.save_early());
@@ -1182,8 +1257,8 @@ fn commit(
     pause(store.shared().backlog(), time);
 }
 
-/// Saves the memory table before it is full, if that makes room in a full store. It also
-/// makes sure that a full one is saved.
+/// Saves the memory table before it is full, if that makes room in a full store, or if something in
+/// it can be unneeded. It also makes sure that a full one is saved.
 fn save_early_if_worth(store: &mut store::Store, saver: &Signal) {
     if store.shared().should_save_early() {
         // If this fails, it is tried again when the next commit is refused.

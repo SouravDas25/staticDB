@@ -15,6 +15,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::changes::Changes;
+use crate::clearing::Clearing;
 use crate::handover::{Copied, Handover, Taken};
 use crate::store::Shared;
 use crate::stored::{Pointer, Stored};
@@ -22,14 +23,19 @@ use crate::table::{Entry, Table};
 use crate::worker::Store;
 use staticdb_files::{OwnerId, PageFile, Place, Unflushed};
 use staticdb_types::{
-    CommitNo, Error, HashRange, HashedKey, KeyHash, KeyId, Moving, Partition, Ranges,
+    ClearingNo, CommitNo, Error, HashRange, HashedKey, KeyHash, KeyId, Moving, Partition, Ranges,
 };
 
 /// Copies of large values that are on the new disk already.
 type Copies = HashMap<(KeyId, OwnerId), (Unflushed, OwnerId)>;
 
 /// The objects that were copied: a table, unless there are none, and the large values.
-type Objects = (Option<Arc<Table>>, Vec<(KeyId, KeyHash, Arc<Place>)>);
+struct Objects {
+    table: Option<Arc<Table>>,
+    large: Vec<(KeyId, KeyHash, Arc<Place>)>,
+    /// Up to which number nothing unneeded is among them.
+    cleared: ClearingNo,
+}
 
 /// Which versions the copied objects have.
 #[derive(Clone, Copy)]
@@ -84,7 +90,11 @@ impl Transfer {
         let (mut small_bytes, mut large_bytes) = (0, 0);
         let mut last = None;
         let hasher = self.old.hasher().clone();
+        let clearing = self.clearing();
         let next = self.old.scan(range, &mut self.old_file, |key, entry| {
+            if !clearing.is_needed(key.key) {
+                return Ok(ControlFlow::Continue(()));
+            }
             // All keys with the same hash have to move together.
             let is_enough = small_bytes >= most_small || large_bytes >= most_large;
             if is_enough && last != Some(key.hash) {
@@ -124,6 +134,14 @@ impl Transfer {
         Ok(bytes)
     }
 
+    /// What is needed by now. The numbers mean the same on both disks, so the higher one also covers
+    /// everything that the other one knows.
+    fn clearing(&self) -> Arc<Clearing> {
+        let both = [self.old.clearing(), self.new.clearing()];
+        let last = both.into_iter().max_by_key(|clearing| clearing.number);
+        last.expect("there are two")
+    }
+
     fn copy_large(&mut self, value: &Place) -> Result<(Unflushed, OwnerId), Error> {
         let mut writing = self.new.start_upload(Some(value.size()))?;
         let mut done = 0;
@@ -157,11 +175,12 @@ impl Transfer {
         // keys. The number only has to be one that its readers can see.
         let commit_no = self.new.last_commit();
         let ranges = [range].into_iter().collect();
-        let (table, large) = self.copy_objects(&ranges, Versions::Same(commit_no))?;
+        let objects = self.copy_objects(&ranges, Versions::Same(commit_no))?;
         Ok(Taken {
             range,
-            table,
-            large,
+            table: objects.table,
+            large: objects.large,
+            cleared: objects.cleared,
         })
     }
 
@@ -173,18 +192,21 @@ impl Transfer {
             return Err(Error::Invalid("another store has closed these partitions"));
         }
         let versions = Versions::UpTo(moving.last_commit);
-        let (table, large) = self.copy_objects(&moving.ranges, versions)?;
+        let objects = self.copy_objects(&moving.ranges, versions)?;
         Ok(Copied {
             moving: moving.clone(),
-            table,
-            large,
+            table: objects.table,
+            large: objects.large,
+            cleared: objects.cleared,
         })
     }
 
-    /// Copies all objects in these ranges.
+    /// Copies all objects in these ranges that are still needed.
     fn copy_objects(&mut self, ranges: &Ranges, versions: Versions) -> Result<Objects, Error> {
         let (old, new) = (Arc::clone(&self.old), Arc::clone(&self.new));
         let hasher = old.hasher();
+        let clearing = self.clearing();
+        let questions = clearing.ask(ClearingNo(0));
         let lowest = match versions {
             Versions::Same(commit_no) => commit_no,
             // The lowest one in these ranges is only known at the end.
@@ -194,6 +216,14 @@ impl Transfer {
         let mut large = Vec::new();
         let mut scan_file = old.open_file()?;
         let mut copy = |key: &HashedKey<'_>, commit_no: CommitNo, entry: &Entry<'_>| {
+            if !questions.is_needed(key.key) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            if questions.has_failed() {
+                // The new store would not take the copy, because it could not be sure about it.
+                let problem = "nobody can tell which of the objects are still needed";
+                return Err(Error::Invalid(problem));
+            }
             let commit_no = match versions {
                 Versions::Same(commit_no) => commit_no,
                 Versions::UpTo(last) if commit_no <= last => commit_no,
@@ -202,7 +232,6 @@ impl Transfer {
                     return Err(Error::Invalid(problem));
                 }
             };
-            let builder = builder.get_or_insert_with(|| new.builder(lowest));
             let mut place = [0; _];
             let stored;
             let mut entry = *entry;
@@ -211,12 +240,17 @@ impl Transfer {
                 let copy = match self.copies.remove(&(id, pointer.owner)) {
                     Some(copy) => copy,
                     // It is a new one, or the one from before was gone too soon.
-                    None => {
-                        let value = old.large_value(id, pointer.owner);
-                        let problem = "a large value is not listed";
-                        let value = value.ok_or_else(|| Error::damaged("MANIFEST", 0, problem))?;
-                        self.copy_large(&value)?
-                    }
+                    None => match old.large_value(id, pointer.owner) {
+                        Some(value) => self.copy_large(&value)?,
+                        // Meanwhile it is not needed any more, and its value is gone already.
+                        None if !old.clearing().is_needed(key.key) => {
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        None => {
+                            let problem = "a large value is not listed";
+                            return Err(Error::damaged("MANIFEST", 0, problem));
+                        }
+                    },
                 };
                 stored = Stored::Large(Pointer {
                     owner: copy.1,
@@ -225,6 +259,7 @@ impl Transfer {
                 large.push((id, key.hash, copy.0));
                 entry = Entry::new(Some(&stored), &mut place);
             }
+            let builder = builder.get_or_insert_with(|| new.builder(lowest));
             let result = builder.add(key, commit_no, entry);
             result.map_err(|error| new.not_written(error))?;
             Ok(ControlFlow::Continue(()))
@@ -239,7 +274,14 @@ impl Transfer {
         let large = large.into_iter();
         let large = large.map(|(id, hash, value)| (id, hash, Arc::new(value.after(&flushed))));
         let table = table.map(|table| Arc::new(table.after(&flushed)));
-        Ok((table, large.collect()))
+        Ok(Objects {
+            cleared: match &table {
+                Some(_) => questions.cleared(),
+                None => ClearingNo::MAX,
+            },
+            table,
+            large: large.collect(),
+        })
     }
 }
 

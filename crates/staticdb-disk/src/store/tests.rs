@@ -3,6 +3,7 @@
 
 mod cached;
 mod checks;
+mod clearing;
 mod moves;
 mod versions;
 
@@ -25,7 +26,8 @@ use crate::wal;
 use staticdb_files::Disk;
 use staticdb_joint::{Joint, JointHead, JointNo};
 use staticdb_types::{
-    CommitNo, DataType, Error, HashRange, Key, KeyHash, MAX_KEY, Object, Ranges, Version,
+    ClearingNo, CommitNo, DataType, Error, HashRange, Key, KeyHash, MAX_KEY, Object, Ranges,
+    Version,
 };
 
 use checks::{Caller, Told, look_up, send};
@@ -55,7 +57,8 @@ fn open(disk: &FakeDisk, settings: Settings) -> Result<(Store, Recovery), Error>
 fn merge(store: &Store, everything: bool) -> io::Result<bool> {
     let mut files = [store.shared().open_file().unwrap()];
     let everything = everything.then(|| store.shared().last_commit());
-    store.shared().merge_tables(&mut files, everything)
+    let done = store.shared().merge_tables(&mut files, everything)?;
+    Ok(done != Done::Nothing)
 }
 
 /// Merges until there is nothing left to do.
@@ -1306,7 +1309,7 @@ fn save_tables_until(done: &AtomicBool, shared: &Shared) {
 fn merge_tables_until(done: &AtomicBool, shared: &Shared) {
     let mut files = [(); 3].map(|()| shared.open_file().unwrap());
     while !done.load(Ordering::Relaxed) {
-        if !shared.merge_tables(&mut files, None).unwrap() {
+        if shared.merge_tables(&mut files, None).unwrap() == Done::Nothing {
             std::thread::yield_now();
         }
     }
@@ -1423,6 +1426,7 @@ fn take(store: &mut Store, range: HashRange, objects: &Objects) -> Result<(), Er
         range,
         table: table.into_iter().next().map(Arc::new),
         large: Vec::new(),
+        cleared: ClearingNo(0),
     };
     hand_over(store, Handover::Take(Arc::new(taken)))
 }

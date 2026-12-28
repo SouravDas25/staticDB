@@ -14,12 +14,13 @@
 
 use std::sync::Arc;
 
+use crate::clearing::Marks;
 use crate::large::{read_large, write_large};
 use crate::table::{Table, TableInfo, read_table, write_table};
 use staticdb_files::{Place, PlaceInfo};
 use staticdb_types::{
-    Bound, CommitNo, HashRange, Input, KeyHash, KeyId, Leaving, MoveNo, Moving, Problem,
-    read_range, write_range,
+    Bound, ClearingNo, CommitNo, HashRange, Input, KeyHash, KeyId, Leaving, MoveNo, Moving,
+    Problem, read_range, write_range,
 };
 
 const SHORT: Problem = "a handover is cut off";
@@ -39,6 +40,8 @@ pub struct Taken {
     /// The objects in the range, unless there are none.
     pub table: Option<Arc<Table>>,
     pub large: Vec<(KeyId, KeyHash, Arc<Place>)>,
+    /// It has nothing that was not needed at this number.
+    pub cleared: ClearingNo,
 }
 
 /// A copy of partitions from another store. All of it is on the disk already. If it is dropped, its
@@ -48,6 +51,8 @@ pub struct Copied {
     /// The objects, unless there are none. They have the commit numbers of the old store.
     pub table: Option<Arc<Table>>,
     pub large: Vec<(KeyId, KeyHash, Arc<Place>)>,
+    /// It has nothing that was not needed at this number.
+    pub cleared: ClearingNo,
 }
 
 /// A step of a move for which nothing else is needed.
@@ -85,19 +90,33 @@ impl Copied {
     }
 
     pub fn info(&self) -> CopyInfo {
-        CopyInfo::new(self.table.as_deref(), &self.large)
+        CopyInfo::new(self.table.as_deref(), &self.large, self.cleared)
     }
 }
 
 impl CopyInfo {
-    fn new(table: Option<&Table>, large: &[(KeyId, KeyHash, Arc<Place>)]) -> Self {
+    fn new(
+        table: Option<&Table>,
+        large: &[(KeyId, KeyHash, Arc<Place>)],
+        cleared: ClearingNo,
+    ) -> Self {
         let large = large.iter();
         let large = large.map(|(key, hash, place)| (*key, *hash, place.info()));
         Self {
             // It gets its place among the others when the store owns it.
-            table: table.map(|table| table.info(0, Bound::START)),
+            table: table.map(|table| TableInfo {
+                marks: Marks::cleared(cleared),
+                ..table.info(0, Bound::START)
+            }),
             large: large.collect(),
         }
+    }
+
+    /// Up to which number it has nothing that is not needed. Every large value has an object in the
+    /// table that says so. Without a table, there is nothing at all.
+    pub fn cleared(&self) -> ClearingNo {
+        let table = self.table.as_ref();
+        table.map_or(ClearingNo::MAX, |table| table.marks.cleared)
     }
 
     pub fn write(&self, out: &mut Vec<u8>) {
@@ -172,7 +191,7 @@ impl Handover {
             Self::Give(range) => write_range(&mut out, *range),
             Self::Take(taken) => {
                 write_range(&mut out, taken.range);
-                CopyInfo::new(taken.table.as_deref(), &taken.large).write(&mut out);
+                CopyInfo::new(taken.table.as_deref(), &taken.large, taken.cleared).write(&mut out);
             }
             Self::Copied(copied) => {
                 copied.moving.write(&mut out);
@@ -193,6 +212,16 @@ impl Handover {
         match self {
             Self::Note(note) => Some(note),
             _ => None,
+        }
+    }
+
+    /// If it brings objects from another store: up to which number they have nothing that is not
+    /// needed.
+    pub fn cleared(&self) -> Option<ClearingNo> {
+        match self {
+            Self::Take(taken) => Some(taken.cleared),
+            Self::Copied(copied) => Some(copied.cleared),
+            Self::Give(_) | Self::Note(_) => None,
         }
     }
 }

@@ -193,11 +193,8 @@ impl Base {
     }
 
     fn start(&self) -> (Stores, Story) {
-        let mut stores = Stores {
-            disks: self.disks.iter().map(FakeDisk::after_kill).collect(),
-            open: self.disks.iter().map(|_| None).collect(),
-            settings: self.settings,
-        };
+        let disks = self.disks.iter().map(FakeDisk::after_kill).collect();
+        let mut stores = Stores::on(disks, self.settings);
         stores.open_all().unwrap();
         for disk in &stores.disks {
             disk.plan(Fault::None);
@@ -249,15 +246,7 @@ fn power_cut_at_every_step_of_a_move() {
         assert!(stores.disks[case.at].power_is_off());
         for seed in 0..6 {
             let mut story = story.clone();
-            let mut again = Stores {
-                disks: stores
-                    .disks
-                    .iter()
-                    .map(|disk| disk.after_power_cut(seed))
-                    .collect(),
-                open: vec![None, None],
-                settings: base.settings,
-            };
+            let mut again = stores.after(|disk| disk.after_power_cut(seed));
             let missing = [None, Some(0), Some(1)][seed as usize % 3];
             let done = check_after_crash(&mut again, &mut story, missing, seed);
             counts[0] += usize::from(done.contains(&Todo::Drop));
@@ -321,11 +310,7 @@ fn every_failure_at_every_step_of_a_move() {
                 0 => disk.after_kill(),
                 _ => disk.after_power_cut(seed),
             };
-            let mut again = Stores {
-                disks: stores.disks.iter().map(next).collect(),
-                open: vec![None, None],
-                settings: base.settings,
-            };
+            let mut again = stores.after(next);
             let missing = [None, None, Some(0), Some(1)][seed as usize];
             check_after_crash(&mut again, &mut story, missing, seed);
             let is_moved = owner(&again, MOVED[0]) == Some(1);
@@ -383,11 +368,7 @@ fn power_cut_at_every_step_of_the_decision() {
                 0 if !disk.power_is_off() => disk.after_kill(),
                 _ => disk.after_power_cut(seed),
             };
-            let mut again = Stores {
-                disks: stores.disks.iter().map(next).collect(),
-                open: vec![None, None],
-                settings: base.settings,
-            };
+            let mut again = stores.after(next);
             let missing = [None, None, Some(0), Some(1)][seed as usize];
             let done = check_after_crash(&mut again, &mut story, missing, seed);
             assert!(done.is_empty() || !is_done);

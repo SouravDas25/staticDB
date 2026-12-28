@@ -143,7 +143,7 @@ fn the_file_stays_as_long_after_a_failed_merge() {
         let (again, _) = open(&disk.after_kill(), settings);
         assert_eq!(again.shared().saved_objects(), 40);
         if has_ended {
-            assert!(result.unwrap());
+            assert_eq!(result.unwrap(), Done::Step);
             break;
         }
     }

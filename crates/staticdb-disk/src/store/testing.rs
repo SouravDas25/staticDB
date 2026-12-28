@@ -81,6 +81,16 @@ impl Store {
         settings: Settings,
         limit: Option<u64>,
     ) -> Result<(Self, Recovery), Error> {
+        Self::open_with(disk, settings, limit, |opening| opening)
+    }
+
+    /// The same, but this changes something before it starts.
+    pub fn open_with(
+        disk: Arc<dyn Disk>,
+        settings: Settings,
+        limit: Option<u64>,
+        change: impl FnOnce(Opening) -> Opening,
+    ) -> Result<(Self, Recovery), Error> {
         let lock = disk.lock("LOCK")?.ok_or(Error::Locked)?;
         disk.flush_names("")?;
         // As in a real database, this file comes last and has the secret.
@@ -96,7 +106,7 @@ impl Store {
                 secret
             }
         };
-        let opening = Opening::read(disk, lock, 1, secret, settings, limit)?;
+        let opening = change(Opening::read(disk, lock, 1, secret, settings, limit)?);
         let outcomes = settle(&[opening.standing()]).expect("nobody else can know more");
         let (store, recovery) = opening.finish(&outcomes)?;
         store.start();
@@ -124,7 +134,7 @@ impl Store {
 }
 
 /// Every key and its object, read from everywhere. It also checks that everything is where
-/// it belongs. What is left of keys that were given away does not count.
+/// it belongs. What is left of keys that were given away or that are not needed does not count.
 pub fn objects(store: &Store) -> Objects {
     let all = versioned_objects(store).into_iter();
     all.map(|(key, (object, _))| (key, object)).collect()
@@ -177,8 +187,17 @@ pub fn versioned_objects(store: &Store) -> Versioned {
 
     let mut large_values = 0;
     let mut objects = Versioned::new();
+    let clearing = shared.clearing();
     for (key, (commit_no, stored)) in newest {
         if !layers.territory.own.contains(shared.hasher.hash(&key)) {
+            continue;
+        }
+        if !clearing.is_needed(&key) {
+            // Its large value is gone already, or it still knows it.
+            if let Some(Stored::Large(pointer)) = &stored {
+                let value = shared.large_value(shared.hasher.id(&key), pointer.owner);
+                large_values += usize::from(value.is_some());
+            }
             continue;
         }
         let stored = stored.map(|stored| (stored, Version(commit_no)));
@@ -216,6 +235,10 @@ fn check_cache(shared: &Shared, layers: &Layers, saved: &Newest) {
             let mut given = layers.territory.given.iter();
             let is_listed = given.any(|(range, _)| range.contains(hash));
             assert!(is_listed, "{} is still in the cache", key.escape_ascii());
+            continue;
+        }
+        if !shared.clearing().is_needed(&key) {
+            // Nobody asks for it, and it goes when there is no more room.
             continue;
         }
         let change = (commit_no, Some(stored));

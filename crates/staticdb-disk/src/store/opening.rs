@@ -10,6 +10,7 @@ use super::commits::Store;
 use super::layers::{CHECKED, Doubt, Extra, FullTable, Layers, Listed, Move, Recent};
 use super::shared::{Shared, lock};
 use crate::cache::Cache;
+use crate::clearing::{Clearing, IsNeeded};
 use crate::entries::{Commit, Entry};
 use crate::handover::{Copied, CopyInfo, HandoverInfo, Note, next_commit};
 use crate::large::LargeValues;
@@ -23,7 +24,8 @@ use crate::wal::{Recovery, Replay, Wal, WalStart};
 use staticdb_files::{Disk, Lock, Pages, Place, PlaceInfo, delete_unfinished};
 use staticdb_joint::{JointHead, JointNo, Notes, Outcome, Settled, Standing};
 use staticdb_types::{
-    CommitNo, Error, KeyHash, KeyHasher, KeyId, MoveNo, Moving, Problem, Ranges, Territory,
+    ClearingNo, CommitNo, Error, KeyHash, KeyHasher, KeyId, MoveNo, Moving, Problem, Ranges,
+    Territory,
 };
 
 /// Makes the files of a new store that has these keys, except for its `STORE` file. That
@@ -50,6 +52,7 @@ pub struct Opening {
     wal: Wal,
     recovery: Recovery,
     listed: Listed,
+    clearing: Clearing,
     state: State,
 }
 
@@ -175,8 +178,17 @@ impl Opening {
                 opening,
                 oldest,
             },
+            clearing: Clearing::default(),
             state,
         })
+    }
+
+    /// Says what is still needed now. See [`Store::clear_out`]. After such a call, every later opening
+    /// needs the same number or a higher one.
+    #[must_use]
+    pub fn clearing(mut self, number: ClearingNo, is_needed: IsNeeded) -> Self {
+        self.clearing = Clearing::new(number, is_needed);
+        self
     }
 
     pub const fn store_no(&self) -> u32 {
@@ -204,6 +216,13 @@ impl Opening {
         outcomes: &BTreeMap<JointNo, Outcome>,
     ) -> Result<(Store, Recovery), Error> {
         let was_settled = self.state.held.is_empty();
+        let clearing = self.clearing;
+        let last_read = self.tables.all().map(|part| part.marks.read).max();
+        if last_read > Some(clearing.number) {
+            // Some objects would be there again, and others not.
+            let problem = "the store has cleared out more than what is not needed now";
+            return Err(Error::Invalid(problem));
+        }
         let damaged = |problem| Error::damaged(wal::FOLDER, 0, problem);
         self.state.go_on(Some(outcomes)).map_err(damaged)?;
         let state = self.state;
@@ -227,13 +246,12 @@ impl Opening {
                     table: Arc::new(claim_table(&self.pages, info)?),
                     start: info.start.clone(),
                     clean: *clean,
+                    marks: info.marks,
                 });
             }
             tables.taken.extend(extra.taken.iter().cloned());
-            Ok(Arc::new(Recent {
-                memory: building.memory,
-                extra: Mutex::new(extra),
-            }))
+            let cleared = clearing.in_memory(&building.memory);
+            Ok(Arc::new(Recent::new(building.memory, extra, cleared)))
         };
         let mut full = Vec::with_capacity(state.full.len());
         for (building, table) in state.full {
@@ -271,6 +289,7 @@ impl Opening {
             merging: Mutex::default(),
             limits: self.settings.merging,
             cleaning: AtomicBool::new(true),
+            clearing: RwLock::new(Arc::new(clearing)),
             stopped: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             freed: AtomicBool::new(false),
@@ -323,6 +342,7 @@ fn claim_table(pages: &Pages, info: &TableInfo) -> Result<Table, Error> {
 fn claim_copy(pages: &Pages, moving: Moving, info: &CopyInfo) -> Result<Copied, Error> {
     let table = info.table.as_ref().map(|table| claim_table(pages, table));
     let mut large = Vec::with_capacity(info.large.len());
+    let cleared = info.cleared();
     for (key, hash, place) in &info.large {
         large.push((*key, *hash, Arc::new(claim(pages, place)?)));
     }
@@ -330,6 +350,7 @@ fn claim_copy(pages: &Pages, moving: Moving, info: &CopyInfo) -> Result<Copied, 
         moving,
         table: table.transpose()?.map(Arc::new),
         large,
+        cleared,
     })
 }
 

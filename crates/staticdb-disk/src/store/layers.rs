@@ -1,7 +1,7 @@
 //! Where the data of a store is, from the newest to the oldest, and which keys it has.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::changes::Changes;
@@ -13,8 +13,8 @@ use crate::wal::WalStart;
 use staticdb_files::PlaceInfo;
 use staticdb_joint::{JointNo, JointPart};
 use staticdb_types::{
-    CommitNo, HashRange, KeyHash, KeyHasher, KeyId, MoveNo, Moving, Problem, Ranges, Territory,
-    Version,
+    ClearingNo, CommitNo, HashRange, KeyHash, KeyHasher, KeyId, MoveNo, Moving, Problem, Ranges,
+    Territory, Version,
 };
 
 use super::commits::Half;
@@ -67,6 +67,28 @@ impl Layers {
 pub(super) struct Recent {
     pub(super) memory: Memtable,
     pub(super) extra: Mutex<Extra>,
+    /// The [`ClearingNo`] up to which nothing unneeded is in memory here. Tables that came from other
+    /// stores have marks of their own.
+    cleared: AtomicU64,
+}
+
+impl Recent {
+    pub(super) fn new(memory: Memtable, extra: Extra, cleared: ClearingNo) -> Self {
+        Self {
+            memory,
+            extra: Mutex::new(extra),
+            cleared: AtomicU64::new(cleared.0),
+        }
+    }
+
+    pub(super) fn cleared(&self) -> ClearingNo {
+        ClearingNo(self.cleared.load(Ordering::Acquire))
+    }
+
+    /// Nothing is in it yet, and nothing will be that is not needed at this number.
+    pub(super) fn set_cleared(&self, number: ClearingNo) {
+        self.cleared.store(number.0, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
