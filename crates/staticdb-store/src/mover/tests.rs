@@ -8,9 +8,10 @@ use crate::database::Database;
 use crate::database::tests::{
     SMALL_STEPS, key_in, new_disks, open, open_with, set, some_cache, value,
 };
+use crate::members::StoreFile;
 use crate::options::{Options, Settings};
 use crate::placement::{ByRoom, tests::RoundRobin};
-use staticdb_files::fake::FakeDisk;
+use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_types::testing::{ODD_GROUP, Random, in_group, odd_key};
 use staticdb_types::{DataType, Key, KeyHash};
 
@@ -502,6 +503,61 @@ async fn empty_and_remove(options: Options) {
     database.close().await;
 }
 
+/// Taking an empty store off the list fails, but one disk has the new list already. Whatever moved
+/// back to that store would be lost, because it does not belong to the database any more after the
+/// next opening.
+#[tokio::test]
+async fn nothing_moves_to_a_store_that_may_be_off_the_list() {
+    let (mut failed, mut listed) = (0, 0);
+    for step in 1..60 {
+        let disks = new_disks(3);
+        let database = open(&disks, Options::default()).await.unwrap();
+        let keys: Vec<_> = (0..30).map(|number| format!("key{number}")).collect();
+        for key in &keys {
+            database.commit(set(key, *b"old")).await.unwrap();
+        }
+        // Only what happens on the last disk fails. The second one gets the list before it.
+        disks[2].plan(Fault::Fail(step));
+        let result = database.drain(1).await;
+        disks[2].plan(Fault::None);
+        let is_listed = |disk: &FakeDisk| StoreFile::read(&disk.read("STORE")).unwrap().1.has(1);
+        let lists = [1, 2].map(|at| is_listed(&disks[at]));
+        if result.is_err() && lists == [false, true] {
+            listed += 1;
+            // This would be time enough for a few moves.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(shares(&database)[0], 0.0, "step {step}");
+        }
+        let mut expected = Vec::with_capacity(keys.len());
+        for key in &keys {
+            // If the disk has stopped, some of these are refused.
+            let result = database.commit(set(key, *b"new")).await;
+            expected.push(if result.is_ok() { b"new" } else { b"old" });
+        }
+        if result.is_err() {
+            failed += 1;
+            // Trying it again finishes it, unless the disk has stopped.
+            let is_stopped = database.stores()[2].is_stopped;
+            let again = database.drain(1).await;
+            assert_eq!(again.is_ok(), !is_stopped, "{again:?}");
+        }
+        database.close().await;
+        // The newest list is right.
+        let is_gone = disks[1..].iter().any(|disk| !is_listed(disk));
+        let some = &disks[usize::from(is_gone)..];
+        let database = open(some, Options::default()).await.unwrap();
+        for (key, expected) in keys.iter().zip(&expected) {
+            assert_eq!(
+                value(&database, key).await.unwrap(),
+                *expected,
+                "step {step}"
+            );
+        }
+        database.close().await;
+    }
+    assert!(failed > 10 && listed > 1, "{failed} {listed}");
+}
+
 /// The strategy never gives the same answer twice, and no two neighbours are together. Everything is
 /// slower then, but nothing is lost, and all partitions are still where the table says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -556,7 +612,7 @@ async fn emptying_can_fail() {
     let database = open(&disks, Options::default()).await.unwrap();
     let key = key_in(&database, 1, 0);
     database.commit(set(&key, *b"value")).await.unwrap();
-    disks[0].plan(staticdb_files::fake::Fault::Fail(2));
+    disks[0].plan(Fault::Fail(2));
     let error = database.commit(set(&key, *b"new")).await.unwrap_err();
     assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
     let error = database.drain(1).await.unwrap_err();

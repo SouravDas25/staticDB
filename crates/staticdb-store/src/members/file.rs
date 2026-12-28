@@ -30,6 +30,12 @@ pub(crate) struct Members {
 pub(crate) type StoreId = [u8; 16];
 
 impl StoreFile {
+    /// Whether this store is in the list.
+    pub fn has(&self, store_no: u32) -> bool {
+        let mut stores = self.members.stores.iter();
+        stores.any(|(number, _)| *number == store_no)
+    }
+
     pub fn encode(&self, store_no: u32) -> Vec<u8> {
         let header = FileHeader {
             kind: FileKind::Store,

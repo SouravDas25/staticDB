@@ -334,11 +334,11 @@ impl Lists {
         half.is_none_or(|half| half.missing.len() == self.files.len())
     }
 
-    /// This store no longer belongs to the database.
-    pub fn remove_store(&mut self, store_no: u32) {
-        self.files.retain(|(number, _)| *number != store_no);
+    /// Only these stores still belong to the database.
+    pub fn keep_stores(&mut self, is_there: impl Fn(u32) -> bool) {
+        self.files.retain(|(number, _)| is_there(*number));
         if let Some(half) = &mut self.half {
-            half.missing.retain(|number| *number != store_no);
+            half.missing.retain(|number| is_there(*number));
         }
     }
 

@@ -38,11 +38,18 @@ pub(crate) struct Router {
     largest_value: u64,
     /// The memory for all streams.
     buffers: Arc<BufferPool>,
-    /// What the `STORE` files say. Stores that are not in it any more are empty.
-    file: Mutex<StoreFile>,
+    list: Mutex<StoreList>,
     collections: Collections,
     /// The files with the list of collections. Only one is created at a time.
     lists: Arc<sync::Mutex<Lists>>,
+}
+
+/// Which stores belong to the database.
+struct StoreList {
+    /// The newest list that a `STORE` file can have. Stores that are not in it any more are empty.
+    file: StoreFile,
+    /// Every store in the list has it.
+    is_everywhere: bool,
 }
 
 /// Where new commits go.
@@ -91,7 +98,10 @@ impl Router {
             }),
             largest_value,
             buffers,
-            file: Mutex::new(opened.file),
+            list: Mutex::new(StoreList {
+                file: opened.file,
+                is_everywhere: true,
+            }),
             collections,
             lists: Arc::new(sync::Mutex::new(lists)),
         })
@@ -158,9 +168,10 @@ impl Router {
         self.lists.lock().await.close();
     }
 
-    /// Whether only one store belongs to the database.
-    pub fn is_single(&self) -> bool {
-        lock(&self.file).members.stores.len() == 1
+    /// Whether this is the only store that belongs to the database.
+    pub fn is_last(&self, store_no: u32) -> bool {
+        let list = lock(&self.list);
+        list.file.members.stores.len() == 1 && list.file.has(store_no)
     }
 
     fn routing(&self) -> RwLockReadGuard<'_, Routing> {
@@ -222,14 +233,19 @@ impl Router {
         self.start_joint(parts, Vec::new(), reply, Some(Box::new(then)));
     }
 
-    /// Whether this store was emptied and taken off the list.
-    pub fn is_removed(&self, store_no: u32) -> bool {
-        let file = lock(&self.file);
-        let mut stores = file.members.stores.iter();
-        !stores.any(|(number, _)| *number == store_no)
+    /// Whether this store was emptied and taken off the list. It can also be that only some disks have
+    /// that list. After a crash, the newest one is right, so the store may not get anything any more.
+    pub fn is_leaving(&self, store_no: u32) -> bool {
+        !lock(&self.list).file.has(store_no)
     }
 
-    /// Takes a store without keys off the list of all stores.
+    /// Whether all disks agree on that.
+    pub fn is_removed(&self, store_no: u32) -> bool {
+        let list = lock(&self.list);
+        list.is_everywhere && !list.file.has(store_no)
+    }
+
+    /// Takes a store without keys off the list of all stores. If this fails, it can be tried again.
     pub fn remove(&self, store_no: u32) -> Result<(), Error> {
         // Every other store writes down how the last joint commits with this one ended. Nobody
         // can ask it later. A commit without changes does that.
@@ -238,7 +254,7 @@ impl Router {
             stores.filter(|(_, store)| store.number() != store_no)
         };
         let mut results = Vec::with_capacity(self.stores.len());
-        for (at, _) in others().filter(|(_, store)| !self.is_removed(store.number())) {
+        for (at, _) in others().filter(|(_, store)| !self.is_leaving(store.number())) {
             let (reply, result) = oneshot::channel();
             self.send_alone(at, Changes::new(), reply);
             results.push(result);
@@ -248,21 +264,25 @@ impl Router {
         }
         // Meanwhile, no collection is created. After this, the store does not get any new ones.
         let mut lists = self.lists.blocking_lock();
-        let mut file = lock(&self.file);
-        let mut new = file.clone();
-        new.members.version += 1;
-        new.members.stores.retain(|(number, _)| *number != store_no);
+        let mut list = lock(&self.list);
+        if list.file.has(store_no) {
+            // This comes first. As soon as one disk has the new list, whatever this store got after
+            // that would be lost.
+            list.file.members.version += 1;
+            let stores = &mut list.file.members.stores;
+            stores.retain(|(number, _)| *number != store_no);
+            list.is_everywhere = false;
+        }
         for (_, store) in others() {
-            let is_there = |(number, _): &(u32, _)| *number == store.number();
-            if new.members.stores.iter().any(is_there) {
+            if list.file.has(store.number()) {
                 if store.is_stopped() {
                     return Err(Error::Unavailable);
                 }
-                members::write(&**store.files(), store.number(), &new)?;
+                members::write(&**store.files(), store.number(), &list.file)?;
             }
         }
-        *file = new;
-        lists.remove_store(store_no);
+        list.is_everywhere = true;
+        lists.keep_stores(|number| list.file.has(number));
         Ok(())
     }
 

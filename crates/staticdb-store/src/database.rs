@@ -365,6 +365,10 @@ impl Database {
     /// Everything else goes on meanwhile. If the caller stops waiting, or the database is
     /// closed, what has moved stays where it is. Data may then move back by itself.
     ///
+    /// If it fails at the very end, the store is empty but some folders may still list it. Nothing
+    /// moves back then. Calling this again finishes it. If the database is closed before that, it can
+    /// be that it only opens without the folder.
+    ///
     /// # Errors
     ///
     /// * [`Error::StoreFull`]: the others do not have enough room.
@@ -377,13 +381,13 @@ impl Database {
         if let Some(missing) = self.router.missing().first() {
             return Err(Error::Missing(*missing));
         }
-        let is_last = self.router.is_single();
-        let (Some(mover), false) = (&self.mover, is_last) else {
-            return Err(Error::Invalid("the last store cannot be removed"));
-        };
         if self.router.is_removed(store) {
             return Ok(());
         }
+        let is_last = self.router.is_last(store);
+        let (Some(mover), false) = (&self.mover, is_last) else {
+            return Err(Error::Invalid("the last store cannot be removed"));
+        };
         mover.signal().drain(store).await.map_err(|_| no_answer())?
     }
 

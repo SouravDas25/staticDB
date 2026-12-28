@@ -424,7 +424,7 @@ impl Work<'_> {
                 return Ok(Progress::MustWait);
             }
         }
-        let is_leaving = |store_no| drained == Some(store_no) || self.router.is_removed(store_no);
+        let is_leaving = |store_no| drained == Some(store_no) || self.router.is_leaving(store_no);
         let statuses: Vec<_> = self.stores().iter().map(|store| store.status()).collect();
         let weights = weights(&statuses, is_leaving);
         let is_drain = |plan: &Plan| weights[plan.from].is_leaving;
