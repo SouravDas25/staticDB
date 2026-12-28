@@ -173,27 +173,29 @@ fn a_waiting_copy_holds_the_number_back() {
 fn large_values_can_go_while_they_are_copied() {
     let (mut stores, mut story) = two_stores(LARGE);
     fill_moved(&mut stores, &mut story);
+    // Two of the three objects in the second collection are large.
+    let keys = keys_in(&MOVED);
+    for key in [&keys[3], &keys[11]] {
+        put(&mut stores, &mut story, key, Some(&[5; BIG]));
+    }
     save_all(stores.at_mut(0)).unwrap();
     story.delete_all(&mut stores, "a");
-    let (is_needed, asked, go_on) = stopping(&stores.gone);
+    let (is_needed, stopped) = stopping(&stores.gone);
     stores.at_mut(0).clear_out(ClearingNo(1), is_needed);
     let moving = close(stores.at_mut(0), number(5), &MOVED).unwrap();
     let transfer = Transfer::new(stores.at(0).shared(), stores.at(1).shared()).unwrap();
     let copy = std::thread::scope(|scope| {
         let copy = scope.spawn(|| transfer.copy_closed(&moving).unwrap());
-        asked.recv().unwrap();
-        story.delete_all(&mut stores, "b");
-        stores.tell(0);
-        finish(stores.at_mut(0), false);
-        go_on.send(()).unwrap();
+        stopped.meanwhile(|| {
+            story.delete_all(&mut stores, "b");
+            stores.tell(0);
+            finish(stores.at_mut(0), false);
+        });
         copy.join().unwrap()
     });
     assert_eq!(copy.cleared, ClearingNo(1));
-    let keys = keys_in(&MOVED);
-    let table = copy.table.as_ref().unwrap();
-    // Small objects of the second collection are still in it.
-    assert!((table.objects() as usize) > keys.len() / 2);
-    assert!((table.objects() as usize) < keys.len() / 4 * 3);
+    // Of twelve objects, three are not needed at the first number. The two large ones are gone too.
+    assert_eq!(copy.table.as_ref().unwrap().objects(), 7);
     save_copy(stores.at_mut(1), copy).unwrap();
     give(stores.at_mut(0), &moving, 2).unwrap();
     own(stores.at_mut(1), number(5)).unwrap();

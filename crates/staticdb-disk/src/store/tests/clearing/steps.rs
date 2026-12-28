@@ -26,6 +26,14 @@ const UNMERGED: Settings = Settings {
     ..LARGE
 };
 
+/// What can leave something out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Work {
+    Read,
+    Merge,
+    Save,
+}
+
 /// One of a few keys, all of which have the same length.
 fn key(collection: &str, number: usize) -> String {
     format!("{{{number:03}}}{collection}")
@@ -350,6 +358,29 @@ fn a_value_that_is_being_read_keeps_its_room() {
     check_slots(&bench.store);
 }
 
+/// A read began before it was known that its object is not needed. The value is gone by now, but its
+/// table still says that there is one.
+#[test]
+fn a_slow_read_finds_nothing_instead_of_damage() {
+    let mut bench = Bench::new(Settings {
+        cache: 0,
+        ..UNMERGED
+    });
+    bench.put("red", 0..1, BIG);
+    bench.put("blue", 0..20, 500);
+    bench.save();
+    let name = key("red", 0);
+    let Answer::OnDisk(slow) = bench.shared().get(name.as_bytes()).unwrap() else {
+        panic!("nothing is in the cache");
+    };
+    bench.clear("red");
+    assert_eq!((bench.finish(), bench.shared().large_values()), (0, 0));
+    let mut file = bench.shared().open_file().unwrap();
+    assert!(here(bench.shared().search(&slow, &mut file).unwrap()).is_none());
+    drop(slow);
+    bench.check();
+}
+
 #[test]
 fn tables_with_only_deletes_or_nothing_dead() {
     // Only deletes of objects that are not needed.
@@ -456,10 +487,85 @@ fn each_table_is_read_once_for_each_number() {
     check_cleared(&again, &bench.gone, ClearingNo(0));
 }
 
-/// Lets a function stop at its first question, until the test goes on.
-pub(in crate::store::tests) fn stopping(
-    gone: &Gone,
-) -> (IsNeeded, mpsc::Receiver<()>, mpsc::Sender<()>) {
+/// Something fails while a large value goes. As long as the manifest still lists it, nobody else may
+/// get its slots, or the store could not be opened again.
+#[test]
+fn nothing_is_freed_before_the_manifest_says_so() {
+    let mut failed = [0; 3];
+    for work in [Work::Read, Work::Merge, Work::Save] {
+        for step in 1.. {
+            let new_tables = if work == Work::Merge { 2 } else { 100 };
+            let mut bench = Bench::new(Settings {
+                merging: Limits {
+                    new_tables,
+                    ..UNMERGED.merging
+                },
+                ..UNMERGED
+            });
+            // The manifest already has large values of these keys.
+            bench.put("red", 0..4, BIG);
+            bench.put("blue", 0..4, 100);
+            bench.save();
+            match work {
+                Work::Read => {}
+                Work::Merge => {
+                    bench.put("blue", 4..8, 100);
+                    bench.save();
+                }
+                Work::Save => bench.put("red", 0..4, BIG + 1),
+            }
+            bench.clear("red");
+            if work == Work::Save {
+                bench.store.save_early().unwrap();
+            }
+            bench.disk.plan(Fault::Fail(step));
+            let result = match work {
+                Work::Save => bench.shared().save_full_table(),
+                _ => merge(&bench.store, false).map(drop),
+            };
+            bench.disk.plan(Fault::None);
+            if result.is_ok() {
+                assert_eq!(bench.shared().large_values(), 0);
+                break;
+            }
+            failed[work as usize] += 1;
+            // Reading a table saves twice: first that they are gone, and then the new table.
+            let left = bench.shared().large_values();
+            assert!(left == 4 || (work, left) == (Work::Read, 0), "{step}");
+            check_slots(&bench.store);
+            if !bench.store.is_stopped() {
+                bench.put("green", 0..6, BIG);
+                bench.check();
+                assert_eq!(bench.shared().large_values(), left + 6);
+            }
+            bench.restart();
+            bench.check();
+            bench.finish();
+            merge_all(&bench.store, true);
+            assert_eq!(bench.check(), 1);
+        }
+    }
+    // Writing or flushing the page file or the manifest.
+    assert!(failed.iter().all(|&count| count >= 2), "{failed:?}");
+}
+
+/// The other side of a function that waits at its first question.
+pub(in crate::store::tests) struct Stopped {
+    asked: mpsc::Receiver<()>,
+    go_on: mpsc::Sender<()>,
+}
+
+impl Stopped {
+    /// Does this between the first question and its answer. If it panics, the function goes on.
+    pub(in crate::store::tests) fn meanwhile(self, work: impl FnOnce()) {
+        let limit = std::time::Duration::from_secs(20);
+        self.asked.recv_timeout(limit).expect("somebody asks");
+        work();
+        self.go_on.send(()).unwrap();
+    }
+}
+
+pub(in crate::store::tests) fn stopping(gone: &Gone) -> (IsNeeded, Stopped) {
     let (has_asked, asked) = mpsc::channel();
     let (go_on, may_go_on) = mpsc::channel();
     let (function, first) = (gone.function(), std::sync::Mutex::new(Some(may_go_on)));
@@ -470,20 +576,20 @@ pub(in crate::store::tests) fn stopping(
         }
         function(key)
     };
-    (Arc::new(is_needed), asked, go_on)
+    (Arc::new(is_needed), Stopped { asked, go_on })
 }
 
 /// The number goes up while a table is read, merged or saved. What is written then is marked only for
 /// the number whose function was asked.
 #[test]
 fn the_number_goes_up_in_the_middle() {
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Work {
-        Read,
-        Merge,
-        Save,
-    }
-    for work in [Work::Read, Work::Merge, Work::Save] {
+    // The first time, everything is still needed, so the table stays and only gets a mark.
+    for (work, first) in [
+        (Work::Read, "none"),
+        (Work::Read, "red"),
+        (Work::Merge, "red"),
+        (Work::Save, "red"),
+    ] {
         let new_tables = if work == Work::Merge { 3 } else { 100 };
         let mut bench = Bench::new(Settings {
             merging: Limits {
@@ -503,8 +609,8 @@ fn the_number_goes_up_in_the_middle() {
         if work == Work::Read {
             bench.save();
         }
-        bench.delete_all("red");
-        let (is_needed, asked, go_on) = stopping(&bench.gone);
+        bench.delete_all(first);
+        let (is_needed, stopped) = stopping(&bench.gone);
         bench.store.clear_out(ClearingNo(1), is_needed);
         if work == Work::Save {
             bench.store.save_early().unwrap();
@@ -518,18 +624,19 @@ fn the_number_goes_up_in_the_middle() {
                     _ => drop(shared.merge_tables(&mut files, None).unwrap()),
                 }
             });
-            asked.recv().unwrap();
-            bench.delete_all("blue");
-            bench.gone.tell_store(&mut bench.store);
-            assert_eq!(shared.cleared(), ClearingNo(0));
-            go_on.send(()).unwrap();
+            stopped.meanwhile(|| {
+                bench.delete_all("blue");
+                bench.gone.tell_store(&mut bench.store);
+                assert_eq!(shared.cleared(), ClearingNo(0));
+            });
         });
         assert_eq!(bench.marks(), [[1, 1]], "{work:?}");
         assert_eq!(unneeded(&bench.store, &bench.gone, ClearingNo(1)), 0);
         assert_eq!(unneeded(&bench.store, &bench.gone, ClearingNo(2)), 15);
         assert_eq!(bench.check(), 1);
         assert_eq!(bench.finish(), 2, "{work:?}");
-        assert_eq!(bench.shared().saved_objects(), 15);
+        let expected = if first == "red" { 15 } else { 30 };
+        assert_eq!(bench.shared().saved_objects(), expected);
     }
 }
 
@@ -643,6 +750,17 @@ fn a_damaged_table_stays() {
     assert_eq!(bench.shared().cleared(), ClearingNo(0));
 }
 
+/// Something else takes all that is free.
+fn take_all_room(bench: &Bench) -> Writing {
+    let pages = &bench.shared().pages;
+    pages.set_limit(0);
+    let mut other = pages.start();
+    let room = Room::For(pages.room() / SLOT * SLOT_DATA);
+    pages.reserve(&mut other, room).unwrap();
+    assert_eq!(pages.room(), 0);
+    other
+}
+
 /// There is no room to write a table again. The others come first, and can make some.
 #[test]
 fn others_make_room_for_a_table() {
@@ -657,14 +775,7 @@ fn others_make_room_for_a_table() {
     bench.put("red", 30..34, BIG);
     bench.put("blue", 30..60, 1000);
     bench.save();
-    // Something else takes all that is free.
-    bench.shared().pages.set_limit(0);
-    let free = bench.shared().pages.room() / SLOT;
-    let mut other = bench.shared().pages.start();
-    let room = Room::For(free * SLOT_DATA);
-    bench.shared().pages.reserve(&mut other, room).unwrap();
-    assert_eq!(bench.shared().pages.room(), 0);
-
+    let other = take_all_room(&bench);
     bench.clear("red");
     assert_eq!(bench.step(), Done::Cleared);
     assert_eq!(bench.marks(), [[0, 0], [0, 0]], "there was no room");
@@ -680,11 +791,7 @@ fn others_make_room_for_a_table() {
     bench.put("red", 0..30, 1000);
     bench.put("blue", 0..30, 1000);
     bench.save();
-    bench.shared().pages.set_limit(0);
-    let free = bench.shared().pages.room() / SLOT;
-    let mut other = bench.shared().pages.start();
-    let room = Room::For(free * SLOT_DATA);
-    bench.shared().pages.reserve(&mut other, room).unwrap();
+    let other = take_all_room(&bench);
     bench.clear("red");
     assert_eq!(bench.step(), Done::Cleared);
     for _ in 0..3 {
@@ -692,6 +799,46 @@ fn others_make_room_for_a_table() {
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         assert_eq!(bench.shared().cleared(), ClearingNo(0));
     }
+    drop(other);
+    assert_eq!(bench.finish(), 1);
+}
+
+/// It is the turn of a table for which there is no room. Merging goes on all the same, and makes some.
+#[test]
+fn a_table_without_room_does_not_stop_merging() {
+    let mut bench = Bench::new(Settings {
+        growth: SLOT,
+        merging: Limits {
+            table: 8,
+            ..SMALL.merging
+        },
+        ..LARGE
+    });
+    bench.put("red", 0..100, 1000);
+    bench.put("blue", 0..100, 1000);
+    bench.save();
+    merge_all(&bench.store, true);
+    // The last tables have nothing else than this, so they can go without reading them.
+    let given = HashRange {
+        first: KeyHash(u64::MAX / 4 * 3),
+        last: KeyHash(u64::MAX),
+    };
+    hand_over(&mut bench.store, Handover::Give(given)).unwrap();
+    let hasher = bench.store.hasher().clone();
+    let is_given = |key: &Key| given.contains(hasher.hash(key));
+    bench.expected.retain(|key, _| !is_given(key));
+    bench.save();
+    let other = take_all_room(&bench);
+    bench.clear("red");
+    let count = bench.parts().len();
+    assert!(count > 5);
+    while bench.parts().len() == count {
+        // The next turn is always the one for reading a table.
+        *lock(&bench.shared().merging) = 2;
+        assert!(merge(&bench.store, false).unwrap());
+    }
+    // Now there is room for the others.
+    while bench.step() != Done::Nothing {}
     drop(other);
     assert_eq!(bench.finish(), 1);
 }

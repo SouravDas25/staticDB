@@ -105,11 +105,11 @@ async fn closing_ends_a_pass_and_opening_goes_on() {
             collection_of(key) >= 1
         })
     };
-    // All of it would take many seconds.
+    // One table alone would take more than two seconds.
     store
         .store
-        .clear_out(ClearingNo(1), slow(Duration::from_millis(5)));
-    wait_for("a few questions", || asked.load(Ordering::Relaxed) > 100).await;
+        .clear_out(ClearingNo(1), slow(Duration::from_millis(20)));
+    wait_for("a few questions", || asked.load(Ordering::Relaxed) > 5).await;
     let start = Instant::now();
     store.close().await;
     assert!(start.elapsed() < Duration::from_secs(1));
@@ -127,6 +127,37 @@ async fn closing_ends_a_pass_and_opening_goes_on() {
     let closed = store.close();
     drop(store);
     let _ = closed.unwrap().await;
+}
+
+/// After reading a table, the thread rests as long as that took. If somebody needs it, it goes on at
+/// once.
+#[tokio::test]
+async fn a_rest_ends_when_there_is_something_to_do() {
+    let disk = FakeDisk::new(1);
+    let store = start(&disk, SMALL).await.unwrap();
+    for number in 0..50 {
+        let key = format!("{{{number}}}1/x");
+        store.commit(set(&key, vec![1; 100])).await.unwrap();
+    }
+    store.compact().await.unwrap();
+    assert_eq!(store.shared.saved_objects(), 50);
+    let asked = Arc::new(AtomicU64::new(0));
+    let slow = {
+        let asked = Arc::clone(&asked);
+        move |_: &[u8]| {
+            thread::sleep(Duration::from_millis(40));
+            asked.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    };
+    store.store.clear_out(ClearingNo(1), Arc::new(slow));
+    wait_for("the last question", || asked.load(Ordering::Relaxed) == 50).await;
+    wait_for("the mark", || store.store.cleared() == ClearingNo(1)).await;
+    let start = Instant::now();
+    store.commit(set("{1}1/x", vec![2; 100])).await.unwrap();
+    store.compact().await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    store.close().await;
 }
 
 /// Which collection is in use. Whoever commits to it holds on to it until the commit has ended.

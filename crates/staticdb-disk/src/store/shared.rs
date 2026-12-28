@@ -861,13 +861,15 @@ impl Shared {
         let clear = |file: &mut PageFile| {
             self.clear_next(&layers.tables, &borders, everything.is_some(), file)
         };
-        // While there are always more tables to merge, these two would never have their turn.
-        let mut step = None;
-        if *steps == TURN_TO_CLEAR && clear(&mut files[0])? {
+        // While there are always more tables to merge, these two would never have their turn. If the
+        // first one fails, merging goes on. It may make the room that was missing.
+        if *steps == TURN_TO_CLEAR && matches!(clear(&mut files[0]), Ok(true)) {
             return Ok(Done::Step);
-        } else if *steps == TURN_TO_CLEAN {
-            step = compaction::step_for_dirty(&layers.tables, goal, &borders);
         }
+        // A full store has to make as much room as it can first.
+        let is_turn = *steps == TURN_TO_CLEAN && goal != Goal::FreeSpace;
+        let step = is_turn.then(|| compaction::step_for_dirty(&layers.tables, goal, &borders));
+        let step = step.flatten();
         let step = step.or_else(|| self.pick(&layers.tables, &borders, goal));
         let Some(step) = step else {
             if clear(&mut files[0])? {
