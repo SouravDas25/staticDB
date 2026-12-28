@@ -676,7 +676,16 @@ async fn nothing_moves_to_a_store_that_may_be_off_the_list() {
             let again = database.drain(1).await;
             assert_eq!(again.is_ok(), !is_stopped, "{again:?}");
         }
-        database.close().await;
+        // Nothing that has failed may keep a store open.
+        let all = [1, 2, 3].map(|store_no| Arc::downgrade(&database.shared(store_no)));
+        match step % 2 {
+            0 => database.close().await,
+            _ => drop(database),
+        }
+        wait_for("all threads have ended", || {
+            all.iter().all(|store| store.upgrade().is_none())
+        })
+        .await;
         // The newest list is right.
         let is_gone = disks[1..].iter().any(|disk| !is_listed(disk));
         let some = &disks[usize::from(is_gone)..];

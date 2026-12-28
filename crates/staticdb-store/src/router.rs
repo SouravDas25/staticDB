@@ -224,9 +224,12 @@ impl Router {
         to: usize,
         reply: Reply,
     ) {
-        let inner = Arc::clone(self);
+        // The stores can keep this for long if the move fails, and must not keep themselves open.
+        let router = Arc::downgrade(self);
         let then = move || {
-            inner.change_routing().table.give(partitions, to);
+            if let Some(router) = router.upgrade() {
+                router.change_routing().table.give(partitions, to);
+            }
         };
         self.start_joint(parts, reply, Box::new(then));
     }
