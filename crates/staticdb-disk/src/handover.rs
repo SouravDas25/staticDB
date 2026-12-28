@@ -78,6 +78,12 @@ pub struct CopyInfo {
 }
 
 impl Copied {
+    /// Everything that it has on the disk.
+    pub fn places(&self) -> impl Iterator<Item = &Place> {
+        let table = self.table.iter().map(|table| table.place());
+        table.chain(self.large.iter().map(|(.., place)| &**place))
+    }
+
     pub fn info(&self) -> CopyInfo {
         CopyInfo::new(self.table.as_deref(), &self.large)
     }

@@ -419,9 +419,9 @@ impl Shared {
         values.unwrap_or_else(PoisonError::into_inner).len()
     }
 
-    /// Whether this large value is in this store.
-    pub fn has(&self, large: &Place) -> bool {
-        self.pages.has(large)
+    /// Whether this place is on the disk of this store.
+    pub fn has(&self, place: &Place) -> bool {
+        self.pages.has(place)
     }
 
     /// Starts to write a large value. If its size is known, all of its space is taken now.
@@ -548,11 +548,8 @@ impl Shared {
         let values = self.large.read().unwrap();
         let sizes = tables.chain(values.iter().map(|value| value.size()));
         let copies = lock(&self.copies);
-        let copies = copies.values().flat_map(|copy| {
-            let large = copy.large.iter().map(|(.., place)| place.size());
-            large.chain(copy.table.as_ref().map(|table| table.place().size()))
-        });
-        let sizes = sizes.chain(copies);
+        let copies = copies.values().flat_map(|copy| copy.places());
+        let sizes = sizes.chain(copies.map(Place::size));
         slots_in_use(&self.pages) - sizes.map(slots_for).sum::<u64>()
     }
 

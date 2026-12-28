@@ -503,6 +503,11 @@ impl Store {
             if handover.is_joint() != matches!(waiting.ticket, Ticket::Part(_)) {
                 return Err(Error::Invalid("keys cannot move with this kind of commit"));
             }
+            if let Handover::Copied(copied) = handover
+                && !copied.places().all(|place| self.shared.has(place))
+            {
+                return Err(Error::Invalid("the copy is on the disk of another store"));
+            }
             return planned.hand_over(handover, next, self.shared.store_no);
         }
         let checked = match &waiting.ticket {

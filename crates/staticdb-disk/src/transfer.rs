@@ -31,6 +31,15 @@ type Copies = HashMap<(KeyId, OwnerId), (Unflushed, OwnerId)>;
 /// The objects that were copied: a table, unless there are none, and the large values.
 type Objects = (Option<Arc<Table>>, Vec<(KeyId, KeyHash, Arc<Place>)>);
 
+/// Which versions the copied objects have.
+#[derive(Clone, Copy)]
+enum Versions {
+    /// All of them get this one.
+    Same(CommitNo),
+    /// They keep their own ones, and none can be higher than this.
+    UpTo(CommitNo),
+}
+
 /// Copies keys from one store to another.
 pub struct Transfer {
     old: Arc<Shared>,
@@ -148,7 +157,7 @@ impl Transfer {
         // keys. The number only has to be one that its readers can see.
         let commit_no = self.new.last_commit();
         let ranges = [range].into_iter().collect();
-        let (table, large) = self.copy_objects(&ranges, Some(commit_no))?;
+        let (table, large) = self.copy_objects(&ranges, Versions::Same(commit_no))?;
         Ok(Taken {
             range,
             table,
@@ -163,7 +172,8 @@ impl Transfer {
         if moving.from != self.old.store_no() {
             return Err(Error::Invalid("another store has closed these partitions"));
         }
-        let (table, large) = self.copy_objects(&moving.ranges, None)?;
+        let versions = Versions::UpTo(moving.last_commit);
+        let (table, large) = self.copy_objects(&moving.ranges, versions)?;
         Ok(Copied {
             moving: moving.clone(),
             table,
@@ -171,21 +181,27 @@ impl Transfer {
         })
     }
 
-    /// Copies all objects in these ranges. They keep their versions, unless all of them get the
-    /// number of this commit.
-    fn copy_objects(
-        &mut self,
-        ranges: &Ranges,
-        as_commit: Option<CommitNo>,
-    ) -> Result<Objects, Error> {
+    /// Copies all objects in these ranges.
+    fn copy_objects(&mut self, ranges: &Ranges, versions: Versions) -> Result<Objects, Error> {
         let (old, new) = (Arc::clone(&self.old), Arc::clone(&self.new));
         let hasher = old.hasher();
-        // The versions of another store can be any numbers, and nobody knows the lowest one yet.
-        let lowest = as_commit.unwrap_or(CommitNo(0));
+        let lowest = match versions {
+            Versions::Same(commit_no) => commit_no,
+            // The lowest one in these ranges is only known at the end.
+            Versions::UpTo(_) => CommitNo(0),
+        };
         let mut builder = None;
         let mut large = Vec::new();
         let mut scan_file = old.open_file()?;
         let mut copy = |key: &HashedKey<'_>, commit_no: CommitNo, entry: &Entry<'_>| {
+            let commit_no = match versions {
+                Versions::Same(commit_no) => commit_no,
+                Versions::UpTo(last) if commit_no <= last => commit_no,
+                Versions::UpTo(_) => {
+                    let problem = "the partitions have changed since they were closed";
+                    return Err(Error::Invalid(problem));
+                }
+            };
             let builder = builder.get_or_insert_with(|| new.builder(lowest));
             let mut place = [0; _];
             let stored;
@@ -209,7 +225,7 @@ impl Transfer {
                 large.push((id, key.hash, copy.0));
                 entry = Entry::new(Some(&stored), &mut place);
             }
-            let result = builder.add(key, as_commit.unwrap_or(commit_no), entry);
+            let result = builder.add(key, commit_no, entry);
             result.map_err(|error| new.not_written(error))?;
             Ok(ControlFlow::Continue(()))
         };
