@@ -24,7 +24,9 @@ use crate::entries::{MAX_ENTRIES, MOST_ENTRY_HEAD};
 use crate::queue::{Queue, QueuePlace, Received};
 use crate::space::Fill;
 use crate::store;
-use crate::store::{Answer, Found, Shared, Ticket, Value, Waiting};
+use crate::store::{
+    Answer, Attempt, Checks, Found, LookUp, Looked, Shared, Ticket, Tried, Value, Waiting,
+};
 use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
@@ -266,6 +268,46 @@ impl Store {
         let _ = self.jobs.send(Job::Commit(waiting, place));
     }
 
+    /// Saves these changes if all of these checks hold when it is their turn. If not, nothing is
+    /// saved, and it gives [`Error::Changed`]. By then, whoever reads the objects again finds the
+    /// newer versions. Large values have to be on the disk already, see [`Store::prepare`].
+    ///
+    /// It gives the version that every changed object has now.
+    pub async fn save_if(&self, mut changes: Changes, checks: Checks) -> Result<Version, Error> {
+        let checks = Arc::new(checks);
+        loop {
+            let looked = self.look_up(&checks).await?;
+            if looked.has_changed() {
+                // The writer could only say the same.
+                return Err(Error::Changed);
+            }
+            let place = self.place().await?;
+            let (reply, result) = oneshot::channel();
+            let attempt = Box::new(Attempt { looked, reply });
+            self.send(changes, Ticket::Checked(attempt), Some(place));
+            let stopped = |_| {
+                let error = io::Error::other("the writer thread stopped");
+                Error::ResultUnknown(Arc::new(error))
+            };
+            match result.await.map_err(stopped)?? {
+                Tried::Saved(version) => return Ok(version),
+                Tried::LookAgain(back) => changes = back,
+            }
+        }
+    }
+
+    /// Looks up which versions the keys of these checks have now.
+    async fn look_up(&self, checks: &Arc<Checks>) -> Result<Looked, Error> {
+        let unfinished = match self.shared.look_up(checks)? {
+            LookUp::Known(looked) => return Ok(looked),
+            LookUp::OnDisk(unfinished) => unfinished,
+        };
+        // It is only closed together with the store.
+        let _permit = self.reads.acquire().await;
+        self.on_disk(move |shared, file| shared.finish_look_up(unfinished, file))
+            .await
+    }
+
     /// Notes that something did not fit, and looks for room.
     pub fn was_refused(&self) {
         self.counters.refused.fetch_add(1, Ordering::Relaxed);
@@ -305,7 +347,8 @@ impl Store {
         Ok(found.without_version())
     }
 
-    /// The same, and which version of the object it is.
+    /// The same, and which version of the object it is. A save can be based on that, see
+    /// [`Store::save_if`].
     pub async fn get_with_version(&self, key: &[u8]) -> Result<Found<(Object, Version)>, Error> {
         let (value, version) = match self.find(key).await? {
             Found::Elsewhere => return Ok(Found::Elsewhere),

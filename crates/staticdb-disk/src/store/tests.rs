@@ -2,6 +2,7 @@
 //! print a seed or step that repeats a failure exactly.
 
 mod cached;
+mod checks;
 mod versions;
 
 use super::commits::*;
@@ -25,6 +26,9 @@ use staticdb_joint::{Joint, JointHead, JointNo};
 use staticdb_types::{
     CommitNo, DataType, Error, HashRange, Key, KeyHash, MAX_KEY, Object, Ranges, Version,
 };
+
+use checks::{Caller, Told, look_up, send};
+use tokio::sync::oneshot;
 
 use crate::entries::write_commits;
 use crate::table::TableInfo;
@@ -62,21 +66,33 @@ fn merge_all(store: &Store, everything: bool) {
 /// if it has to.
 fn commit(store: &mut Store, group: &[Changes]) -> Result<CommitNo, Error> {
     let mut group = group.to_vec();
-    let mut file = store.shared().open_file()?;
     for changes in &mut group {
-        let written = store.shared().write_large(changes, &mut file)?;
-        if !written.is_empty() {
-            let flushed = store.shared().flush()?;
-            for (key, value) in written {
-                changes.set_large(&key, value.after(&flushed))?;
-            }
+        prepare(store, changes)?;
+    }
+    save_table_if_full(store)?;
+    store.commit(&group)
+}
+
+/// Writes the large values of a commit.
+fn prepare(store: &Store, changes: &mut Changes) -> Result<(), Error> {
+    let mut file = store.shared().open_file()?;
+    let written = store.shared().write_large(changes, &mut file)?;
+    if !written.is_empty() {
+        let flushed = store.shared().flush()?;
+        for (key, value) in written {
+            changes.set_large(&key, value.after(&flushed))?;
         }
     }
+    Ok(())
+}
+
+/// Makes room for the next commit.
+fn save_table_if_full(store: &Store) -> Result<(), Error> {
     if store.must_wait() && !store.shared().is_stopped() {
         let result = store.shared().save_full_table();
         result.map_err(|error| Error::NotSaved(Arc::new(error)))?;
     }
-    store.commit(&group)
+    Ok(())
 }
 
 /// How many sorted tables there are.
@@ -214,11 +230,98 @@ fn here(found: Found) -> Option<Value> {
     }
 }
 
+/// The versions that some keys have to have.
+type Wanted = Vec<(Key, Option<Version>)>;
+
+fn version_in(objects: &Versioned, key: &[u8]) -> Option<Version> {
+    objects.get(key).map(|(_, version)| *version)
+}
+
+/// A few random checks. Most of them hold if the store has these objects.
+fn random_checks(random: &mut Random, objects: &Versioned, last: CommitNo) -> Wanted {
+    let mut wanted = Wanted::new();
+    for _ in 0..=random.below(3) {
+        let key = random_key(random.below(RANDOM_KEYS));
+        let version = match random.below(20) {
+            0 => None,
+            1 => Some(Version(last)),
+            2 => Some(Version(CommitNo(random.below(100) as u64))),
+            _ => version_in(objects, &key),
+        };
+        wanted.push((key, version));
+    }
+    wanted
+}
+
+/// A commit, with what it was looked up for and the last commit at that time, if it has checks.
+type Checked = (Changes, Option<(Wanted, CommitNo)>);
+
+/// Checks that everybody was told the right thing about a group, and gives what the store has if
+/// everything is saved that may be. `last` is the last commit before it.
+fn judge(
+    before: &Versioned,
+    mut last: CommitNo,
+    group: &[Checked],
+    told: &[Told],
+    last_sorted: CommitNo,
+) -> Versioned {
+    let mut now = before.clone();
+    for ((changes, checks), told) in group.iter().zip(told) {
+        let wanted = checks.iter().flat_map(|(wanted, _)| wanted);
+        let holds = wanted.fold(true, |holds, (key, version)| {
+            holds && version_in(&now, key) == *version
+        });
+        match told {
+            Told::Saved(_) | Told::Unknown => {
+                assert!(holds, "it was based on something else");
+                last.0 += 1;
+                now = versions_after(&now, std::slice::from_ref(changes), last);
+                if let Told::Saved(version) = told {
+                    assert_eq!(*version, checks.as_ref().map(|_| Version(last)));
+                }
+            }
+            Told::Changed => assert!(!holds, "nothing had changed"),
+            Told::LookAgain => {
+                let (_, since) = checks.as_ref().expect("it has checks");
+                assert!(*since < last_sorted, "the writer could have known");
+            }
+            Told::NotSaved | Told::Unavailable => {}
+            Told::Full | Told::Invalid => panic!("nothing is wrong with it"),
+        }
+    }
+    let count = |wanted: fn(&Told) -> bool| told.iter().filter(|told| wanted(told)).count();
+    let is_saved = count(|told| matches!(told, Told::Saved(_) | Told::Changed)) > 0;
+    let is_unknown = count(|told| matches!(told, Told::Unknown)) > 0;
+    let is_missing = count(|told| matches!(told, Told::NotSaved)) > 0;
+    let outcomes = [is_saved, is_unknown, is_missing];
+    assert!(outcomes.iter().filter(|is_it| **is_it).count() <= 1);
+    now
+}
+
+/// The same as [`commit`], but those with a lookup are only saved if their checks hold. It fails
+/// if the writer never got them.
+fn commit_checked(
+    store: &mut Store,
+    group: Vec<(Changes, Option<Looked>)>,
+) -> Result<Vec<Told>, Error> {
+    let (mut commits, mut callers) = (Vec::new(), Vec::new());
+    for (mut changes, looked) in group {
+        prepare(store, &mut changes)?;
+        let (waiting, caller) = send(changes, looked);
+        commits.push(waiting);
+        callers.push(caller);
+    }
+    save_table_if_full(store)?;
+    store.save(commits);
+    let told = callers.iter_mut().map(Caller::told);
+    Ok(told.map(|told| told.expect("it is answered")).collect())
+}
+
 /// One store that lives through many faults, crashes and restarts.
 ///
 /// `possible` holds every state that the store may be in. It has more than one only
 /// while the result of a commit is unknown.
-fn live(seed: u64) -> [u64; 8] {
+fn live(seed: u64) -> [u64; 11] {
     let mut random = Random(seed);
     let mut disk = FakeDisk::new(seed);
     let settings = with_cache(SMALL, seed);
@@ -226,6 +329,7 @@ fn live(seed: u64) -> [u64; 8] {
     let [mut saved, mut not_saved, mut unknown, mut failed_opens] = [0; 4];
     let [mut saved_tables, mut failed_tables] = [0; 2];
     let [mut merges, mut failed_merges] = [0; 2];
+    let [mut held, mut changed, mut looked_again] = [0; 3];
     for _ in 0..12 {
         let step = 1 + random.below(40) as u64;
         disk.plan(match random.below(8) {
@@ -247,6 +351,8 @@ fn live(seed: u64) -> [u64; 8] {
                 let mut reading: Vec<(Arc<Place>, Vec<u8>)> = Vec::new();
                 // Reads that take long, with every value that their key had since they began.
                 let mut slow: Vec<(Search, Vec<Seen>)> = Vec::new();
+                // What was looked up for commits that come later.
+                let mut early: Vec<(Looked, Wanted, CommitNo)> = Vec::new();
                 for _ in 0..random.below(20) {
                     if random.chance(15) {
                         let size = random.chance(50).then(|| 1 + random.below(200_000) as u64);
@@ -305,25 +411,60 @@ fn live(seed: u64) -> [u64; 8] {
                         }
                         assert_eq!(versioned_objects(&store), now);
                     }
-                    let group: Vec<_> = (0..=random.below(3))
-                        .map(|_| random_changes(&mut random))
-                        .collect();
-                    let first = CommitNo(store.last_saved().0 + 1);
-                    let next = versions_after(&now, &group, first);
-                    match commit(&mut store, &group) {
-                        Ok(_) => {
-                            now = next;
-                            possible = vec![now.clone()];
-                            for (search, values) in &mut slow {
-                                values.push(now.get(&search.key).cloned());
+                    let last = store.last_saved();
+                    if random.chance(30) {
+                        let wanted = random_checks(&mut random, &now, last);
+                        early.push((look_up(&store, &wanted), wanted, last));
+                    }
+                    // Checks can also be about the commits before them in the same group.
+                    let (mut then, mut number) = (now.clone(), last);
+                    let mut group: Vec<Checked> = Vec::new();
+                    let mut commits = Vec::new();
+                    for _ in 0..=random.below(3) {
+                        let changes = random_changes(&mut random);
+                        let checks = if random.chance(50) {
+                            None
+                        } else if !early.is_empty() && random.chance(40) {
+                            Some(early.swap_remove(random.below(early.len())))
+                        } else {
+                            let wanted = random_checks(&mut random, &then, number);
+                            Some((look_up(&store, &wanted), wanted, last))
+                        };
+                        number.0 += 1;
+                        then = versions_after(&then, std::slice::from_ref(&changes), number);
+                        let (looked, checks) = match checks {
+                            Some((looked, wanted, since)) => (Some(looked), Some((wanted, since))),
+                            None => (None, None),
+                        };
+                        group.push((changes.clone(), checks));
+                        commits.push((changes, looked));
+                    }
+                    match commit_checked(&mut store, commits) {
+                        Ok(told) => {
+                            let last_sorted = store.shared().listed_now().1.last_commit;
+                            let next = judge(&now, last, &group, &told, last_sorted);
+                            if told.contains(&Told::Unknown) {
+                                possible.push(next);
+                                unknown += 1;
+                            } else if told.contains(&Told::NotSaved) {
+                                not_saved += 1;
+                            } else if told.contains(&Told::Unavailable) {
+                                assert!(store.is_stopped());
+                            } else if told.iter().any(|told| matches!(told, Told::Saved(_))) {
+                                now = next;
+                                possible = vec![now.clone()];
+                                for (search, values) in &mut slow {
+                                    values.push(now.get(&search.key).cloned());
+                                }
+                                saved += 1;
                             }
-                            saved += 1;
+                            for told in told {
+                                held += u64::from(matches!(told, Told::Saved(Some(_))));
+                                changed += u64::from(told == Told::Changed);
+                                looked_again += u64::from(told == Told::LookAgain);
+                            }
                         }
                         Err(Error::NotSaved(_)) => not_saved += 1,
-                        Err(Error::ResultUnknown(_)) => {
-                            possible.push(next);
-                            unknown += 1;
-                        }
                         Err(Error::Unavailable) => assert!(store.is_stopped()),
                         Err(error) => panic!("{error}"),
                     }
@@ -358,6 +499,9 @@ fn live(seed: u64) -> [u64; 8] {
         failed_tables,
         merges,
         failed_merges,
+        held,
+        changed,
+        looked_again,
     ]
 }
 
@@ -369,24 +513,25 @@ fn random_lives() {
             .map(|thread| scope.spawn(move || live_all((thread..3000).step_by(THREADS as usize))))
             .collect();
         let counts = threads.into_iter().map(|thread| thread.join().unwrap());
-        counts.fold([0; 8], add)
+        counts.fold([0; 11], add)
     });
     println!(
-        "commits saved, not saved, unknown, failed opens, tables saved, failed, merges, failed: {totals:?}"
+        "commits saved, not saved, unknown, failed opens, tables saved, failed, merges, failed, \
+         checks held, failed, looked up again: {totals:?}"
     );
     assert!(totals.iter().all(|&total| total > 500), "{totals:?}");
 }
 
-fn live_all(seeds: impl Iterator<Item = u64>) -> [u64; 8] {
+fn live_all(seeds: impl Iterator<Item = u64>) -> [u64; 11] {
     seeds
         .map(|seed| {
             let result = std::panic::catch_unwind(|| live(seed));
             result.unwrap_or_else(|_| panic!("seed {seed} failed, see above"))
         })
-        .fold([0; 8], add)
+        .fold([0; 11], add)
 }
 
-fn add(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+fn add(a: [u64; 11], b: [u64; 11]) -> [u64; 11] {
     std::array::from_fn(|i| a[i] + b[i])
 }
 
@@ -1231,11 +1376,18 @@ fn check_layers_and_commits(settings: Settings) {
 
 /// Hands a range over, as the only store that has a part in it.
 fn hand_over(store: &mut Store, handover: Handover) -> Result<(), Error> {
-    if store.must_wait() && !store.shared().is_stopped() {
-        let result = store.shared().save_full_table();
-        result.map_err(|error| Error::NotSaved(Arc::new(error)))?;
-    }
-    let (reply, mut result) = tokio::sync::oneshot::channel();
+    save_table_if_full(store)?;
+    let (part, mut result) = handing_over(store, handover)?;
+    store.save(vec![part]);
+    result.try_recv().expect("there is no other store")
+}
+
+/// The commit that does it, and its answer.
+fn handing_over(
+    store: &Store,
+    handover: Handover,
+) -> Result<(Waiting, oneshot::Receiver<Result<(), Error>>), Error> {
+    let (reply, result) = oneshot::channel();
     let head = JointHead {
         number: JointNo {
             opening: 0,
@@ -1244,12 +1396,8 @@ fn hand_over(store: &mut Store, handover: Handover) -> Result<(), Error> {
         stores: [store.shared().store_no()].into(),
     };
     let mut parts = Joint::start(head, vec![Arc::new(|| {})], reply, None);
-    store.save(vec![Waiting {
-        changes: Changes::handing_over(handover)?,
-        ticket: Ticket::Part(parts.remove(0)),
-        refused: None,
-    }]);
-    result.try_recv().expect("there is no other store")
+    let ticket = Ticket::Part(parts.remove(0));
+    Ok((waiting(Changes::handing_over(handover)?, ticket), result))
 }
 
 /// Takes a range from another store, with all of these objects.

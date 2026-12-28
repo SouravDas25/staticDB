@@ -164,7 +164,7 @@ fn the_cache_changes_before_a_memory_table_goes() {
 }
 
 /// Two keys of this half of all keys, and one of the other half.
-fn keys_inside_and_outside(store: &Store) -> [String; 3] {
+pub(super) fn keys_inside_and_outside(store: &Store) -> [String; 3] {
     let is_inside = |key: &String| HALF.contains(store.shared().hasher.hash(key.as_bytes()));
     let keys = || (0..).map(|number| format!("key{number}"));
     let mut inside = keys().filter(is_inside);

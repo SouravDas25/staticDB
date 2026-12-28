@@ -250,11 +250,8 @@ impl Shared {
         if !layers.territory.own.contains(key.hash) {
             return Ok(Answer::Known(Found::Elsewhere));
         }
-        let full = layers.full.iter().rev().map(|full| &full.recent);
-        for recent in std::iter::once(&layers.recent).chain(full) {
-            if let Some(stored) = recent.memory.get(key.hash, key.key, view.limit) {
-                return Ok(Answer::Known(Found::Here(stored)));
-            }
+        if let Some(stored) = layers.in_memory(key.hash, key.key, view.limit) {
+            return Ok(Answer::Known(Found::Here(stored)));
         }
         if let Some(found) = self.cache.get(&key, view.limit) {
             return Ok(Answer::Known(Found::Here(Some(found))));
