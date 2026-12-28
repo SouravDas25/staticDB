@@ -2,8 +2,9 @@
 
 Status: steps 1 to 5 are done: setup, the WAL with memory tables, sorted tables on disk, merging
 them, and large values with a space limit. The code of step 6, several SSDs, is done too, but some of
-its tests were put off. See [Still to test](#still-to-test). It will be made simpler before anything
-else is built on it: see [Planned: collections and partition keys](#planned-collections-and-partition-keys).
+its tests were put off. See [Still to test](#still-to-test). It is being made simpler before anything
+else is built on it. Collections and partition keys are there already: see
+[Planned: collections and partition keys](#planned-collections-and-partition-keys).
 Everything else here is proposed. Written 2026-12-26, last changed 2026-12-28.
 
 ## Goal
@@ -15,16 +16,15 @@ query language, and it still works on one machine as a library, from a shell and
 
 Six promises:
 
-- **Safe commits.** A commit is saved completely or not at all, also if its keys are on several
-  SSDs. After a crash, no confirmed commit is missing.
-- **No fixed size.** Data is split into shards. A shard that grows too big is split
-  again, and shards can move to new SSDs and machines.
+- **Safe commits.** A commit is saved completely or not at all. After a crash, no confirmed commit is
+  missing.
+- **No fixed size.** Data is split into partitions, which can move to new SSDs and machines.
 - **Streaming.** Values are read and written in small pieces, so a value never has to
   fit in memory.
 - **Bounded space.** Each SSD gets a size limit that is never passed. Freed space is
   reused before any more is taken.
-- **Contained failures.** A dead SSD affects only the shards on it. Once
-  replication exists, those shards are rebuilt from copies on other machines.
+- **Contained failures.** A dead SSD affects only the partitions on it. Once
+  replication exists, they are rebuilt from copies on other machines.
 - **Correct before available.** If something is missing or in doubt, the answer is an error, never
   a wrong, old or incomplete value.
 
@@ -43,8 +43,11 @@ Not in the first version:
 |---|---|
 | Machine | One running StaticDB process with one or more SSDs |
 | Store | One data folder on one SSD, with its own engine and WAL |
-| Shard | A range of key hashes. It lives entirely in one store |
-| Joint commit | A commit with keys in several stores. Each store saves its part |
+| Collection | A named set of objects, like a table. Every object is in exactly one |
+| Partition key | The part of an address that decides on which SSD an object is |
+| Partition | All objects whose partition keys have hashes with the same first 16 bits. There are 65,536. Each is in one store as a whole |
+| Shard | Some partitions that stay together. This only matters with several machines |
+| Joint commit | What two stores save together when partitions move. Each store saves its part |
 | Copy | The same shard held by another machine, for safety |
 | WAL | Write-ahead log: every change is written here first |
 | Page file | One file per store that holds all of its data |
@@ -55,28 +58,28 @@ Not in the first version:
 | Large value | A value over 256 KiB, stored in its own slots |
 | Data type | What a value is. Every value has one: `block` for plain bytes, or a label such as `application/json` or `image/png` |
 | Memory table | The newest changes, sorted in memory. When it is full, it is saved as a sorted table |
-| Manifest | The list of a store's sorted tables, shards and slots in use |
+| Manifest | The list of a store's sorted tables, partitions and slots in use |
 
 ## Overview
 
 ```
 Machine
-├── Store 1 on SSD 1: engine + WAL → its shards
-├── Store 2 on SSD 2: engine + WAL → its shards
-└── Store 3 on SSD 3: engine + WAL → its shards
+├── Store 1 on SSD 1: engine + WAL → its partitions
+├── Store 2 on SSD 2: engine + WAL → its partitions
+└── Store 3 on SSD 3: engine + WAL → its partitions
 ```
 
 | Decision | Reason | Cost |
 |---|---|---|
 | Values are plain bytes | Any data can be stored, and nothing has to be parsed or checked | The database cannot return part of a value by name, or notice bad JSON |
-| Whole shards on one SSD | SSDs work in parallel, and one failure stays contained | One shard is never faster than one SSD |
-| One engine and WAL per SSD, shared by its shards | One flush can save commits from many shards | Moving a shard means copying a range of keys, not a folder |
+| Whole partitions on one SSD | SSDs work in parallel, and one failure stays contained | One partition is never faster than one SSD |
+| One engine and WAL per SSD, shared by its partitions | One flush can save commits to many partitions | Moving a partition means copying a range of keys, not a folder |
 | LSM engine: WAL, then memory, then sorted tables | Keys do not have to fit in memory, and writes are sequential | Data is rewritten in the background, and a read may check several tables |
 | All data in one page file of 64 KiB slots | Any free slot fits any data, so space is always reusable and one size limit covers everything | We track free slots ourselves, and a mistake there would corrupt data |
 | 4 KiB blocks | A small object costs one 4 KiB read. With 16 or more reads at once, the test machine did about twice as many per second as with 16 KiB blocks, for slightly less CPU per read | Slightly more space than 16 KiB blocks, about 0.5%, and later compression would save less |
 | Large values in their own slots | They can be streamed, and compaction does not rewrite them | Up to one slot is partly empty per value |
-| Shards are ranges of a key's hash | Keys spread evenly, and a shard can be split without rewriting data | Listing keys has to ask every shard |
-| A commit over several SSDs is all or nothing | No half-saved commits, ever | It is as slow as the slowest SSD in it |
+| Partitions are ranges of the partition key's hash | Partition keys spread evenly, and what is in a partition is together in every table | Listing keys has to ask every SSD |
+| A commit has one partition key | It is always on one SSD, takes one flush there, and is never half saved | Changing two partition keys takes two commits |
 | Tokio for waiting, ordinary threads for disk work | Thousands of requests can wait without a thread each, and a slow SSD does not hold up the others | A read from disk has to pass between threads |
 
 CockroachDB also gives each store its own LSM engine and never puts two copies of
@@ -85,7 +88,7 @@ the same data on one machine
 
 ## Planned: collections and partition keys
 
-Decided on 2026-12-27. The first seven steps are built, the rest is not, see
+Decided on 2026-12-27. The first eight steps are built, the rest is not, see
 [Order of work](#order-of-work). The goal is the simplest logic that is still safe, with
 little CPU and memory. Where this section says something else than the ones below it, this one is the plan
 and the others describe the code as it is now.
@@ -103,12 +106,13 @@ object has an address of three parts:
   key itself decides on which SSD the object is.
 - Reading needs the partition key too. A key is only unique within its partition key.
 - Everything under one partition key has to fit on one SSD. A user ID works well, a country does not.
-- The same partition key means the same SSD, in all collections.
+- The same partition key means the same SSD, in all collections. In a collection without one, the key
+  counts as its own partition key.
 
 **One commit, one partition key.** A commit can change many objects in many collections, but all of
 them have the same partition key. It is therefore always on one SSD and takes one flush there. All or
-nothing across SSDs, as it is built now, is given up for this. A program that changes two partition
-keys makes two commits, and after a crash it can find only the first one.
+nothing across SSDs was given up for this. A program that changes two partition keys makes two
+commits, and after a crash it can find only the first one.
 
 ### Layers
 
@@ -179,7 +183,7 @@ instead.
 | `staticdb-bitmap` | The map of free slots. Finds, takes and frees numbers, and knows nothing about files. Only Pages uses it |
 | `staticdb-types` | Keys, objects and errors |
 
-All of them exist. `staticdb-joint` goes away with joint commits.
+All of them exist. `staticdb-joint` goes away with the joint commits, which only the mover still uses.
 
 The WAL and the manifest stay modules of the disk. Only the disk uses them, and they describe its own
 tables.
@@ -189,41 +193,52 @@ tables.
 This takes two steps, and each has a trait of its own, so that other strategies can be added:
 
 ```rust
-/// Which partition a key is in. It has to give the same answer every time.
+/// Which partition a partition key is in. It has to give the same answer for ever.
 trait Partitioner {
+    fn name(&self) -> &'static str;
     fn partition(&self, partition_key: &[u8]) -> Partition;
 }
 
-/// Which disk gets a partition. It is asked when partitions are given out or moved.
+/// Which disk gets a partition. It is asked when a new database gives out all of them, and when one
+/// has to move.
 trait Placement {
-    fn place(&self, partition: Partition, disks: &[DiskStatus]) -> DiskId;
+    /// Gives a place in this list, or `None` if none of them has room.
+    fn place(&self, partition: Partition, stores: &[Taker]) -> Option<usize>;
 }
+
+/// A disk that can get partitions: its number, and how much more it should get.
+struct Taker { number: u32, room: f64 }
 ```
 
 | Trait | First version | Possible later |
 |---|---|---|
 | `Partitioner` | Hash: the first 16 bits of SipHash with the database's secret | Ranges of keys |
-| `Placement` | By room: each disk gets as many partitions as fit its share of all limits | Round robin, rendezvous hashing |
+| `Placement` | By room: each disk gets partitions until it has its share of all limits, one disk after the other. So neighbours stay together | Round robin, rendezvous hashing |
 
 **The partition** is a number from 0 to 65,535. It has to be calculated the same way for ever, because
 otherwise a key could not be found again. The strategy is therefore chosen when the database is
-created, and its name is saved in the `STORE` file. The number of partitions can be raised later by
-splitting each one into equal parts.
+created, and its name is saved in the `STORE` file. A database with a name that this version does not
+know is not opened. The number of partitions can be raised later by splitting each one into equal
+parts.
 
-**The disk** of each partition is in a table in memory, which takes 128 KB. Reads and commits only look
-there and never ask the strategy. So this strategy can be changed at any time, and even one that does
-not give the same answer twice is safe, such as round robin. It could not be used for keys: nobody
-would know later where a key went.
+**The disk** of each partition is in a table in memory: 2 bytes for each, 128 KB in all. Reads and
+commits only look there and never ask the strategy. So this strategy can be changed at any time, and
+even one that does not give the same answer twice is safe, such as round robin. A test does that. It
+could not be used for keys: nobody would know later where a key went.
+
+**Neighbours should stay together.** A disk writes down every range of partitions that it has, and lone
+partitions move slowly. Round robin works, but then each disk lists thousands of ranges.
 
 Finding the disk costs one hash and one lookup.
 
 Each disk writes down only which partitions it has. The store puts the table together when the
-database opens. Every partition has to be on exactly one disk.
+database opens. Every partition has to be on exactly one disk, as a whole. Anything else is damage,
+and the database does not open.
 
 ### Moving a partition
 
 From disk A to disk B, with one moment that decides. The disks can do this already. The store uses it
-from step 9 on, and until then it moves ranges as described under [Several SSDs](#several-ssds).
+from step 9 on, and until then it moves partitions as described under [Several SSDs](#several-ssds).
 
 Some partitions move together, as one move with a number that is never used twice. Each disk only
 does its own part, and saves it as a note in its WAL, in the order of its commits. Whoever moves the
@@ -340,6 +355,9 @@ noticed at once. A program can ask to open without that SSD:
 - Everything in the partitions on it gives the error `Unavailable`, never "not found", because the data
   may still be there. All other partitions work as usual.
 - Until it is back, nothing moves, and no collection is created or deleted.
+- A collection that is only on some of the lists that are there can be used all the same. The missing
+  SSD may not know it yet. That is safe, because nobody else can get its number or its name before
+  that SSD is back and has been told.
 
 ### Memory
 
@@ -403,7 +421,7 @@ If two programs read an object, change it and save it, the second save would rep
 without anyone noticing. So a save can say which version of the object it is based on:
 
 ```rust
-let (order, version) = orders.get_with_version("user1", "order-17").await?;
+let (order, version) = orders.get_with_version(("user1", "order-17")).await?;
 // ... change the order ...
 orders.replace(&order, version).await?;   // error `Changed` if somebody saved it since
 ```
@@ -465,11 +483,11 @@ change the same object, only one of them is saved with each flush, which is abou
 
 ### What a disk saves
 
-Its files stay as they are: WAL, manifest, and `pages.dat` with its sorted tables and slots. Objects stay
+Its files are the WAL, the manifest, and `pages.dat` with its sorted tables and slots. Objects are
 sorted by hash. With the first `Partitioner`, the partition is the first 16 bits of that hash, so the
-data of each partition is next to each other in every table already. The disk is told the partition
-with each request and does not know how it was chosen. Only another `Partitioner` would need tables
-that are sorted by partition first and note where each one starts.
+data of each partition is next to each other in every table already. Both hash the same bytes, and a
+test makes sure of it. Only another `Partitioner` would need tables that are sorted by partition first
+and note where each one starts.
 
 The store puts the three parts of an address into one key:
 
@@ -484,10 +502,63 @@ For the disk, that is just bytes. It only knows that the first field is hashed, 
 hash. Because the hash can be calculated again, it is not saved. Collections have numbers so that
 their names are not repeated in every key.
 
-**The list of collections** is on every SSD, in a file of its own called `COLLECTIONS`. Each change is
-added to its end, so that creating one collection does not write 100,000 others again. A new collection
-can be used once it is on every SSD. When the database opens, it puts the lists of all SSDs together: a
-collection that is on one of them exists, unless one of them says that it was deleted.
+**No two addresses give the same key,** because each part can be read back: the length says where the
+first field ends, the number always has 4 bytes, and the key is what is left. If nothing is left, there
+is no partition key, because a key is never empty. So `("a", "bc")` and `("ab", "c")` are different
+objects, and so is the same address in two collections.
+
+**The disk finds a hash for any bytes,** also for those from a damaged file: if the length is 0 or does
+not fit, the whole key is hashed.
+
+### Creating a collection
+
+The list of collections is on every SSD, in a file of its own called `COLLECTIONS`. Each change is
+added to its end, so that creating one collection does not write 100,000 others again. In memory, they
+are sorted by name, so finding one never needs an SSD.
+
+```rust
+let orders = db.create_collection("orders", Keys::WithPartition).await?;
+```
+
+- **It can be used once it is on every SSD,** with a flush on each, one SSD after the other. So whichever
+  SSD is lost or left out later, the others know its number.
+- **When the database opens,** the lists of all SSDs are put together. What is on one of them exists, and
+  the others get it before anything else is added. The same number with two meanings, or one name with
+  two numbers, is damage. So is an SSD without a list.
+- **No number is used twice.** The next one is one higher than the highest that was ever seen.
+- **An SSD that is added** gets the whole list before the first `STORE` file says that it belongs to the
+  database. If that is interrupted, it starts over.
+- **One at a time,** on a thread of its own. If the caller stops waiting, it is finished all the same, and
+  closing the database waits for it.
+- **It is not possible** while an SSD is missing, or while a disk has stopped after a failed flush.
+
+| What happens | Answer | After that |
+|---|---|---|
+| Writing to the first SSD fails | `NotSaved` | Nothing has changed |
+| Writing to a later one fails | `ResultUnknown` | It is on some SSDs, so it keeps its number. Whoever creates something next, the same one or another, first finishes this one |
+| A flush fails | `ResultUnknown` | Nothing can be created until the next opening, because nobody knows what the list on that SSD says |
+| Power cut or crash | None | If it is on one SSD, the next opening finishes it. If not, it does not exist |
+
+Creating the same one again always gives the same number. With another kind of keys, it is an error.
+
+**A list that is damaged at its very end** looks as if a crash had cut off an entry. With several SSDs, the
+others still have it. With only one, that collection is gone, as the last commit is in a damaged WAL.
+Then the next number is left out, so that its old objects can never turn up in a new collection. The
+bytes that were ignored are counted in `recovery`.
+
+On the test machine, with one SSD:
+
+| What | Time |
+|---|---|
+| Creating a collection, with one folder | 2.1 ms |
+| The same with two folders | 4.1 ms |
+| Opening a database with 100,000 collections and nothing else | 0.09 s, and 14 MB of memory |
+| The same with two folders | 0.2 s |
+| Finding one of them by its name | 0.17 µs |
+
+Addresses make reads from memory a little slower than before there were collections, because a key is put
+together and hashed for each one: 1.73 instead of 1.85 million per second with one caller, and about 6
+instead of 7 million with 256. Commits and reads that need the SSD are as fast as before.
 
 ### Deleting a collection
 
@@ -663,7 +734,7 @@ struct Order {
 
 let orders = db.collection::<Order>("orders").await?;
 orders.put(&order).await?;
-let order: Option<Order> = orders.get("user1", "order-17").await?;
+let order: Option<Order> = orders.get(("user1", "order-17")).await?;
 ```
 
 The API turns it into MessagePack, with the names of the fields. Other languages can read that, and
@@ -672,9 +743,10 @@ away. Photos and other files get collections of plain bytes, which are streamed 
 
 ### What goes away
 
-- Joint commits, with `Ticket` and the crate `staticdb-joint`.
-- Shards as ranges of any size, `Give` and `Take`, and the answer that a key is elsewhere.
-- Key groups with `{braces}`. The partition key does the same in the open.
+- **Gone.** Commits over several SSDs, ranges of any size, and key groups with `{braces}`. The partition
+  key does the same in the open.
+- Joint commits, with `Ticket` and the crate `staticdb-joint`. Only the mover still uses them.
+- `Give` and `Take`, and the answer that a key is elsewhere.
 - Data types, once structs are there.
 
 Each step that changes the files gives them a new format version, and older stores cannot be opened.
@@ -705,11 +777,10 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
 
 **The store and the API**
 
-8. Collections and addresses of three parts, the table of partitions instead of ranges, and one partition
-   key for each commit. A partition is a range of hashes, so the mover of today can go on moving whole
-   partitions until step 9.
-9. The new way of moving, with the calls from step 7. Then joint commits, `Give`, `Take` and ranges of any
-   size are removed.
+8. **Done.** Collections and addresses of three parts, the table of partitions instead of ranges, and one
+   partition key for each commit. The mover moves whole partitions, still with a joint commit. Files have
+   format version 6.
+9. The new way of moving, with the calls from step 7. Then joint commits, `Give` and `Take` are removed.
 10. Deleting a collection.
 11. Structs.
 
@@ -722,31 +793,33 @@ Queries come later. A query over a whole collection can then ask all SSDs at the
 A review on 2026-12-27 left these to be decided:
 
 - **Very large partition keys.** Moving 50 GB of small objects stops their writes for about a minute, and
-  their index takes about 1 GB, because it has a whole key for each block. `DiskStatus` has to say how
-  large each partition is.
+  their index takes about 1 GB, because it has a whole key for each block. Nobody knows how large a
+  partition is before it moves. One that is larger than the difference between two SSDs could even move
+  back and forth.
 - **One limit for all memory.** The limits are for each disk today. `get` also reads a large value whole,
   the queue of commits is limited by number and not by size, and each large value takes about 150
   bytes of memory.
 
-## Shards
+## Partitions
 
-**Which shard a key belongs to.** Each key is hashed to a 64-bit number, and each
-shard is a range of those numbers. The hash is SipHash-2-4 with a random secret
-made when the database is created, so nobody can craft keys that all land on one
-shard. The hash can never change for an existing database.
+**Which partition an object is in.** Its partition key is hashed to a 64-bit number, and the first 16 bits
+of it are the partition. So there are 65,536, and each is a range of hashes. The hash is SipHash-2-4 with
+a random secret made when the database is created, so nobody can craft keys that all land in one
+partition. The hash can never change for an existing database.
 
-**Key groups.** If a key contains `{name}`, only what is inside the first pair of
-braces is hashed. `{user1}profile` and `{user1}orders` therefore always share a
-shard. If the braces are empty or never closed, the whole key is hashed as usual.
+**What stays together.** All objects with the same partition key, in all collections, because they have
+the same hash. A commit can change them together.
 
-**How keys are stored.** Inside the engine, objects are sorted by their key's 8-byte hash and
-then by the key itself. Each shard is then one unbroken range of the engine's data. The hash is not
-saved with each object, because it can be calculated again from the key.
+**How keys are stored.** Inside the engine, objects are sorted by the 8-byte hash and then by
+[the whole key](#what-a-disk-saves). Each partition is then one unbroken range of the engine's data. The
+hash is not saved with each object, because it can be calculated again from the key.
 
-**How many.** As few as possible. On one machine, a shard is simply a range of hashes that is on one
-SSD. A new database has one per SSD, as wide as the SSD's share of all size limits. More appear when
-data moves, and neighbours on the same SSD become one again. Shards have no numbers and no largest
-size yet. Both come with several machines, where whole shards are copied to other machines.
+**Who has which partition.** A partition is always in one store as a whole. A new database gives each
+store as many as fit its share of all size limits, all of them next to each other. When data moves, there
+are more ranges, and neighbours in the same store become one again.
+
+With several machines, some partitions together will be a shard, which is copied to other machines as a
+whole.
 
 ## Several SSDs
 
@@ -756,110 +829,121 @@ folders on the same SSD work but gain nothing.
 ```
 E:\staticdb\
 ├── STORE              which database and store this is
+├── COLLECTIONS        the list of all collections
 ├── LOCK               stops a second program from opening the store
-├── MANIFEST           which sorted tables and shards it has, and where reading the WAL starts
+├── MANIFEST           which sorted tables and partitions it has, and where reading the WAL starts
 ├── wal\000012.wal     recent changes
 └── pages.dat          all data, in 64 KiB slots
 ```
 
-`STORE` holds the database ID, this store's number, the hash secret and a numbered
-list of all stores. If the lists differ after a crash, the one with the highest version
-wins.
+`STORE` holds the database ID, this store's number, the hash secret, a numbered list of all stores and
+the name of the [`Partitioner`](#which-disk). If the lists differ after a crash, the one with the highest
+version wins.
 
-**Who has which shard.** Each store knows its own ranges and checks every read and write against
-them. The database keeps a map of all stores in memory, only to find the right one quickly. When it
-opens, the ranges of all stores together have to cover every hash exactly once.
+**Finding the store.** Each store knows its own partitions and checks every read and write against
+them. The database keeps a [table](#which-disk) of all partitions in memory, only to find the right
+store quickly.
 
-**Moving data between SSDs** goes in small steps of about 64 MiB. Each step moves one range of hashes:
+**Moving data between SSDs** goes in small steps of about 64 MiB. This is how it works until
+[step 9](#order-of-work). Each step moves some partitions that are next to each other:
 
-1. Large values in the range are copied to the new store while everything stays in use.
-2. New writes to the range wait. Reads go on, and so do writes to all other keys.
-3. The range is read from the old store and written to the new one as one finished sorted table. The
-   new store flushes it.
-4. A joint commit hands the range over. The old store's part says that it gives the range away, and
-   the new store's part says that it takes it, with this table and these large values.
+1. Large values in them are copied to the new store while everything stays in use.
+2. New writes to these partitions wait. Reads go on, and so do writes to all others.
+3. The partitions are read from the old store and written to the new one as one finished sorted table.
+   The new store flushes it.
+4. A joint commit hands them over. The old store's part says that it gives them away, and the new
+   store's part says that it takes them, with this table and these large values.
 5. Writes go on in the new store.
 
-A joint commit is all or nothing, so each key has exactly one owner at every moment, also after a
-crash at any point. Until then, nothing refers to the copy, so after a crash its slots are simply
-free.
+A [joint commit](#commits) is all or nothing, so each partition has exactly one owner at every moment,
+also after a crash at any point. Until then, nothing refers to the copy, so after a crash its slots are
+simply free.
 
-All keys of a group have the same hash and have to move in one step. Writes to a very large group
-therefore wait longer.
+A partition always moves as a whole. If it is larger than a step, it moves alone, and writes to it wait
+longer.
 
 **Cleaning up.** Whatever a store has outside its own ranges is dead data. Sorted tables that are
 completely outside are dropped at once, and merging leaves dead data out. Other tables that can have
 some are written again without it once the move is over, or earlier if the store is full. The
-manifest lists the ranges that were given away until none of their data is left. A store does not
-take a range again before that, so old values can never come back. A damaged table stays as it is,
-unless it is completely outside. The ranges that it can have data from then stay on the list.
+manifest lists what was given away until none of its data is left. A store does not take a partition
+again before that, so old values can never come back. A damaged table stays as it is, unless it is
+completely outside. What it can have data from then stays on the list.
 
 **When data moves.** The fill level of a store is the space it uses, as a share of its limit. If the
-levels of two SSDs are more than 5 points apart, data moves from the fuller to the emptier one until
-they are about equal. Every part of the hash range counts as if it had some data already, together
-10% of all limits, so a new SSD gets its share of the keys even while there is little data. A store
-never gets so much that it would reach its warning level. In between, the mover rests as long as it
-has worked, so that it does not slow down everything else.
+levels of two SSDs are more than 5 points apart, data moves from the fullest one to those that have
+less than the average, until they are about equal. All partitions count as if they had some data
+already, together 10% of all limits, so a new SSD gets its share of them even while there is little
+data. A store never gets so much that it would reach its warning level. In between, the mover rests as
+long as it has worked, so that it does not slow down everything else.
+
+The mover decides when something moves, and how much. The [`Placement`](#which-disk) says who gets it.
+Of the partitions that could move, one that comes right after what the new store has is moved first. So
+there are not more and more ranges. A store with 6 or more tables that are not merged gets nothing until
+it has merged some. Meanwhile, the others can still get their part.
 
 **Adding an SSD.** Open the database with the extra folder. The new store is made complete first, and
 then every store lists it. Data then moves to it by itself.
 
-**Removing an SSD.** `drain` moves everything to the others and then takes the store off the list.
-Its folder can be deleted afterwards. If it is interrupted, call it again.
+**Removing an SSD.** `drain` divides everything between the others by how much room they have, and then
+takes the store off the list. Its folder can be deleted afterwards. If it is interrupted, call it again.
+As soon as one disk may have the new list, the store gets nothing any more, even if writing it to the
+others fails. After a crash, the newest list is right, and whatever the store got would be lost.
 
 **A missing or damaged SSD.** Opening fails and names the store. The caller can choose to open
 without it. Then:
 
-- Keys in the missing ranges give an "unavailable" error, never "not found", and `$keys` fails
+- Everything in the missing partitions gives an "unavailable" error, never "not found", and `$keys` fails
   instead of returning a partial list.
-- Nothing moves, and no SSD can be added or removed.
-- A joint commit from just before a crash can be in doubt, because only the missing SSD could tell
-  whether it was complete. Its keys give an error, and the stores that have a part of it accept no
+- Nothing moves, no SSD can be added or removed, and no collection can be created.
+- A move from just before a crash can be in doubt, because only the missing SSD could tell whether it
+  was complete. Its partitions give an error, and the store that has the other part of it accepts no
   commits until the missing one is back.
 
-**Until replication exists, a dead SSD means its shards are lost.** The only
+**Until replication exists, a dead SSD means its partitions are lost.** The only
 protection is a backup: close the database and copy all of its folders together.
 
 ## Commits
 
-Changes wait in memory, in the session that made them, until `commit`. Only that
-session sees them. If two sessions change the same key, the later commit wins.
+Changes wait in memory until `commit`. Only the program that makes them has them. If two programs change
+the same object, the later commit wins.
 
-**All or nothing, everywhere.** All of a commit's changes are saved together or not at all, whichever
-SSDs they are on. Readers see all of them from the same moment on.
+**All or nothing.** All changes of a commit have the same partition key, so they are on one SSD. They can
+be in several collections. All of them are saved together or not at all, and readers see all of them
+from the same moment on.
 
-**On one SSD,** a commit is one entry in the WAL. One flush saves it, together with all others that
-are waiting.
+**A commit is one entry in the WAL.** One flush saves it, together with all others that are waiting.
 
-**On several SSDs,** it is a joint commit:
+**When its partition moves,** a commit waits for a moment. At the moment when it gets into the queue of a
+store, the table is looked at again. If the partition has moved meanwhile, the commit goes to the new
+store, and large values that were written already are copied there.
 
-1. Each store writes its part to its WAL and flushes. All of them do so at the same time. Every part
-   says which stores have the others.
-2. **The commit counts once every store has its part, and no store has given it up.** There is no
-   further mark to write, so it takes one round of flushes, like any other commit.
-3. Readers see it on all stores at once, and the caller gets the answer.
-4. With its next group, or after a tenth of a second without one, each store notes that the
-   commit is settled. After that, it no longer has to ask the others about it.
+**Joint commits** are only used when partitions move, until [step 9](#order-of-work). Two stores have to
+save the same decision:
+
+1. Each store writes its part to its WAL and flushes, both at the same time. Each part says which store
+   has the other one.
+2. **It counts once every store has its part, and no store has given it up.** There is no further mark
+   to write.
+3. Readers find the partitions in the new store from this moment on, and commits go there.
+4. With its next group, or after a tenth of a second without one, each store notes that this is settled.
+   After that, it no longer has to ask the other one about it.
 
 **When a part fails:**
 
 | What happened to the parts | Result |
 |---|---|
-| One was certainly not saved | The commit is given up. It can never count, because a part is missing |
-| A flush failed, so nobody knows whether that part is saved | A store that has its part writes down that the commit is given up, and flushes. Only then is the caller told that nothing was saved |
-| That cannot be written either | The result is unknown until the database is opened again. The stores that have a part stop |
+| One was certainly not saved | The move is given up. It can never count, because a part is missing |
+| A flush failed, so nobody knows whether that part is saved | The store that has its part writes down that the move is given up, and flushes |
+| That cannot be written either | The result is unknown until the database is opened again. The store that has a part stops |
 
 **After a crash,** the stores compare what they have before the database opens. If every store has its
-part, the commit counts. If one never got it or has given it up, it is dropped everywhere. If a store
-says that a commit was settled and another one has lost its part, that is damage, and the database
-does not open.
+part, the move counts. If one never got it or has given it up, it is dropped everywhere. If a store
+says that it was settled and another one has lost its part, that is damage, and the database does not
+open.
 
 **Order.** The commits of one store become visible in the order of its WAL. A later commit therefore
-waits for a joint commit before it, until that is settled. Joint commits are put into the queues of
-all their stores in the same order, so two of them can never wait for each other. The cost is that a
-slow SSD holds up others, as far as they have commits together.
-
-An HTTP upload of one value is one key, so it never needs a joint commit.
+waits for a joint commit before it, until that is settled. The mover makes one after the other, so two
+of them can never wait for each other.
 
 ## Streaming
 
@@ -868,9 +952,9 @@ The engine does all of this for one store. The HTTP parts come with the server.
 **Uploads are streamed in, but saved only at the end.** A client can disconnect halfway,
 so nothing is visible until the last byte has arrived. Until then, readers see the old value.
 
-1. The key, login and declared size are checked before the body is read. The key gives
-   the shard, and so the SSD. If the size is known
-   and the value is large, its slots are reserved now, so an upload that cannot fit is refused at once.
+1. The address, login and declared size are checked before the body is read. The partition key gives the
+   partition, and so the SSD. If the size is known and the value is large, its slots are reserved now, so
+   an upload that cannot fit is refused at once.
 2. The body is read in small pieces through a [stream reader](#stream-readers). If the size is
    known, it has to match.
 3. If it has less than 255 KiB, it is saved as a normal commit.
@@ -883,7 +967,7 @@ If the upload fails, its slots go back to being free and the key keeps its old v
 a crash this happens by itself, because the slots were never recorded as used. If two
 uploads to one key overlap, the one that finishes last wins.
 
-A body is never streamed straight into the WAL. All shards on an SSD share one WAL, so
+A body is never streamed straight into the WAL. Everything on an SSD shares one WAL, so
 one slow client would hold up every other write.
 
 **Downloads are streamed out.** Each piece is read, its checksum is checked, and then it
@@ -978,7 +1062,7 @@ A key leads to one object. The object holds either the bytes themselves or says 
 it is:
 
 ```
-key → shard → store → object → bytes, or large value → slots → bytes
+address → partition → store → object → bytes, or large value → slots → bytes
 ```
 
 | Value | Where its bytes are |
@@ -1029,14 +1113,15 @@ large value 77 → slots: from 5 take 100, from 230 take 61
 ## Space limits
 
 Each SSD is given a limit when the database is opened, for example 80 GB of a 100 GB SSD.
-Without one, the limit is 80% of the SSD's size. It covers everything the store writes: page
-file, WAL and manifest. The space is not taken up front.
+Without one, the limit is 80% of the SSD's size. It covers the page file, the WAL and the manifest. The
+space is not taken up front. `STORE` and `COLLECTIONS` do not count. They are small: 100,000 collections
+take about 5 MB on each SSD.
 
 | Used, as a share of the limit | What happens |
 |---|---|
 | Below 80% | Normal |
-| 80%, warning | Metrics show a warning. Later, shards start moving to SSDs with more room |
-| 90%, full | New and replaced values are refused. Reads, deletes, compaction and moving shards away still work |
+| 80%, warning | Metrics show a warning. By then, partitions usually have moved to SSDs with more room already |
+| 90%, full | New and replaced values are refused. Reads, deletes, compaction and moving partitions away still work |
 | 100% | Never passed, unless the limit was lowered |
 
 "Used" counts slots in use or reserved, plus the WAL and manifest. Free slots inside the page file
@@ -1056,8 +1141,8 @@ data, and saves the memory table early for that. It does the same after an uploa
 **Replacing needs room too.** Data in use is never overwritten, so replacing a 1 GB value needs
 1 GB free for a moment. On a full store, delete it first.
 
-**Only the full SSD refuses.** Keys on other SSDs can still be written. From step 6 on, the
-error says which store is full.
+**Only the full SSD refuses.** Everything on other SSDs can still be written. The error says which store
+is full.
 
 **Other programs** can fill the SSD as well. The store looks at the real free space whenever it has
 written a table, and before each upload. It counts as full while less than the reserve is left,
@@ -1070,8 +1155,8 @@ its files may take up to 1 GiB more than what is in use, because not even delete
 without some room. That gets less as space is freed.
 
 **Metrics**, per store: limit, used and free space, warning and full state, refused writes, large
-values, tables that wait to be merged, how often commits were saved and how long that took, and
-later the number and size of shards.
+values, tables that wait to be merged, how often commits were saved and how long that took, and which
+share of all partitions it has.
 
 ## Inside a store
 
@@ -1081,8 +1166,8 @@ later the number and size of shards.
 2. Checks those that say [which versions](#two-saves-at-the-same-time) they are based on, and gives each
    commit that is saved the store's next commit number.
 3. Appends the group to the WAL and flushes once.
-4. Puts the changes in the memory table and answers the callers, in order. A joint commit first has
-   to be saved by its other stores too, and whatever comes after it waits for that.
+4. Puts the changes in the memory table and answers the callers, in order. If partitions move, the other
+   store first has to save its part too, and whatever comes after it waits for that.
 
 The next group is not written until the flush has finished. Recovery relies on this.
 
@@ -1091,7 +1176,7 @@ one and a new WAL file are then started, and the full one is saved like this:
 
 1. It is written to free slots as a sorted table, and the page file is flushed.
 2. The manifest records the new table, the last commit number in it, which keys got or lost a large
-   value, what changed about ranges and joint commits, and that reading the WAL now starts with the
+   value, what changed about partitions and joint commits, and that reading the WAL now starts with the
    next file. That is one change with one flush.
 3. Reads switch from the memory table to the sorted table. By then, its objects are in the
    [cache](#memory).
@@ -1115,7 +1200,7 @@ so a sorted table needs only the newest change to each key.
 **Memory for finding objects.** With many small objects, this matters more than disk space:
 
 - The index holds about 8 bytes for each block: the hash of the first object that starts there.
-  Where neighbouring blocks have the same hash, as in a large key group, it holds the key too.
+  Where neighbouring blocks have the same hash, as with a large partition key, it holds the key too.
 - Tables on the deepest level have no filter. That level holds about 90% of all objects, and a
   read that gets that far usually finds its key there. The cost is one disk read for most keys
   that do not exist.
@@ -1195,12 +1280,12 @@ Every file except `LOCK` starts with these 40 bytes:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Signature: `89 53 44 42 0D 0A 1A 0A` |
-| 8 | 2 | Format version, `5`. Stores with an older one cannot be opened |
-| 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
+| 8 | 2 | Format version, `6`. Stores with an older one cannot be opened |
+| 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store, `5` collections |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
 | 16 | 8 | Number of the WAL file, `0` for the others |
-| 24 | 8 | Marker: random for each WAL and manifest file, `0` for the others |
+| 24 | 8 | Marker: random for each WAL, manifest and list of collections, `0` for the others |
 | 32 | 4 | Store number |
 | 36 | 4 | Checksum of the 36 bytes before it |
 
@@ -1224,15 +1309,35 @@ After the header, `STORE` holds:
 | 40 | 4 | Number for the next store that is added. No number is used twice |
 | 44 | 4 | Number of stores |
 | 48 | | For each store its number (4) and a random ID (16) |
+| | 1 | Length of the next field |
+| | | Name of the [`Partitioner`](#which-disk), `hash` for now |
 | | 4 | Checksum of everything after the header |
 
 A new store writes `STORE` after its other files. A store that has a `STORE` file is therefore
-complete, and one without it starts over, unless its WAL shows that there were commits. That is
-damage.
+complete, and one without it starts over. If its WAL shows that there were commits, that is damage, and
+so are collections if no other folder has a `STORE` file either.
 
 A new database with several stores first makes all of them with version `0`, and then writes every
 `STORE` again with version `1`. If it is interrupted before any store has version `1`, there was
 never a commit, and it starts over.
+
+### List of collections
+
+`COLLECTIONS` uses the same groups as the WAL, starting with group 1. The first group of an added store
+has the whole list. Every other group has one entry:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | Kind. `1` means that the collection was created. Later, there are more |
+| 1 | 1 | `1` if it has partition keys, `0` if not |
+| 2 | 1 | Length of the name |
+| 3 | 1 | Reserved, `0` |
+| 4 | 4 | Number of the collection |
+| 8 | | Name, in UTF-8 |
+
+Which number a new collection gets, and what happens after a crash, is described under
+[Creating a collection](#creating-a-collection). A file with a whole list is complete before it gets its
+name. So if more than one entry is unreadable at the end, that is damage and no crash.
 
 ### WAL
 
@@ -1296,8 +1401,9 @@ bytes are:
 A commit holds each key at most once, with its last value. Which slots it frees is not written
 down, because it follows from the commits before it.
 
-Give and Take have no key and no data type. They are only in joint commits that move a range of
-hashes to another store. For Give, the value is the first and the last hash (8 each). For Take:
+Give and Take have no key and no data type. They are the only changes in a joint commit, which moves
+partitions that are next to each other. For Give, the value is the first and the last hash (8 each). For
+Take:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -1386,8 +1492,8 @@ refer to them by number, starting at 1. `0` means `block`.
 
 **The filter** is a Bloom filter with 10 bits for each key and 7 probes. It rules out more than
 99% of the keys that are not in the table. An empty one means that there is no filter, as in the
-deepest level. It uses the hash of the whole key, because all keys of a group have the same place
-in the sort order.
+deepest level. It uses the hash of the whole key, because all keys with the same partition key have the
+same place in the sort order.
 
 **The footer:**
 
@@ -1450,7 +1556,7 @@ A place is an owner number (8), a size in bytes (8), and its slots in order: fir
 
 A start says from which point in the sort order on a table counts: the length of a key (2), a hash
 (8) and the key. Without a key, it is before all keys with that hash. In a level, a table ends where
-the next one starts, so a key is only needed where a large key group is split between two tables.
+the next one starts, so a key is only needed where a large partition key is split between two tables.
 
 The deepest level is `1`. New tables have level `0`, and are listed from oldest to newest.
 
@@ -1481,17 +1587,21 @@ same data. If their slots have new data by then, that is noticed as damage.
 
 | Item | Limit |
 |---|---|
-| Key | 1 to 65,535 bytes of any kind |
+| Key, together with its partition key if there is one | 65,529 bytes of any kind. Each part has at least 1 |
+| Name of a collection | 1 to 255 bytes of UTF-8, without control characters |
+| Collections | 1,000,000. Each takes about 150 bytes of memory |
 | Data type | 1 to 255 characters of printable ASCII |
 | Value | 0 bytes to 1 GiB. The upper limit is a setting, not part of the format |
-| The part of a commit in one store | 64 MiB, keys included. A large value counts as its pointer |
+| A commit | 64 MiB, keys included. A large value counts as its pointer |
 | One store | The size limit it is given, from 4 GiB to 256 TiB |
+| Stores | 65,534 |
 
 A 1 GiB value will still have to be sent to every copy.
 
 ## Recovery
 
-**Open.** All stores are opened at the same time. Each one reads its manifest, then replays its WAL from the file where the manifest
+**Open.** First, the `STORE` files say which stores belong to the database, and the lists of collections
+are [put together](#creating-a-collection). Then all stores are opened at the same time. Each one reads its manifest, then replays its WAL from the file where the manifest
 says to start. Startup time depends on the WAL and the number of large values, not on the size
 of the database. Older WAL files and unfinished files that a crash left behind are deleted.
 
@@ -1510,7 +1620,7 @@ Opening also writes the last good group again and flushes it, in the WAL and in 
 along with the names of the files. If a program was killed before its flush, the operating
 system can still show a commit that is not on the disk yet. Without this, readers could see that
 commit, and a power cut could then take it away. Writing it again matters because Linux may not
-repeat a flush that failed.
+repeat a flush that failed. The list of collections is treated in the same way.
 
 Joint commits that the WAL does not say are settled are held back, with everything after them. Once
 all stores have read their WAL, they are settled as described under [Commits](#commits), and each
@@ -1521,7 +1631,7 @@ One flush per group is enough. The checksum covers the whole group, so a half-wr
 group is never valid, and the next group is only written after the flush.
 
 One case cannot be told apart: damage to the very last group looks like a crash. It
-is ignored and reported as unfinished. If there was a joint commit in it that another store knows to
+is ignored and reported as unfinished. If there was a part of a move in it that another store knows to
 be settled, it is noticed.
 
 **A commit that fails without a crash:**
@@ -1582,33 +1692,58 @@ storage and network to us. Neither has been tried yet.
 
 ## Library API
 
-A sketch of the operations, not final signatures. Everything that may need the disk is
-`async`. `session`, `rollback` and `stores` only look at memory, so they are not.
+Everything that may need the disk is `async`. It works with any async runtime.
 
-| Operation | Result |
+```rust
+let db = Database::open("my-data").await?;
+// Gives it back if it is there already with the same kind of keys. Another kind is an error.
+let orders = db.create_collection("orders", Keys::WithPartition).await?;
+let profiles = db.create_collection("profiles", Keys::Plain).await?;
+let orders = db.collection("orders");                  // an `Option`, only looks in memory
+let all = db.collections();                            // each with its name and kind of keys
+
+let order = orders.get(("user1", "order-17")).await?;  // partition key and key
+let profile = profiles.get_stream("user1").await?;     // without partition keys: just the key
+
+let mut changes = Changes::new();
+changes.set(&orders, ("user1", "order-17"), bytes, DataType::Block)?;
+changes.delete(&orders, ("user1", "order-16"))?;
+changes.set(&profiles, "user1", bytes, DataType::Block)?;   // counts as the partition key `user1`
+db.commit(changes).await?;                             // all or nothing, one SSD, one flush
+
+let upload = profiles.upload("user1", stream, size).await?;
+let mut changes = Changes::new();
+changes.set_uploaded(&profiles, "user1", upload, data_type)?;
+db.commit(changes).await?;
+```
+
+- **An address** is always written in the same way: a pair, or a single key. If it has the wrong number of
+  parts for its collection, or an empty one, that is an error.
+- **All changes of a commit** need the same partition key. A change with another one is refused right when
+  it is added, and those before it are kept. The partition keys themselves are compared, not their
+  hashes. Changes for another database are refused at `commit`.
+- **A collection is a small handle** that can be cloned and kept in a struct. It does not keep the database
+  open. After `close`, it gives `Unavailable`. Memory and folders are free all the same.
+- **`close`** waits for the commits that are in the queues and for a collection that is just being
+  created, but never for a client. Uploads and downloads that have begun give an error.
+
+| Operation of the database | Result |
 |---|---|
-| `open(folders)` | Opens the database, creating it if needed. Each folder has a size limit |
-| `session()` | A set of pending changes, separate from other sessions |
-| `get(key)` | The whole value in memory with its data type, or nothing if the key is missing |
-| `get_stream(key)` | The value as a Tokio `AsyncRead` that also knows its data type and size, or nothing if the key is missing |
-| `set(key, value, type)` | Adds or replaces a value. The data type is required |
-| `set_stream(key, input, type, size)` | Same, reading the value from any Tokio `AsyncRead`. Only the size is optional |
-| `remove(key)` | Whether the key existed |
-| `keys()` | All keys, one at a time and in no useful order |
-| `commit()` | Saves all pending changes, or none of them |
-| `rollback()` | Discards pending changes |
+| `open(folder)`, `open_with(folders, options)` | Opens the database, creating it if needed. Each folder has a size limit |
+| `create_collection`, `collection`, `collections` | See above |
+| `commit(changes)` | Saves all of these changes, or none of them |
 | `compact()` | Forces a full compaction, and waits for it |
-| `stores()` | Each store's limit, used and free space, share of the hash range, and state |
+| `stores()` | Each store's limit, used and free space, share of the partitions, and state |
 | `set_limit(store, size)` | Changes a store's size limit |
 | `drain(store)` | Moves everything off an SSD and takes it off the list |
-| `execute(query)` | Runs a query and returns its result |
+| `missing()`, `recovery()` | Which stores are missing, and what was found when it was opened |
 | `close()` | Finishes the commits that are waiting, stops the threads and unlocks the folders |
 
-`keys()` does not show all shards at the same instant. A large value given to
-`set_stream` is written to its slots straight away, but it is only visible after `commit`,
-and `rollback` frees them.
+Planned are `keys()`, which gives all keys of a collection one at a time and in no useful order, and
+`execute(query)`. They come with step 7 of the [steps](#steps).
 
-**Keys** can be any bytes. A program can also give text, which stands for its bytes in UTF-8.
+**Keys and partition keys** can be any bytes. A program can also give text, which stands for its bytes in
+UTF-8.
 
 **Data types.** Every value has one. `block` means plain bytes, and anything else is a label.
 The database saves the type and gives it back, but does not check that the bytes match it.
@@ -1617,7 +1752,8 @@ version could use them, for example to return part of a value labelled as JSON.
 
 ## HTTP API
 
-A sketch, in the same spirit:
+A sketch from before there were collections. Where the collection and the partition key go is settled when
+the server is built:
 
 | Request | Effect |
 |---|---|
@@ -1639,8 +1775,7 @@ A sketch, in the same spirit:
   download therefore tells browsers to trust the label and to open the value in a sandbox.
 - In the answer to `/query`, each result starts with its length, because a value can contain
   line breaks. The exact format is settled in step 9.
-- Each request is its own session. Changes not committed by the end of a `/query` request
-  are discarded.
+- Changes not committed by the end of a `/query` request are discarded.
 - A missing key gives 404. The other codes are listed under [Errors](#errors). A write to a
   full store is refused before the body is read if its size is known.
 - HTTP libraries limit the length of a URL, so very long keys have to go through `/import`
@@ -1659,6 +1794,8 @@ Import and export use the same simple format, one record after another:
 A last record of 12 zero bytes marks the end, so a file that was cut off is noticed.
 
 ## Query language
+
+This also needs a way to name the collection and the partition key.
 
 | Query | Effect | Compared with C++ |
 |---|---|---|
@@ -1688,12 +1825,12 @@ A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
 
 | Crate | Contents | Knows nothing about | Added in |
 |---|---|---|---|
-| `staticdb-types` | Keys and their hashes, key ranges, objects, errors | Files | Step 6 |
+| `staticdb-types` | Keys and what is hashed in them, partitions, objects, errors | Files | Step 6 |
 | `staticdb-bitmap` | Which numbers are free, for the slots of the page file | Everything else | Step 6 |
 | `staticdb-files` | Everything that touches files: the disk, the page file with its places, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
-| `staticdb-joint` | Decides whether a commit over several stores counts, while running and after a crash | Files and stores | Step 6 |
-| `staticdb-disk` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores | Step 6 |
-| `staticdb-store` | The whole database: which store gets what, and moving data | What is inside a store | Step 6 |
+| `staticdb-joint` | Decides whether a joint commit counts, while running and after a crash. Only the mover uses it, until step 9 of the plan | Files and stores | Step 6 |
+| `staticdb-disk` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores, collections and partition keys | Step 6 |
+| `staticdb-store` | The whole database: collections and addresses, which store has what, and moving data | What is inside a store | Step 6 |
 | `staticdb` | The API for programs, later the query language | Where data is | Step 1 |
 | `staticdb-cli` | Command-line shell | | Step 1 |
 | `staticdb-server` | HTTP server, later replication and cluster | | Step 9 |
@@ -1702,7 +1839,7 @@ A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
 ```
 staticdb ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-bitmap
                    │                  └─────────► staticdb-joint
-                   └── opens the disks and settles joint commits itself
+                   └── opens the disks, has the list of collections, and settles joint commits itself
 
 All but staticdb-bitmap also use staticdb-types.
 ```
@@ -1712,9 +1849,11 @@ Rules for the borders between the crates:
 - **Only downwards.** A crate uses the ones below it, and never the other way round. The compiler
   makes sure of that. Inside a crate, modules do not use each other in circles either.
 - **Each file format stays inside the crate that writes the file.** `staticdb-disk` has the WAL, the
-  manifest and the sorted tables. `staticdb-store` has the `STORE` file. `staticdb-files` only knows
-  headers, groups and places. Only it knows slots and blocks, and `staticdb-bitmap` below it knows
-  nothing but numbers.
+  manifest and the sorted tables. `staticdb-store` has the `STORE` and `COLLECTIONS` files.
+  `staticdb-files` only knows headers, groups and places. Only it knows slots and blocks, and
+  `staticdb-bitmap` below it knows nothing but numbers.
+- **What a key looks like** is known in two places. `staticdb-types` knows that it can start with a field
+  that is hashed, and makes and reads that. One module of `staticdb-store` knows what comes after it.
 - **Data is shared as the types of `staticdb-types`,** or as handles that say nothing about what is
   behind them, such as `Upload`, `Ticket` and `Transfer`.
 - **Programs only use `staticdb`.** It passes on what they need from the others. Those can change at
@@ -1735,14 +1874,17 @@ Roughly from the top layer down:
 | Crate | Module | Job |
 |---|---|---|
 | `staticdb` | `query` | Reads and runs the query language. Step 7 |
-| | `session` | Pending changes, commit and rollback. Step 7 |
-| `staticdb-store` | `database` | What programs use |
-| | `mover` | Moves ranges between stores, and decides when |
-| | `router` | Finds the store for each key, splits commits, and puts their parts into the queues |
+| `staticdb-store` | `database`, `collection`, `changes` | What programs use |
+| | `address` | Where an object is, and the key that the disk gets for it |
+| | `collections` | The list of collections on every disk |
+| | `partitions` | Which partition a key is in, and the table of who has which partition |
+| | `placement` | Who gets a partition |
+| | `mover` | Moves partitions between stores, and decides when |
+| | `router` | Finds the store for each partition key, and puts commits into the queues |
 | | `opening` | Opens all stores, and lets them settle what a crash left open |
 | | `members` | Which stores belong to a database. Makes, adds and removes them |
 | `staticdb-disk` | `worker` | A store's threads and queues. This is the store that others use |
-| | `transfer` | Copies a range of keys or whole partitions to another store |
+| | `transfer` | Copies whole partitions to another store |
 | | `unfinished` | Decides how to go on with moves after a crash. Only for tests, until step 9 of the plan |
 | | `stream` | Values as streams, for upload and download |
 | | `buffers` | The pool of buffers for streams |
@@ -1757,14 +1899,14 @@ Roughly from the top layer down:
 | | `space` | How much space a store may take, and when it is full |
 | | `manifest` | Which tables, ranges and places are in use |
 | | `wal`, `entries` | Writes and replays the WAL, and what its entries look like |
-| | `changes`, `handover` | The changes of a commit, and what it says when a range or partitions move |
+| | `changes`, `handover` | The changes of a commit, and what it says when partitions move |
 | `staticdb-joint` | | Decides about joint commits |
-| `staticdb-files` | `log`, `groups` | A file of groups with one flush each, used for the WAL and the manifest |
+| `staticdb-files` | `log`, `groups` | A file of groups with one flush each, used for the WAL, the manifest and the list of collections |
 | | `pages` | Places in `pages.dat`: takes their room, writes and reads them in checked blocks |
 | | `slots` | Who has which slots, so that none has two owners |
 | | `disk` | The only module that touches files. Tests swap in a fake one |
 | `staticdb-bitmap` | | The map of free slots |
-| `staticdb-types` | `hash`, `ranges` | Key hash, key groups, hash ranges and partitions |
+| `staticdb-types` | `hash`, `ranges` | What is hashed in a key, hash ranges and partitions |
 | | `territory` | Which keys belong to a store, and which partitions are moving |
 | | `object`, `error`, `bytes` | Objects with their versions and data types, all errors, and reading numbers from files |
 
@@ -1785,6 +1927,7 @@ and one writer can save many commits with one flush.
 | Saving full memory tables | 1 thread per store. A second one puts the objects in the cache meanwhile |
 | Merging sorted tables | 1 thread per store, which uses up to 4 more during a step |
 | Moving data between stores | 1 thread per database |
+| Creating a collection, opening and closing | A thread that ends when it is done |
 
 The thread counts are starting values, to be tuned by measuring. On Windows, reads through one
 open file run one at a time. In a test, 16 threads sharing one were no faster than a single
@@ -1823,9 +1966,11 @@ Rules that keep the two sides apart:
 - **Locks that async code takes cover only short work in memory,** and are never held across an
   `.await`. Clippy warns about that with the settings this repository already has. Some locks
   between the disk threads are held during disk work, such as the one for the manifest.
-- **A range is handed over by a commit,** which goes through the queues of both writers like any
-  other. The store is chosen under a lock while a commit is put into the queue, so none can arrive
-  after its range has moved.
+- **Partitions are handed over by a commit,** which goes through the queues of both writers like any
+  other. The table is looked at again under a lock while a commit is put into the queue, so none can
+  arrive after its partition has moved.
+- **Closing ends the threads,** whoever still has a store. The queues are closed after the last commit
+  that was not refused, so everybody gets an answer.
 - **One manifest change at a time.** Several threads can ask for one, so a lock guards it.
 - **Logic and threads are separate.** `store` is plain code, and `worker` only calls it. Tests
   can run the same code on one thread and repeat a failed random test exactly.
@@ -1894,7 +2039,8 @@ When a client disconnects or a request times out, Tokio drops the request at wha
   }
   ```
 
-- **Mixed-up numbers.** Owner, shard and commit numbers, versions and key hashes are separate types.
+- **Mixed-up numbers.** The numbers of owners, commits and collections, partitions, versions and key hashes
+  are separate types.
 - **A commit with checks in several stores.** What a store gets with a commit says either that it has
   checks or that it is a part of a joint commit.
 
@@ -1907,14 +2053,14 @@ There is one error type. The server turns it into HTTP codes:
 
 | Error | HTTP | Meaning |
 |---|---|---|
-| `Invalid` | 400 | Bad key, data type, query or import, or a size that does not match |
+| `Invalid` | 400 | Bad address, name, data type, query or import, two partition keys in one commit, or a size that does not match |
 | `Input` | none | The value could not be read from its stream, usually because the client is gone |
 | `TooLarge` | 413 | The key, value or commit is over its limit |
 | `Damaged` | 500 | A checksum is wrong. The error names the file and position |
-| `ResultUnknown` | 500 | The change may or may not have been saved |
+| `ResultUnknown` | 500 | The change may or may not have been saved, or the collection created |
 | `NotSaved` | 503 | Writing failed and nothing changed. It is safe to try again |
 | `Changed` | 412 | The commit is based on an older version of an object. Nothing changed. Programs cannot get it before [step 9](#order-of-work) |
-| `Unavailable` | 503 | The SSD is missing, or its store has stopped accepting writes |
+| `Unavailable` | 503 | The SSD is missing, its store has stopped accepting writes, or the database is closed |
 | `StoreFull` | 507 | The store is full. From step 6 on, the error names it |
 | `Io` | 500 | The disk could not be read or used |
 
@@ -1956,11 +2102,10 @@ two steps, but they are the hardest.
 5. **Large values and space limits.** Done. Large values are streamed in and out with little
    memory, each store stays under its size limit, and a full one can be emptied and used again.
    Tested on Windows only.
-6. **Shards and several SSDs.** The code is done: commits over several SSDs are all or nothing, and
-   data moves between them. The library is split into several crates. Tested on Windows only, and with
-   only one real SSD. Before step 7, it is made simpler with
-   [collections and partition keys](#planned-collections-and-partition-keys). It counts as done once
-   that is built and tested.
+6. **Several SSDs.** The code is done: data moves between SSDs, and they can be added and removed. The
+   library is split into several crates. Tested on Windows only, and with only one real SSD. Before step
+   7, it is made simpler with [collections and partition keys](#planned-collections-and-partition-keys).
+   It counts as done once that is built and tested.
 7. **Database API and query language.**
    Done when every query above works, and bad input and old C++ databases give a clear error.
 8. **Command-line shell.**
@@ -2019,11 +2164,11 @@ These need nothing above them:
 
 **Slots**
 
-- **Small objects.** Store many small objects, some in one large key group. Every one must
+- **Small objects.** Store many small objects, some under one large partition key. Every one must
   be found, and the memory for indexes and filters must stay under its limit.
 - **Random use.** Add and remove tables thousands of times, with failures, crashes and reopens,
   against a simple model. No slot may ever have two owners, and none may be lost.
-- **Tables.** Objects of every size, also around the size of a block and in large key groups, must
+- **Tables.** Objects of every size, also around the size of a block and under large partition keys, must
   come back unchanged. A damaged block must give an error for the keys in it and for no others.
 - **Saving a table.** Fail and cut the power at every step. Nothing may be lost, and commits must
   work again once the SSD does.
@@ -2150,21 +2295,54 @@ These need nothing above them:
 - **Stalled downloads.** Stall more downloads than there are disk threads. Other reads from the
   same SSD must carry on.
 
-**Shards and SSDs**
+**Collections and addresses**
 
-- **Joint commits.** Cut the power of all SSDs at every step, let single ones fail, and leave some
-  out when opening. Every commit must be there completely or not at all, and no confirmed one may be
-  missing.
+- **Addresses.** Many parts that look alike are put together in every way, in several collections. No two
+  addresses give the same key, and every key can be read back. The longest and the shortest parts, empty
+  ones, and parts that are not text. The same on a whole database, in memory and in sorted tables.
+- **Creating** a collection on one, two and three disks, with a power cut and every kind of failure at
+  every step. The program tries again, wants something else or stops. Then the database is opened again,
+  in many cases first without one of its disks. What was confirmed is there with the same number on every
+  disk, no name has two numbers, and no number two names.
+- **Random lives,** in which disks are also added, and opening is interrupted. 800 of them are part of the
+  usual tests. `COLLECTION_LIVES=<count>` does more. By hand, 24,000 were done, in which 189,000 calls were
+  confirmed. Nothing was lost or mixed up.
+- **Damage.** Lists that do not fit together, that are missing, or that have a wrong byte anywhere.
+- **Many.** 100,000 collections, and many tasks that create the same ones.
+- **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
+  kept after closing. Closing while uploads stand still and tasks commit and read.
+
+**Partitions and SSDs**
+
+- **The table.** Every opening with a partition on no disk, on two, or only in part is refused. Partitioner
+  and disk agree on every kind of key.
+- **Moving.** After each step, each store has whole partitions only, and the table says the same. Some of
+  them are larger than a step. A strategy that never gives the same answer twice gives out all partitions
+  one by one and moves them one by one, and nothing is lost.
+- **Joint commits of moves.** Cut the power of all SSDs at every step, let single ones fail, and leave some
+  out when opening. By hand, 24,000 random runs with five lives each were done, with 203,000 moves and 2.8
+  million confirmed commits. Nothing was lost.
 - **Deciding.** Try all combinations of what a few stores can have saved, against a simple model.
-- **Crash during a move.** Stop at every step. Each key must still have exactly one owner and its
-  latest value, and data that was left behind must never come back.
-- **Cleaning up.** Give ranges away and take them back at random points while tables are merged. Once
-  a range is off the list, nothing of it may be left, and every other key must keep its newest value.
-- **Missing SSD.** Leave a folder out. Its keys must give "unavailable", and all others must
+- **Crash during a move.** Stop at every step. Each partition must still have exactly one owner, each object
+  its latest value, and data that was left behind must never come back.
+- **Cleaning up.** Give partitions away and take them back at random points while tables are merged. Once
+  one is off the list, nothing of it may be left, and every other key must keep its newest value.
+- **Missing SSD.** Leave a folder out. Its partitions must give "unavailable", and all others must
   still work.
-- **Adding and removing.** Stop at every step. The database must open again with all of its data.
-- **Balance.** Fill one SSD past its warning level. Shards must move to the others until it is
+- **Adding and removing.** Stop at every step. The database must open again with all of its data, and every
+  disk must have all collections. If taking a store off the list fails, nothing may move back to it.
+- **A whole database against a simple model.** Collections are created, commits change several objects in
+  several of them, partitions move, disks are added, emptied and left out, and each life ends in a crash.
+  Then everything on all disks is compared with the model. 120 of them, with six lives each, are part of
+  the usual tests. `WORLDS=<first>..<last>` does more. By hand, 3,000 were done, with 417,000 confirmed
+  commits. The first ones found an old mistake: a store could get data after it was off the list.
+- **With threads.** Tasks change objects in two collections all the time, and others create collections and
+  use them at once, while data moves to new disks.
+- **Balance.** Fill one SSD past its warning level. Partitions must move to the others until it is
   below it again.
+- **Deliberate breaks.** Thirty-three rules about partitions, collections, addresses and commits were broken,
+  one at a time. The tests noticed thirty-one at once, and one more after its test was made stricter. The
+  last one made no difference.
 - **Speed.** Measure writes with one, two and more SSDs. This is the check that several
   SSDs actually help.
 
@@ -2176,28 +2354,23 @@ These need nothing above them:
 
 ### Still to test
 
-The planned change to [collections and partition keys](#planned-collections-and-partition-keys)
-removes joint commits and changes how data moves. It makes sense to do these checks after it, and
-those about joint commits are then no longer needed.
+Step 6 works and has tests for all of its parts, but these checks were put off. [Step 9](#order-of-work)
+changes how data moves, and then those about joint commits are no longer needed:
 
-Step 6 works and has tests for all of its parts, but these checks were put off while the code was
-split into several crates:
-
-- **Longer crash runs with moves of today's store.** So far, 6,000 random runs with five lives each were
-  done, with 46,000 moves and 352,000 confirmed commits. Nothing was lost. Large values that move, and
-  stores that are nearly full, are rare in them.
-- **Power cuts at every step** of emptying a store and of taking it off the list. For moving partitions
-  in the new way, this is done, but only for the disks, without the store.
-- **Deliberate breaks.** Break each safety rule of joint commits, moves and cleaning up, one at a
-  time. A test has to notice every one.
-- **Reviews** of joint commits, moves and opening by somebody who did not write them.
-- **Speed.** Commits over several stores, the wait for keys that are moving, and whether anything
-  got slower for a single store. Two real SSDs are needed to see whether they are faster than one.
+- **Large values that move and stores that are nearly full** are rare in the random runs of the whole
+  database.
+- **Power cuts at every single step** of emptying a store. The random runs do this only at random steps. For
+  moving partitions in the new way, it is done, but only for the disks, without the store.
+- **Reviews** of joint commits, moves, collections and opening by somebody who did not write them.
+- **Speed with two real SSDs,** to see whether they are faster than one, and how long keys wait while they
+  move.
+- **A partition that is larger than the difference between two SSDs.** It could move back and forth. See
+  [Still open](#still-open).
 - **A full store** that gives data away, and one that runs full while it takes some. In the new way, only
   a copy that does not fit is tested, and a full disk that drops one.
-- **Moves and clearing out on a real disk.** All crashes of these are simulated. No real program was killed
-  during a move or while something was cleared out, and the measured moves were between two folders on one
-  SSD.
+- **Moves, collections and clearing out on a real disk.** All crashes of these are simulated. No real
+  program was killed during a move, while a collection was created or while something was cleared out, and
+  the measured moves were between two folders on one SSD.
 - **Clearing out a large disk.** The largest one had 1 GB. How long it takes with 1 TB, and how much that
   slows down reads that really come from the SSD, was not measured.
 - **A disk that cannot read a table** for another reason than damage leaves it alone until the next number
