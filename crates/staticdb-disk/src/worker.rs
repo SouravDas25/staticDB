@@ -117,8 +117,11 @@ enum Job {
 pub struct Store {
     jobs: Arc<Queue<Job>>,
     wake: Wake,
-    disk: mpsc::UnboundedSender<DiskJob>,
-    flushes: mpsc::UnboundedSender<Answered<Flushed>>,
+    disk: mpsc::WeakUnboundedSender<DiskJob>,
+    flushes: mpsc::WeakUnboundedSender<Answered<Flushed>>,
+    /// The threads that use the page file end once this is gone. So the store can be closed while
+    /// others still have it, even if one of them waits for a slow client.
+    senders: Mutex<Option<Senders>>,
     /// How many reads can still be started. Streams have their own limit.
     reads: Semaphore,
     shared: Arc<Shared>,
@@ -126,6 +129,12 @@ pub struct Store {
     recovery: Recovery,
     /// Ends when all threads have finished and the folder is unlocked.
     closed: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+/// They keep the threads that use the page file running.
+struct Senders {
+    _disk: mpsc::UnboundedSender<DiskJob>,
+    _flushes: mpsc::UnboundedSender<Answered<Flushed>>,
 }
 
 impl Drop for Store {
@@ -179,8 +188,12 @@ impl Store {
         Ok(Self {
             jobs,
             wake: Arc::new(wake),
-            disk,
-            flushes,
+            disk: disk.downgrade(),
+            flushes: flushes.downgrade(),
+            senders: Mutex::new(Some(Senders {
+                _disk: disk,
+                _flushes: flushes,
+            })),
             reads: Semaphore::new(QUEUE),
             shared,
             counters,
@@ -254,7 +267,9 @@ impl Store {
     fn start_flush(&self) -> Flush {
         let (reply, result) = oneshot::channel();
         // If the thread is gone, nobody answers.
-        let _ = self.flushes.send(reply);
+        if let Some(flushes) = self.flushes.upgrade() {
+            let _ = flushes.send(reply);
+        }
         result
     }
 
@@ -511,8 +526,7 @@ impl Store {
                 Value::Large(data_type, value) => (data_type, value),
             };
             if let Some(pair) = pair {
-                let disk = self.disk.downgrade();
-                let stream = ValueStream::large(data_type, value, disk, pair);
+                let stream = ValueStream::large(data_type, value, self.disk.clone(), pair);
                 return Ok(Found::Here(Some((stream, version))));
             }
             // It is looked up again after waiting. Until then, its room can be used again.
@@ -704,10 +718,14 @@ impl Store {
         }
     }
 
-    /// Lets the threads end. Everybody who has this gets a channel that ends when they have,
-    /// but only the first one.
+    /// Lets the threads end, whoever still has this. All commits that are in the queue are saved
+    /// before. Nobody may send another one after this. Reads and uploads that have begun give
+    /// [`Error::Unavailable`] if they still need the disk.
+    ///
+    /// The first one who calls this gets a channel that ends once the folder is unlocked.
     pub fn close(&self) -> Option<oneshot::Receiver<()>> {
         self.jobs.close();
+        drop(lock(&self.senders).take());
         lock(&self.closed).take()
     }
 }

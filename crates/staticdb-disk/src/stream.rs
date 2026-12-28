@@ -20,28 +20,30 @@ use staticdb_types::{DataType, Error, Object};
 /// Work for a disk thread.
 pub type DiskJob = Box<dyn FnOnce(&Shared, &mut PageFile) + Send>;
 
-/// Does this on a disk thread. The result goes to nobody if the caller stops waiting.
+/// Does this on a disk thread. The result goes to nobody if the caller stops waiting. If the store is
+/// closed, nobody answers.
 pub fn start_job<T: Send + 'static>(
-    jobs: &mpsc::UnboundedSender<DiskJob>,
+    jobs: &mpsc::WeakUnboundedSender<DiskJob>,
     work: impl FnOnce(&Shared, &mut PageFile) -> Result<T, Error> + Send + 'static,
 ) -> oneshot::Receiver<Result<T, Error>> {
     let (reply, result) = oneshot::channel();
-    // If there are no threads any more, the job is dropped, and so is `reply`.
-    let _ = jobs.send(Box::new(move |shared, file| {
-        if !reply.is_closed() {
-            let _ = reply.send(work(shared, file));
-        }
-    }));
+    if let Some(jobs) = jobs.upgrade() {
+        // If there are no threads any more, the job is dropped, and so is `reply`.
+        let _ = jobs.send(Box::new(move |shared, file| {
+            if !reply.is_closed() {
+                let _ = reply.send(work(shared, file));
+            }
+        }));
+    }
     result
 }
 
-/// The error if a job was dropped without an answer.
-pub fn no_answer(_: oneshot::error::RecvError) -> Error {
-    io::Error::other("the store was closed").into()
+/// The error if a job was dropped without an answer, because the store is closed.
+pub const fn no_answer(_: oneshot::error::RecvError) -> Error {
+    Error::Unavailable
 }
 
-/// A value that is read bit by bit. Made with
-/// `Database::get_stream`.
+/// A value that is read bit by bit. Made with `Collection::get_stream`.
 ///
 /// It gives the value as it was when it was opened, even if it is replaced or deleted
 /// meanwhile. Until it is dropped, the value keeps its place on the disk, and a large one also
@@ -139,11 +141,7 @@ impl Rest {
             buffer.load(file, &value, from)?;
             Ok(buffer)
         };
-        self.coming = Some(match self.jobs.upgrade() {
-            Some(jobs) => start_job(&jobs, read),
-            // Nobody will answer.
-            None => oneshot::channel().1,
-        });
+        self.coming = Some(start_job(&self.jobs, read));
     }
 
     /// Puts the next part in the place of the last one. Gives `false` at the end.

@@ -3,7 +3,7 @@
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
-use tokio::io::{AsyncReadExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 use super::*;
 
@@ -547,6 +547,45 @@ async fn a_store_can_be_closed_while_streams_are_open() {
     let error = store.commit(uploaded("key", value)).await.unwrap_err();
     assert!(matches!(error, Error::Invalid(_)), "{error}");
     assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    store.close().await;
+}
+
+/// Somebody still has the store, and an upload waits for a client that sends nothing. The folder is
+/// unlocked all the same, and nothing is written after that.
+#[tokio::test]
+async fn closing_waits_for_nobody() {
+    let disk = FakeDisk::new(1);
+    let (store, recovery) = open(&disk, SMALL);
+    let store = Arc::new(super::super::Store::start(store, recovery).unwrap());
+    let buffers = BufferPool::new(1 << 20, PART, PART);
+    let bytes = Random(1).bytes(3 * PART);
+    let (mut client, input) = tokio::io::duplex(PART);
+    let upload = {
+        let (store, buffers) = (Arc::clone(&store), Arc::clone(&buffers));
+        let size = Some(bytes.len() as u64);
+        tokio::spawn(async move { store.upload(input, size, 1 << 30, &buffers).await })
+    };
+    client.write_all(&bytes[..2 * PART]).await.unwrap();
+    // A commit that is in the queue is still saved.
+    let (reply, result) = oneshot::channel();
+    store.send(set("key", vec![7; 100]), Ticket::Own(reply), None);
+    let closed = store.close().expect("nobody has closed it before");
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, closed).await.unwrap().unwrap();
+    result.await.unwrap().unwrap();
+    assert!(store.close().is_none());
+
+    let steps = disk.steps();
+    // The upload may have noticed it already.
+    let _ = client.write_all(&bytes[2 * PART..]).await;
+    drop(client);
+    let error = upload.await.unwrap().unwrap_err();
+    assert!(matches!(error, Error::Unavailable), "{error}");
+    assert_eq!((buffers.in_use(), disk.steps()), (0, steps));
+    assert!(matches!(store.place().await, Err(Error::Unavailable)));
+    drop(store);
+    let store = start(&disk.after_power_cut(1), SMALL).await.unwrap();
+    assert_eq!(store.get("key").await.unwrap().unwrap().bytes[..], [7; 100]);
     store.close().await;
 }
 
