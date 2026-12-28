@@ -736,6 +736,9 @@ async fn nothing_moves_to_a_store_that_may_be_off_the_list() {
             let is_stopped = database.stores()[2].is_stopped;
             let again = database.drain(1).await;
             assert_eq!(again.is_ok(), !is_stopped, "{again:?}");
+            // Only then can the folder be taken away.
+            let is_nowhere = !disks[1..].iter().any(is_listed);
+            assert!(again.is_err() || is_nowhere, "step {step}");
         }
         // Nothing that has failed may keep a store open.
         let all = [1, 2, 3].map(|store_no| Arc::downgrade(&database.shared(store_no)));

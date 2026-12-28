@@ -2340,9 +2340,9 @@ These need nothing above them:
   use them at once, while data moves to new disks.
 - **Balance.** Fill one SSD past its warning level. Partitions must move to the others until it is
   below it again.
-- **Deliberate breaks.** Thirty-three rules about partitions, collections, addresses and commits were broken,
-  one at a time. The tests noticed thirty-one at once, and one more after its test was made stricter. The
-  last one made no difference.
+- **Deliberate breaks.** Forty rules about partitions, collections, addresses and commits were broken, one
+  at a time. The tests noticed thirty-five at once, and four more after tests for them were added or made
+  stricter. The last one made no difference.
 - **Speed.** Measure writes with one, two and more SSDs. This is the check that several
   SSDs actually help.
 

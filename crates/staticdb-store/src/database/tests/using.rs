@@ -1,6 +1,6 @@
 //! What a program can do with collections, addresses and changes, and what is refused.
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use staticdb_types::testing::{Random, odd_key};
@@ -270,6 +270,38 @@ async fn a_collection_can_be_kept_after_closing() {
         assert!(is_invalid(&database.commit(changes).await));
         database.close().await;
     }
+}
+
+/// A database is dropped without closing it, while an upload still needs its store. Nothing else can
+/// be used any more, and the folder is free once the upload has ended.
+#[tokio::test]
+async fn a_dropped_database_ends_although_an_upload_goes_on() {
+    let disks = new_disks(1);
+    let database = open(&disks, Options::default()).await.unwrap();
+    let plain = plain(&database).await;
+    let changes = set(&plain, "key", *b"value");
+    database.commit(changes).await.unwrap();
+    let (mut client, input) = tokio::io::duplex(10);
+    let uploading = plain.clone();
+    let upload = tokio::spawn(async move { uploading.upload("new", input, None).await.map(drop) });
+    // Most of this only fits once the upload has begun to read.
+    client.write_all(&[7; 100]).await.unwrap();
+    let shared = Arc::downgrade(&database.shared(1));
+    drop(database);
+    assert!(shared.upgrade().is_some());
+    let result = plain.get("key").await;
+    assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
+    drop(client);
+    let _ = upload.await.unwrap();
+    let start = std::time::Instant::now();
+    while shared.upgrade().is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let database = open(&disks, Options::default()).await.unwrap();
+    let plain = database.collection("plain").unwrap();
+    assert!(plain.get("key").await.unwrap().is_some());
+    database.close().await;
 }
 
 /// Uploads, downloads and reads are going on while the database is closed. Nobody has to wait for a

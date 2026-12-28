@@ -315,10 +315,13 @@ async fn an_unknown_partitioner_is_refused() {
         let now = disks.iter().map(FakeDisk::steps).sum::<u64>();
         assert_eq!(now - steps, disks.len() as u64);
     }
-    // They have to agree.
-    rename(&disks[1], "ranges of text");
-    let error = error(open(&disks, Options::default()).await);
-    assert!(matches!(error, Error::Invalid(_)), "{error}");
+    // They have to agree, whichever of them is asked first.
+    for other in 0..2 {
+        let disks: Vec<_> = disks.iter().map(FakeDisk::after_kill).collect();
+        rename(&disks[other], "ranges of text");
+        let error = error(open(&disks, Options::default()).await);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+    }
 }
 
 #[tokio::test]
