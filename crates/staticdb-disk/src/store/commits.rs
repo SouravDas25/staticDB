@@ -338,6 +338,10 @@ impl Store {
         &self.shared
     }
 
+    pub fn number(&self) -> u32 {
+        self.shared.store_no()
+    }
+
     /// Which keys the store has.
     pub fn territory(&self) -> Arc<Territory> {
         self.shared.territory()

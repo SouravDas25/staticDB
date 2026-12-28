@@ -10,6 +10,8 @@ pub(crate) struct StoreFile {
     pub database_id: [u8; 16],
     pub hash_secret: [u8; 16],
     pub members: Members,
+    /// The name of the [`Partitioner`](crate::partitions::Partitioner), at most 255 bytes.
+    pub partitioner: String,
 }
 
 /// Which stores belong to a database.
@@ -49,6 +51,8 @@ impl StoreFile {
             out.extend_from_slice(&number.to_le_bytes());
             out.extend_from_slice(id);
         }
+        out.push(u8::try_from(self.partitioner.len()).expect("the name is short"));
+        out.extend_from_slice(self.partitioner.as_bytes());
         let checksum = crc32fast::hash(&out[HEADER..]);
         out.extend_from_slice(&checksum.to_le_bytes());
         out
@@ -75,6 +79,9 @@ impl StoreFile {
         for _ in 0..count {
             stores.push((input.u32().ok_or(SHORT)?, input.array().ok_or(SHORT)?));
         }
+        let [length] = input.array().ok_or(SHORT)?;
+        let partitioner = input.take(length.into()).ok_or(SHORT)?;
+        let partitioner = str::from_utf8(partitioner).map_err(|_| "a name is not text")?;
         if !input.0.is_empty() {
             return Err("the file is too long");
         }
@@ -92,6 +99,7 @@ impl StoreFile {
             database_id,
             hash_secret,
             members,
+            partitioner: partitioner.to_owned(),
         };
         Ok((store_no, store))
     }
@@ -111,9 +119,10 @@ mod tests {
                 next_no: 9,
                 stores: vec![(1, [3; 16]), (4, [4; 16])],
             },
+            partitioner: "hash".to_owned(),
         };
         let bytes = store.encode(4);
-        assert_eq!(bytes.len(), HEADER + 48 + 2 * 20 + 4);
+        assert_eq!(bytes.len(), HEADER + 48 + 2 * 20 + 1 + 4 + 4);
         assert_eq!(StoreFile::read(&bytes), Ok((4, store.clone())));
         for bad in [vec![], vec![(9, [3; 16])], vec![(4, [3; 16]), (4, [4; 16])]] {
             let mut store = store.clone();

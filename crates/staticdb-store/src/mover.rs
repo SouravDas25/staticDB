@@ -1,9 +1,11 @@
-//! Moves ranges of keys between stores, and decides when.
+//! Moves partitions between stores, and decides when.
 //!
-//! It works in small steps. The data of one range is copied to the new store as a finished
-//! sorted table. Then a joint commit hands the range over, all or nothing. So every key
-//! has exactly one owner at every moment, also after a crash. Until that commit, nothing
-//! refers to the copy.
+//! It works in small steps. The data of some partitions that are next to each other is copied to
+//! the new store as a finished sorted table. Then a joint commit hands them over, all or nothing. So
+//! every partition has exactly one owner at every moment, also after a crash. Until that commit,
+//! nothing refers to the copy. A partition always moves as a whole, however large it is.
+//!
+//! When something has to move is decided here. Who gets it is up to the [`Placement`].
 
 #[cfg(test)]
 mod tests;
@@ -14,15 +16,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::options::Pace;
+use crate::placement::{Placement, Taker};
 use crate::problems::no_answer;
 use tokio::sync::oneshot;
 
 use crate::router::Router;
 use staticdb_disk::{Changes, Status, Store, Transfer};
-use staticdb_types::{Error, HashRange, KeyHash, Ranges, Territory};
+use staticdb_types::{Error, HashRange, Partition, Ranges, Territory};
 
-/// All hashes together count as if they had this share of all limits as data already. So a new
-/// SSD gets its share of the keys even while there is little data.
+/// All partitions together count as if they had this share of all limits as data already. So a new
+/// SSD gets its share of them even while there is little data.
 const ASSUMED: f64 = 0.1;
 /// Data moves once the fill levels of two stores are this far apart.
 const APART: f64 = 0.05;
@@ -30,8 +33,8 @@ const APART: f64 = 0.05;
 const MOST: f64 = 0.75;
 /// With this many tables that are not merged, a store gets nothing more for now.
 const MANY_TABLES: usize = 6;
-/// After this many steps, both stores save what they have in memory. Before that, the new
-/// tables cannot be merged, and the old data cannot be dropped.
+/// After this many steps, the stores save what they have in memory. Before that, the new tables
+/// cannot be merged, and the old data cannot be dropped.
 const STEPS_UNTIL_SAVED: u32 = 4;
 /// How often the mover waits for old data to be cleaned up. A damaged table is never cleaned, and
 /// must not keep everything else from moving.
@@ -113,12 +116,16 @@ impl Signal {
 }
 
 impl Mover {
-    pub fn start(router: Arc<Router>, pace: Pace) -> io::Result<Self> {
+    pub fn start(
+        router: Arc<Router>,
+        pace: Pace,
+        placement: &'static dyn Placement,
+    ) -> io::Result<Self> {
         let signal = Arc::<Signal>::default();
         let own = Arc::clone(&signal);
         let thread = thread::Builder::new()
             .name("staticdb-mover".to_owned())
-            .spawn(move || run(&router, pace, &own))?;
+            .spawn(move || run(&router, pace, placement, &own))?;
         Ok(Self {
             signal,
             thread: Some(thread),
@@ -147,18 +154,23 @@ impl Drop for Mover {
 }
 
 /// What has to move, and how much of it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Plan {
-    /// Places in the list of stores.
+    /// A place in the list of stores.
     from: usize,
-    to: usize,
     /// How much of the weight of `from` has to go. See [`Weight`].
     amount: f64,
+    /// The stores that should get something, the emptiest one first. If `from` only has too much, it
+    /// is in the list too, at the end, because a part of it can stay.
+    takers: Vec<Taker>,
+    /// Something has moved already.
+    has_moved: bool,
 }
 
 /// How much a store has to carry: its data, and an assumed amount for its share of the keys.
 #[derive(Debug, Clone, Copy)]
 struct Weight {
+    number: u32,
     used: f64,
     share: f64,
     limit: f64,
@@ -171,6 +183,7 @@ struct Weight {
 #[expect(clippy::cast_precision_loss, reason = "these are only estimates")]
 fn weights(stores: &[Status], leaving: impl Fn(u32) -> bool) -> Vec<Weight> {
     let weight = |store: &Status| Weight {
+        number: store.store,
         used: store.used as f64,
         share: store.share,
         limit: store.limit as f64,
@@ -189,82 +202,158 @@ fn plan(stores: &[Weight]) -> Option<Plan> {
     let level = |at: usize| weight(&stores[at]) / stores[at].limit;
 
     // Only stores that take something without getting too full.
-    let room = |at: usize| stores[at].limit.mul_add(MOST, -stores[at].used);
+    let free = |at: usize| stores[at].limit.mul_add(MOST, -stores[at].used);
     let can_take = |at: &usize| {
         let store = &stores[*at];
-        store.can_move && !store.is_leaving && room(*at) > 0.0
+        store.can_move && !store.is_leaving && free(*at) > 0.0
     };
     let all = 0..stores.len();
     let by_level = |a: &usize, b: &usize| level(*a).total_cmp(&level(*b));
-    let to = all.clone().filter(can_take).min_by(by_level)?;
+    let mut able: Vec<_> = all.clone().filter(can_take).collect();
+    able.sort_by(by_level);
+    let emptiest = *able.first()?;
+    let taker = |at: usize, room: f64| Taker {
+        number: stores[at].number,
+        room,
+    };
 
     let has_to_leave = |at: &usize| {
         let store = &stores[*at];
         store.can_move && store.is_leaving && store.share > 0.0
     };
     if let Some(from) = all.clone().find(has_to_leave) {
+        // Those with more room get more of it.
+        let all_free: f64 = able.iter().map(|at| free(*at)).sum();
+        let part = (weight(&stores[from]) / all_free).min(1.0);
+        let takers = able.iter().map(|at| taker(*at, free(*at) * part));
         return Some(Plan {
             from,
-            to,
             amount: f64::INFINITY,
+            takers: takers.collect(),
+            has_moved: false,
         });
     }
     let can_give = |at: &usize| stores[*at].can_move && !stores[*at].is_leaving;
     let from = all.filter(can_give).max_by(by_level)?;
-    if level(from) - level(to) <= APART {
+    if level(from) - level(emptiest) <= APART {
         return None;
     }
     let average = staying().map(weight).sum::<f64>() / limits;
-    let too_much = (level(from) - average) * stores[from].limit;
-    let too_little = (average - level(to)) * stores[to].limit;
-    let amount = too_much.min(too_little).min(room(to));
-    (amount > 0.0).then_some(Plan { from, to, amount })
+    // Until it is as full as all of them are on average.
+    let missing = |at: usize| (average - level(at)) * stores[at].limit;
+    let mut takers = Vec::with_capacity(able.len() + 1);
+    for at in able {
+        let room = missing(at).min(free(at));
+        if room > 0.0 {
+            takers.push(taker(at, room));
+        }
+    }
+    // A strategy can also say that something stays where it is.
+    takers.push(taker(from, missing(from)));
+    let amount = -missing(from);
+    (amount > 0.0).then_some(Plan {
+        from,
+        amount,
+        takers,
+        has_moved: false,
+    })
 }
 
-/// Chooses the next range to move: one that the old store has, and that the new one can take.
-/// It is at most as wide as this share of all hashes.
-pub(crate) fn choose(
-    from: &Territory,
-    to: &Territory,
-    avoid: &Ranges,
-    share: f64,
-) -> Option<HashRange> {
-    let mut allowed = from.own.clone();
-    for range in to.given.iter().map(|(range, _)| *range).chain(avoid.iter()) {
-        allowed.remove(range);
-    }
-    // A range right after one that the new store has makes that one longer. Otherwise, there
-    // would be more and more of them.
-    let is_next = |range: &HashRange| {
-        let before = range.first.0.checked_sub(1).map(KeyHash);
-        before.is_some_and(|before| to.own.contains(before))
-    };
-    let mut best = allowed
-        .iter()
-        .find(is_next)
-        .or_else(|| allowed.iter().next())?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "it is limited to what fits"
-    )]
-    let width = (share * 2_f64.powi(64)).clamp(1.0, 2_f64.powi(63)) as u64;
-    if share < 1.0 {
-        let last = best.first.0.saturating_add(width - 1);
-        best.last = best.last.min(KeyHash(last));
-    }
-    Some(best)
+/// What becomes of the next partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Choice {
+    /// This one goes to that store, given as a place in the list of stores.
+    Move(Partition, usize),
+    /// None of the stores has room.
+    NoRoom,
+    /// None can move now.
+    Nothing,
 }
 
-fn run(router: &Arc<Router>, pace: Pace, signal: &Signal) {
+/// Which partitions a store can give, and who gets them.
+pub(crate) struct Chooser<'a, P> {
+    /// The store that they come from, as a place in the list of stores.
+    pub from: usize,
+    pub territories: &'a [Arc<Territory>],
+    /// These cannot be moved.
+    pub avoid: &'a Ranges,
+    /// Says who gets a partition, as a place in the list of stores.
+    pub place: P,
+}
+
+impl<P: Fn(Partition) -> Option<usize>> Chooser<'_, P> {
+    /// Whether this store can get this partition now. It must have nothing of it any more.
+    fn can_go(&self, partition: Partition, to: usize) -> bool {
+        let range = partition.range();
+        let mut given = self.territories[to].given.iter();
+        to != self.from
+            && !self.avoid.overlaps(range)
+            && !given.any(|(given, _)| given.overlaps(range))
+    }
+
+    /// The next partition to move. If possible, it comes right after what the new store has. Then
+    /// that range gets longer. Otherwise, there would be more and more ranges.
+    pub fn first(&self) -> Choice {
+        let mut first = Choice::Nothing;
+        for range in self.territories[self.from].own.iter() {
+            for partition in range.partitions().into_iter().flatten().map(Partition) {
+                let Some(to) = (self.place)(partition) else {
+                    return match first {
+                        Choice::Nothing => Choice::NoRoom,
+                        first => first,
+                    };
+                };
+                if !self.can_go(partition, to) {
+                    continue;
+                }
+                let before = partition
+                    .0
+                    .checked_sub(1)
+                    .map(|before| Partition(before).range());
+                if before.is_some_and(|before| self.territories[to].own.overlaps(before)) {
+                    return Choice::Move(partition, to);
+                }
+                if first == Choice::Nothing {
+                    first = Choice::Move(partition, to);
+                }
+                // Those that follow have this one before them.
+                break;
+            }
+        }
+        first
+    }
+
+    /// This partition and those right after it that go to the same store, at most this many.
+    pub fn with_next(&self, first: Partition, to: usize, most: u16) -> HashRange {
+        let own = &self.territories[self.from].own;
+        let mut range = first.range();
+        for next in (first.0..=u16::MAX)
+            .skip(1)
+            .map(Partition)
+            .take(usize::from(most) - 1)
+        {
+            let is_next =
+                own.covers(next.range()) && (self.place)(next) == Some(to) && self.can_go(next, to);
+            if !is_next {
+                break;
+            }
+            range.last = next.range().last;
+        }
+        range
+    }
+}
+
+fn run(router: &Arc<Router>, pace: Pace, placement: &dyn Placement, signal: &Signal) {
     let mut work = Work {
         router,
         pace,
+        placement,
         signal,
         plan: None,
         avoid: Ranges::default(),
         waits: 0,
         steps: 0,
+        busy: vec![false; router.stores().len()],
     };
     loop {
         let start = Instant::now();
@@ -300,14 +389,17 @@ enum Progress {
 struct Work<'a> {
     router: &'a Arc<Router>,
     pace: Pace,
+    placement: &'a dyn Placement,
     signal: &'a Signal,
     plan: Option<Plan>,
-    /// Ranges that could not be moved.
+    /// What could not be moved.
     avoid: Ranges,
     /// How often it has waited for old data to be cleaned up.
     waits: u32,
     /// How many steps were done since the stores saved their memory.
     steps: u32,
+    /// Which stores took part in those steps.
+    busy: Vec<bool>,
 }
 
 impl Work<'_> {
@@ -333,14 +425,12 @@ impl Work<'_> {
         let statuses: Vec<_> = self.stores().iter().map(|store| store.status()).collect();
         let weights = weights(&statuses, is_leaving);
         let is_drain = |plan: &Plan| weights[plan.from].is_leaving;
-        if self
-            .plan
-            .is_some_and(|plan| plan.amount <= 0.0 || is_drain(&plan) != drained.is_some())
-        {
+        let has_ended = |plan: &Plan| plan.amount <= 0.0 || is_drain(plan) != drained.is_some();
+        if self.plan.as_ref().is_some_and(has_ended) {
             self.stop();
         }
-        let plan = match self.plan {
-            Some(plan) => plan,
+        let plan = match &self.plan {
+            Some(plan) => plan.clone(),
             None => {
                 // What was moved still takes up space for a while. Until that is over, nobody
                 // knows how full the stores really are.
@@ -352,7 +442,7 @@ impl Work<'_> {
                 }
                 self.waits = 0;
                 match plan(&weights) {
-                    Some(plan) => *self.plan.insert(plan),
+                    Some(plan) => self.plan.insert(plan).clone(),
                     None if drained.is_some() => {
                         let store_no = self.fullest(drained);
                         return Err(Error::StoreFull(store_no));
@@ -362,48 +452,83 @@ impl Work<'_> {
             }
         };
 
+        let territories: Vec<_> = self
+            .stores()
+            .iter()
+            .map(|store| store.territory())
+            .collect();
+        let chooser = Chooser {
+            from: plan.from,
+            territories: &territories,
+            avoid: &self.avoid,
+            place: |partition| {
+                let taker = self.placement.place(partition, &plan.takers)?;
+                self.at(plan.takers[taker].number)
+            },
+        };
+        let (first, to_at) = match chooser.first() {
+            Choice::Move(first, to) => (first, to),
+            Choice::NoRoom => {
+                self.stop();
+                return match drained {
+                    // It was only an estimate how much each of them would have to take.
+                    Some(_) if plan.has_moved => Ok(Progress::MustWait),
+                    Some(_) => Err(Error::StoreFull(self.fullest(drained))),
+                    None => Ok(Progress::Nothing),
+                };
+            }
+            Choice::Nothing => {
+                // The others still have old data there, or it cannot be read.
+                self.stop();
+                return match drained {
+                    Some(_) if !self.avoid.is_empty() => Err(Error::Unavailable),
+                    Some(_) => Ok(Progress::MustWait),
+                    None => Ok(Progress::Nothing),
+                };
+            }
+        };
         let store = |at: usize| Arc::clone(&self.stores()[at]);
-        let (from, to) = (store(plan.from), store(plan.to));
+        let (from, to) = (store(plan.from), store(to_at));
+        let is_to = |taker: &Taker| taker.number == to.number();
+        let room = plan.takers.iter().find(|taker| is_to(taker));
+        let amount = room.map_or(0.0, |taker| taker.room).min(plan.amount);
+        let most = partitions_with(&weights, plan.from, amount);
+        let range = chooser.with_next(first, to_at, most);
+
         if to.waiting_tables() >= MANY_TABLES {
             if self.steps > 0 {
-                self.save_both(plan);
+                self.save_memory();
             }
             return Ok(Progress::MustWait);
         }
         if to.status().free < 2 * self.pace.step {
             // Another one may have more room.
-            self.stop();
-            return match drained {
-                Some(_) => Err(Error::StoreFull(to.number())),
-                None => Ok(Progress::Nothing),
-            };
+            if let Some(plan) = &mut self.plan {
+                plan.takers.retain(|taker| !is_to(taker));
+            }
+            return Ok(Progress::MustWait);
         }
-        let share = share_for(&weights, plan);
-        let (own, theirs) = (from.territory(), to.territory());
-        let Some(range) = choose(&own, &theirs, &self.avoid, share) else {
-            // The new store still has old data there, or it cannot be read.
-            self.save_both(plan);
-            self.stop();
-            return match drained {
-                Some(_) if !self.avoid.is_empty() => Err(Error::Unavailable),
-                Some(_) => Ok(Progress::MustWait),
-                None => Ok(Progress::Nothing),
-            };
-        };
         for store in [&from, &to] {
             store.set_cleaning(false);
         }
-        match move_range(self.router, plan.from, plan.to, range, self.pace) {
+        match move_range(self.router, plan.from, to_at, range, self.pace) {
             Ok((range, bytes)) => {
                 let assumed = assumed(&weights) * range.share();
                 #[expect(clippy::cast_precision_loss, reason = "it is only an estimate")]
                 let amount = bytes as f64 + assumed;
                 if let Some(plan) = &mut self.plan {
+                    plan.has_moved = true;
                     plan.amount -= amount;
+                    let mut takers = plan.takers.iter_mut();
+                    if let Some(taker) = takers.find(|taker| is_to(taker)) {
+                        taker.room -= amount;
+                    }
                 }
+                self.busy[plan.from] = true;
+                self.busy[to_at] = true;
                 self.steps += 1;
                 if self.steps >= STEPS_UNTIL_SAVED {
-                    self.save_both(plan);
+                    self.save_memory();
                 }
                 Ok(Progress::Moved)
             }
@@ -415,6 +540,12 @@ impl Work<'_> {
                 Err(error)
             }
         }
+    }
+
+    /// The place of the store with this number in the list of stores.
+    fn at(&self, store_no: u32) -> Option<usize> {
+        let mut stores = self.stores().iter();
+        stores.position(|store| store.number() == store_no)
     }
 
     /// The store that is to blame if nothing can be moved.
@@ -429,18 +560,24 @@ impl Work<'_> {
 
     /// Ends the plan. The old data can be cleaned up now.
     fn stop(&mut self) {
-        if let Some(plan) = self.plan.take() {
-            self.save_both(plan);
+        if self.plan.take().is_some() {
+            self.save_memory();
         }
         for store in self.stores() {
             store.set_cleaning(true);
         }
     }
 
-    fn save_both(&mut self, plan: Plan) {
+    /// Saves the memory of all stores that took part in moving something, or that still know of old
+    /// data.
+    fn save_memory(&mut self) {
         self.steps = 0;
-        self.stores()[plan.from].save_memory();
-        self.stores()[plan.to].save_memory();
+        for (at, store) in self.router.stores().iter().enumerate() {
+            let was_busy = std::mem::take(&mut self.busy[at]);
+            if was_busy || !store.territory().given.is_empty() {
+                store.save_memory();
+            }
+        }
     }
 }
 
@@ -449,19 +586,25 @@ fn assumed(weights: &[Weight]) -> f64 {
     staying.map(|store| store.limit).sum::<f64>() * ASSUMED
 }
 
-/// How wide a range can be so that it does not have more than what the plan needs. One step
-/// ends early anyway if there is too much in it.
-fn share_for(weights: &[Weight], plan: Plan) -> f64 {
-    let from = &weights[plan.from];
-    if plan.amount.is_infinite() || from.share <= 0.0 {
-        return 1.0;
-    }
-    let weight = from.used / from.share + assumed(weights);
-    (plan.amount / weight).min(1.0)
+/// How many partitions can move at once so that they do not have more than this amount. A step ends
+/// early anyway if there is too much in them.
+fn partitions_with(weights: &[Weight], from: usize, amount: f64) -> u16 {
+    let from = &weights[from];
+    let weight = from.used / from.share.max(f64::MIN_POSITIVE) + assumed(weights);
+    #[expect(clippy::cast_precision_loss, reason = "the number is small")]
+    let count = amount / weight * Partition::COUNT as f64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "it is limited to what fits"
+    )]
+    let count = count.clamp(1.0, u16::MAX.into()) as u16;
+    count
 }
 
-/// Moves the first part of this range that is not too large for one step. Gives the range that
-/// was moved, and how many bytes it had.
+/// Moves the first partitions of this range, as many as are not too large for one step. If the first
+/// one alone is too large, it moves alone. Gives the range that was moved, and how many bytes it
+/// had.
 fn move_range(
     router: &Arc<Router>,
     from: usize,
@@ -471,8 +614,10 @@ fn move_range(
 ) -> Result<(HashRange, u64), Error> {
     let mut transfer = Transfer::between(&router.stores()[from], &router.stores()[to])?;
     let (range, bytes) = transfer.prepare(range, pace.step, pace.large_step)?;
-    // From here on, commits to these keys wait.
-    let _closed = router.close(range);
+    let partitions = range.partitions();
+    let partitions = partitions.ok_or(Error::Invalid("a partition can only move as a whole"))?;
+    // From here on, commits to these partitions wait.
+    let _closed = router.close(partitions.clone());
     // Those that were started before are done after this. A commit without changes does it.
     let (reply, result) = oneshot::channel();
     router.send_alone(from, Changes::new(), reply);
@@ -480,7 +625,7 @@ fn move_range(
 
     let [give, take] = transfer.copy(range)?;
     let (reply, result) = oneshot::channel();
-    router.hand_over(vec![(from, give), (to, take)], range, to, reply);
+    router.hand_over(vec![(from, give), (to, take)], partitions, to, reply);
     result.blocking_recv().map_err(|_| no_answer())??;
     Ok((range, bytes))
 }

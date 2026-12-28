@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::members::{self, Member, Place, StoreFile};
+use crate::partitions::Partitioner;
+use crate::placement::Placement;
 use crate::problems::{in_store, name, wrong};
 use staticdb_disk::{OpenStore, Opening, Recovery, Settings};
 use staticdb_files::Disk;
@@ -53,12 +55,14 @@ pub(crate) struct Opened {
     /// The number of this opening.
     pub opening: u64,
     pub file: StoreFile,
+    pub partitioner: Box<dyn Partitioner>,
 }
 
-/// Opens all stores, or makes a new database.
+/// Opens all stores, or makes a new database. `placement` gives out the partitions of a new one.
 pub(crate) fn open_stores(
     sources: Vec<Source>,
     settings: Settings,
+    placement: &dyn Placement,
     without_missing: bool,
 ) -> Result<Opened, Error> {
     let mut places = Vec::with_capacity(sources.len());
@@ -67,7 +71,7 @@ pub(crate) fn open_stores(
         let place = Place::open((source.open)()?, source.limit);
         places.push(place.map_err(|error| name(error, &source.name))?);
     }
-    let found = members::find(places, without_missing)?;
+    let found = members::find(places, placement, without_missing)?;
 
     let secret = found.file.hash_secret;
     let openings = for_each(found.stores, |member| {
@@ -108,5 +112,6 @@ pub(crate) fn open_stores(
         missing: found.missing,
         opening,
         file: found.file,
+        partitioner: found.partitioner,
     })
 }

@@ -10,6 +10,7 @@ use std::time::Duration;
 use super::*;
 use crate::opening::OpenDisk;
 use crate::options::Pace;
+use crate::placement::ByRoom;
 use staticdb_disk::testing::{NO_LIMIT, SMALL, with_cache};
 use staticdb_files::Disk;
 use staticdb_files::fake::{FakeDisk, Fault};
@@ -23,6 +24,7 @@ pub(crate) const SMALL_STEPS: Settings = Settings {
         large_step: 30_000,
         check: Duration::from_millis(5),
     },
+    placement: &ByRoom,
 };
 
 /// Options for a cache that keeps nothing, hardly anything or everything.
@@ -35,12 +37,20 @@ pub(crate) fn some_cache(seed: u64) -> Options {
 
 /// Opens a database on these disks, with small tables.
 pub(crate) async fn open(disks: &[FakeDisk], options: Options) -> Result<Database, Error> {
+    open_with(disks, SMALL_STEPS, options).await
+}
+
+pub(crate) async fn open_with(
+    disks: &[FakeDisk],
+    settings: Settings,
+    options: Options,
+) -> Result<Database, Error> {
     let disks = disks.iter().map(|disk| {
         let disk = disk.clone();
         let open: OpenDisk = Box::new(move || Ok(Arc::new(disk) as Arc<dyn Disk>));
         (open, NO_LIMIT)
     });
-    Database::open_disks(disks.collect(), SMALL_STEPS, options).await
+    Database::open_disks(disks.collect(), settings, options).await
 }
 
 pub(crate) fn new_disks(count: u64) -> Vec<FakeDisk> {

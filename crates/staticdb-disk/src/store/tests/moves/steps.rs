@@ -805,3 +805,63 @@ fn moves_do_not_disturb_each_other() {
         assert_eq!(stores.at(2).territory().own, own);
     }
 }
+
+/// How much moves at once always ends where a partition does. A partition that is larger than a step
+/// moves alone, and with all that it has.
+#[test]
+fn a_step_ends_where_a_partition_does() {
+    let mut stores = Stores::new(2, 1, SMALL);
+    for (at, partition) in PARTITIONS.into_iter().enumerate() {
+        let mut changes = Changes::new();
+        for key in keys_in(&[partition]) {
+            // The second half has large values.
+            let size = if at < 4 { 100 } else { BIG };
+            changes.set(key, vec![1; size], DataType::Block).unwrap();
+        }
+        let store = stores.at_mut(0);
+        prepare(store, &mut changes).unwrap();
+        store.commit(&[changes]).unwrap();
+        save_memory(store).unwrap();
+    }
+    let (old, new) = (stores.at(0).shared(), stores.at(1).shared());
+    let from = |first: u16| HashRange {
+        first: Partition(first).range().first,
+        last: KeyHash(u64::MAX),
+    };
+    let prepare = |first: u16, small: u64, large: u64| {
+        let mut transfer = Transfer::new(old, new).unwrap();
+        let (range, bytes) = transfer.prepare(from(first), small, large).unwrap();
+        let partitions = range.partitions().expect("whole partitions");
+        assert_eq!(*partitions.start(), first);
+        (*partitions.end(), bytes)
+    };
+    let big = 4 * BIG as u64;
+    // Each partition ends right before the next one that has something.
+    for most in [0, 1, 400] {
+        let mut first = 0;
+        for next in [1000, 1001, 1002, 30_000, 40_000, 40_001, 65_535]
+            .map(Some)
+            .into_iter()
+            .chain([None])
+        {
+            let is_small = first < 30_000;
+            let (last, bytes) = match is_small {
+                true => prepare(first, most, u64::MAX),
+                false => prepare(first, u64::MAX, most),
+            };
+            assert_eq!(last, next.map_or(u16::MAX, |next: u16| next - 1));
+            let expected = if is_small { 400..500 } else { big..big + 500 };
+            assert!(expected.contains(&bytes), "{bytes}");
+            let Some(next) = next else { break };
+            first = next;
+        }
+    }
+    // With more room, more of them go together.
+    assert_eq!(prepare(0, 500, u64::MAX).0, 1000);
+    assert_eq!(prepare(1000, 1000, u64::MAX).0, 29_999);
+    assert_eq!(prepare(1000, 10_000, big + 1).0, 40_000);
+    let (last, bytes) = prepare(0, u64::MAX, u64::MAX);
+    assert_eq!(last, u16::MAX);
+    assert!((4 * big..5 * big).contains(&bytes));
+    check_slots(stores.at(1));
+}

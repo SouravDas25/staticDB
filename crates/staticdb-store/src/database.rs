@@ -74,7 +74,8 @@ impl Database {
     /// * [`Error::Missing`]: a folder of the database was not given. See
     ///   [`Options::without_missing`].
     /// * [`Error::Damaged`]: a file does not contain what was written to it.
-    /// * [`Error::Invalid`]: the folders do not belong together, or a limit is below 4 GiB.
+    /// * [`Error::Invalid`]: the folders do not belong together, a limit is below 4 GiB, or the
+    ///   database is from a newer version that divides its keys in another way.
     /// * [`Error::Io`]: a folder cannot be used.
     pub async fn open_with(
         folders: impl IntoIterator<Item = Folder>,
@@ -124,14 +125,16 @@ impl Database {
                     cache: options.cache_memory,
                     ..settings.disk
                 };
-                let opened = open_stores(sources, disk, options.without_missing)?;
+                let placement = settings.placement;
+                let opened = open_stores(sources, disk, placement, options.without_missing)?;
                 let (memory, size) = (options.stream_memory, options.stream_buffer);
                 let buffers = BufferPool::new(memory, size, disk.most_small);
                 let router = Arc::new(Router::start(opened, options.largest_value, buffers)?);
                 // Without all stores, nothing can move, and with only one, there is nowhere to
                 // move to.
                 let can_move = router.missing().is_empty() && router.stores().len() > 1;
-                let mover = can_move.then(|| Mover::start(Arc::clone(&router), settings.moving));
+                let start = || Mover::start(Arc::clone(&router), settings.moving, placement);
+                let mover = can_move.then(start);
                 let mover = mover.transpose()?;
                 Ok(Self { mover, router })
             };

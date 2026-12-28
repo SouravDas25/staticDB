@@ -5,8 +5,8 @@
 //! are in one store, that store saves it on its own. Otherwise it is a joint commit, which all
 //! of its stores save together or not at all.
 
-use std::collections::BTreeMap;
 use std::io;
+use std::ops::RangeInclusive;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
@@ -15,18 +15,19 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::members::{self, StoreFile};
 use crate::opening::Opened;
+use crate::partitions::{Partitioner, Table};
 use staticdb_disk::{BufferPool, Changes, QueuePlace, Store, Ticket};
 use staticdb_joint::{JointHead, JointNo, Reply, Then};
-use staticdb_types::{Error, HashRange, KeyHash, KeyHasher, Territory, check_key};
+use staticdb_types::{Error, Partition, check_key, split_key};
 
 /// What everybody shares who works for the database.
 pub(crate) struct Router {
     /// In the order of their numbers.
     stores: Vec<Arc<Store>>,
     missing: Vec<u32>,
-    hasher: KeyHasher,
+    partitioner: Box<dyn Partitioner>,
     routing: RwLock<Routing>,
-    /// Told when a range that was closed for writes is open again.
+    /// Told when partitions that were closed for writes are open again.
     reopened: Notify,
     /// The number of the last joint commit. It is locked while one is put into the queues of
     /// its stores. So all joint commits are in the same order in every queue, and two of them
@@ -41,87 +42,13 @@ pub(crate) struct Router {
 
 /// Where new commits go.
 struct Routing {
-    map: Map,
-    /// Commits to these keys wait, because they are moving to another store.
-    closed: Option<HashRange>,
-}
-
-/// Which store has which keys. It is only a copy of what the stores say themselves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Map {
-    /// Where a range starts, and which store has it, as a place in the list of stores. It ends
-    /// where the next one starts. `None` means that its store is missing.
-    ranges: BTreeMap<KeyHash, Option<usize>>,
-    /// It is another one after every change.
-    version: u64,
+    table: Table,
+    /// Commits to these partitions wait, because they are moving to another store.
+    closed: Option<RangeInclusive<u16>>,
 }
 
 /// The part of a commit for one store, as a place in the list of stores.
 pub(crate) type Part = (usize, Changes);
-
-impl Map {
-    /// Puts together what each store has. Every hash needs exactly one store, unless one is
-    /// missing.
-    pub fn new(
-        stores: impl Iterator<Item = Arc<Territory>>,
-        is_complete: bool,
-    ) -> Result<Self, Error> {
-        let mut all: Vec<(HashRange, usize)> = Vec::new();
-        for (at, territory) in stores.enumerate() {
-            all.extend(territory.own.iter().map(|range| (range, at)));
-        }
-        all.sort_by_key(|(range, _)| range.first);
-        let mut ranges = BTreeMap::new();
-        let mut next = Some(0);
-        for (range, at) in all {
-            let start = next.filter(|next| *next <= range.first.0);
-            let start = start.ok_or_else(|| wrong("two stores have the same keys"))?;
-            if start < range.first.0 {
-                ranges.insert(KeyHash(start), None);
-            }
-            ranges.insert(range.first, Some(at));
-            next = range.last.0.checked_add(1);
-        }
-        if let Some(next) = next {
-            ranges.insert(KeyHash(next), None);
-        }
-        if is_complete && ranges.values().any(Option::is_none) {
-            return Err(wrong("no store has some of the keys"));
-        }
-        Ok(Self { ranges, version: 0 })
-    }
-
-    /// The store that has this key.
-    pub fn find(&self, hash: KeyHash) -> Result<usize, Error> {
-        let (_, store) = self
-            .ranges
-            .range(..=hash)
-            .next_back()
-            .expect("it covers all");
-        store.ok_or(Error::Unavailable)
-    }
-
-    /// Notes that this store has these keys from now on.
-    pub fn change(&mut self, range: HashRange, store: usize) {
-        let after = range.last.0.checked_add(1).map(KeyHash);
-        if let Some(after) = after {
-            let (_, before) = self
-                .ranges
-                .range(..=after)
-                .next_back()
-                .expect("it covers all");
-            let before = *before;
-            self.ranges.insert(after, before);
-        }
-        self.ranges.retain(|first, _| !range.contains(*first));
-        self.ranges.insert(range.first, Some(store));
-        // Neighbours in the same store are one range.
-        let mut last = None;
-        self.ranges
-            .retain(|_, store| last.replace(*store) != Some(*store));
-        self.version += 1;
-    }
-}
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing panics while it holds one of these locks.
@@ -136,17 +63,20 @@ impl Router {
         buffers: Arc<BufferPool>,
     ) -> Result<Self, Error> {
         let is_complete = opened.missing.is_empty();
-        let territories = opened.stores.iter().map(|(store, _)| store.territory());
-        let map = Map::new(territories, is_complete)?;
-        let hasher = opened.stores[0].0.hasher().clone();
+        let territories = opened.stores.iter();
+        let territories = territories.map(|(store, _)| (store.number(), store.territory()));
+        let table = Table::new(territories, is_complete)?;
         let start = |(store, recovery)| Store::start(store, recovery).map(Arc::new);
         let stores = opened.stores.into_iter().map(start);
         let stores = stores.collect::<io::Result<_>>()?;
         Ok(Self {
             stores,
             missing: opened.missing,
-            hasher,
-            routing: RwLock::new(Routing { map, closed: None }),
+            partitioner: opened.partitioner,
+            routing: RwLock::new(Routing {
+                table,
+                closed: None,
+            }),
             reopened: Notify::new(),
             last_joint: Mutex::new(JointNo {
                 opening: opened.opening,
@@ -179,10 +109,16 @@ impl Router {
         self.routing.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Which partition this key is in.
+    fn partition(&self, key: &[u8]) -> Partition {
+        let field = split_key(key).map_or(key, |(field, _)| field);
+        self.partitioner.partition(field)
+    }
+
     /// The store that has this key now.
     pub fn store_of(&self, key: &[u8]) -> Result<&Arc<Store>, Error> {
         check_key(key)?;
-        let at = self.routing().map.find(self.hasher.hash(key))?;
+        let at = self.routing().table.find(self.partition(key))?;
         Ok(&self.stores[at])
     }
 
@@ -190,8 +126,8 @@ impl Router {
         &self.stores
     }
 
-    /// Lets commits to these keys wait until the result is dropped.
-    pub fn close(&self, range: HashRange) -> impl Drop + '_ {
+    /// Lets commits to these partitions wait until the result is dropped.
+    pub fn close(&self, partitions: RangeInclusive<u16>) -> impl Drop + '_ {
         struct Closed<'a>(&'a Router);
         impl Drop for Closed<'_> {
             fn drop(&mut self) {
@@ -201,7 +137,7 @@ impl Router {
             }
         }
         let routing = self.routing.write();
-        routing.unwrap_or_else(PoisonError::into_inner).closed = Some(range);
+        routing.unwrap_or_else(PoisonError::into_inner).closed = Some(partitions);
         Closed(self)
     }
 
@@ -210,12 +146,12 @@ impl Router {
         self.stores[at].send(changes, Ticket::Own(reply), None);
     }
 
-    /// Lets this range move to another store with a joint commit. New commits go there from the
-    /// moment on when readers find it there.
+    /// Lets these partitions move to another store with a joint commit. New commits go there from
+    /// the moment on when readers find them there.
     pub fn hand_over(
         self: &Arc<Self>,
         parts: Vec<Part>,
-        range: HashRange,
+        partitions: RangeInclusive<u16>,
         to: usize,
         reply: Reply,
     ) {
@@ -223,7 +159,7 @@ impl Router {
         let then = move || {
             let routing = inner.routing.write();
             let mut routing = routing.unwrap_or_else(PoisonError::into_inner);
-            routing.map.change(range, to);
+            routing.table.give(partitions, to);
         };
         self.start_joint(parts, Vec::new(), reply, Some(Box::new(then)));
     }
@@ -310,14 +246,11 @@ impl Router {
         }
     }
 
-    /// Splits a commit by where its keys belong. Also gives the version of the map.
+    /// Splits a commit by where its keys belong. Also gives the version of the table.
     fn split(&self, changes: Changes) -> Result<(u64, Vec<Part>), Error> {
         let routing = self.routing();
-        let map = &routing.map;
-        if map.ranges.len() == 1 {
-            return Ok((map.version, vec![(map.find(KeyHash(0))?, changes)]));
-        }
-        let store = |key: &[u8]| map.find(self.hasher.hash(key));
+        let table = &routing.table;
+        let store = |key: &[u8]| table.find(self.partition(key));
         let mut stores = changes.keys().map(store);
         let first = stores.next().expect("there are changes")?;
         let mut is_split = false;
@@ -325,10 +258,10 @@ impl Router {
             is_split |= store? != first;
         }
         if !is_split {
-            return Ok((map.version, vec![(first, changes)]));
+            return Ok((table.version(), vec![(first, changes)]));
         }
         let parts = changes.split(|key| store(key).expect("it was found before"));
-        Ok((map.version, parts))
+        Ok((table.version(), parts))
     }
 
     /// Puts a commit into the queues of its stores, unless its keys have moved since it was
@@ -339,13 +272,13 @@ impl Router {
         mut parts: Vec<Part>,
         mut places: Vec<QueuePlace>,
     ) -> Result<Started, Error> {
-        // As long as this is locked, no keys can move, and none can be closed.
+        // As long as this is locked, no partition can move, and none can be closed.
         let routing = self.routing();
-        if routing.map.version != version {
+        if routing.table.version() != version {
             return Ok(Started::Moved(parts));
         }
-        if let Some(closed) = routing.closed {
-            let is_closed = |key: &[u8]| closed.contains(self.hasher.hash(key));
+        if let Some(closed) = &routing.closed {
+            let is_closed = |key: &[u8]| closed.contains(&self.partition(key).0);
             let has_closed = |part: &Changes| part.keys().any(is_closed);
             if parts.iter().any(|(_, part)| has_closed(part)) {
                 return Ok(Started::Closed(parts));
@@ -414,28 +347,28 @@ impl Router {
     pub fn route(&self, key: &[u8]) -> Result<Route, Error> {
         check_key(key)?;
         Ok(Route {
-            hash: self.hasher.hash(key),
+            partition: self.partition(key),
             last_version: None,
         })
     }
 
     /// The store that has the key now. If it says that it does not, the key has just moved. By
-    /// then, the map knows where to.
+    /// then, the table knows where to.
     pub fn next_store(&self, route: &mut Route) -> Result<&Arc<Store>, Error> {
         let routing = self.routing();
-        let version = Some(routing.map.version);
+        let version = Some(routing.table.version());
         if route.last_version == version {
             return Err(wrong("no store has this key"));
         }
         route.last_version = version;
-        Ok(&self.stores[routing.map.find(route.hash)?])
+        Ok(&self.stores[routing.table.find(route.partition)?])
     }
 }
 
 /// The way to the store that has a key.
 pub(crate) struct Route {
-    hash: KeyHash,
-    /// The version of the map that was used last.
+    partition: Partition,
+    /// The version of the table that was used last.
     last_version: Option<u64>,
 }
 
@@ -444,45 +377,6 @@ enum Started {
     Waiting(oneshot::Receiver<Result<(), Error>>),
     /// Some of its keys are closed for a moment.
     Closed(Vec<Part>),
-    /// The map has changed since the commit was split.
+    /// The table has changed since the commit was split.
     Moved(Vec<Part>),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use staticdb_types::testing::Random;
-
-    /// The map after many random moves is the same as a plain list says.
-    #[test]
-    fn the_map_follows_every_move() {
-        let mut random = Random(8);
-        let mut map = Map {
-            ranges: [(KeyHash(0), Some(0))].into(),
-            version: 0,
-        };
-        // Every hundredth hash of the first thousand, and the last one.
-        let hashes: Vec<_> = (0..1000).step_by(10).chain([u64::MAX]).collect();
-        let mut model = vec![0; hashes.len()];
-        for version in 1..=2000 {
-            let mut ends = [0, 1].map(|_| match random.below(20) {
-                0 => u64::MAX,
-                _ => random.below(1000) as u64,
-            });
-            ends.sort_unstable();
-            let [first, last] = ends.map(KeyHash);
-            let (range, store) = (HashRange { first, last }, random.below(4));
-            map.change(range, store);
-            assert_eq!(map.version, version);
-            for (hash, model) in hashes.iter().zip(&mut model) {
-                if range.contains(KeyHash(*hash)) {
-                    *model = store;
-                }
-                assert_eq!(map.find(KeyHash(*hash)).unwrap(), *model);
-            }
-            // Neighbours are never the same.
-            let stores: Vec<_> = map.ranges.values().collect();
-            assert!(stores.windows(2).all(|two| two[0] != two[1]));
-        }
-    }
 }

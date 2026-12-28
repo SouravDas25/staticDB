@@ -77,9 +77,11 @@ impl Transfer {
         })
     }
 
-    /// Decides how much can move at once, and copies the large values in it. That is the first
-    /// part of the range that has about this many bytes of small or of large values. Everything
-    /// can still change meanwhile. Gives the range, and how many bytes it has.
+    /// Decides how much can move at once, and copies the large values in it. These are the first
+    /// partitions of the range that have about this many bytes of small or of large values. There
+    /// is always at least one, and always all of it, however large it is. The range has to start
+    /// where a partition does. Everything can still change meanwhile. Gives the part of the range
+    /// that can move, and how many bytes it has.
     pub fn prepare(
         &mut self,
         mut range: HashRange,
@@ -95,12 +97,13 @@ impl Transfer {
             if !clearing.is_needed(key.key) {
                 return Ok(ControlFlow::Continue(()));
             }
-            // All keys with the same hash have to move together.
+            // All of a partition has to move together.
+            let partition = Partition::of(key.hash);
             let is_enough = small_bytes >= most_small || large_bytes >= most_large;
-            if is_enough && last != Some(key.hash) {
+            if is_enough && last.is_some_and(|last| last != partition) {
                 return Ok(ControlFlow::Break(()));
             }
-            last = Some(key.hash);
+            last = Some(partition);
             small_bytes += (key.key.len() + entry.bytes.len()) as u64;
             if let Some(pointer) = pointer(entry) {
                 large_bytes += pointer.size;
@@ -109,7 +112,8 @@ impl Transfer {
             Ok(ControlFlow::Continue(()))
         })?;
         if let Some(next) = next {
-            range.last = KeyHash(next.0 - 1);
+            // The partition of this key is the first one that stays.
+            range.last = KeyHash(Partition::of(next).range().first.0 - 1);
         }
         for (key, owner) in large {
             // It may have been replaced since.

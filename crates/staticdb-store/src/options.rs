@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::placement::{ByRoom, Placement};
+
 /// A folder for a part of the database. Several of them are only useful on different SSDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -82,12 +84,14 @@ impl Default for Options {
 pub(crate) struct Settings {
     pub disk: staticdb_disk::Settings,
     pub moving: Pace,
+    pub placement: &'static dyn Placement,
 }
 
 impl Settings {
     pub const NORMAL: Self = Self {
         disk: staticdb_disk::Settings::NORMAL,
         moving: Pace::NORMAL,
+        placement: &ByRoom,
     };
 }
 

@@ -9,9 +9,11 @@ use std::sync::Mutex;
 use tokio::sync::oneshot;
 
 use super::super::*;
-use crate::mover::choose;
+use crate::mover::{Choice, Chooser};
 use crate::opening::{Opened, open_stores};
-use crate::router::{Map, lock};
+use crate::partitions::Table;
+use crate::placement::ByRoom;
+use crate::router::lock;
 use staticdb_disk::testing::{
     Answer, Change, NO_LIMIT, Objects, SMALL, Waiting, check_readers, check_slots, objects, read,
     waiting, with_cache,
@@ -20,7 +22,7 @@ use staticdb_disk::{OpenStore, Ticket, Transfer};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_joint::{JointHead, JointNo, Reply, Then, Wake};
 use staticdb_types::testing::{ODD_GROUP, Random, in_group, odd_key};
-use staticdb_types::{DataType, HashRange, Key, KeyHash};
+use staticdb_types::{DataType, HashRange, Key, KeyHash, Partition};
 
 /// How many keys the commits share.
 const KEYS: usize = 60;
@@ -58,7 +60,7 @@ struct Stores {
     stores: Vec<(usize, OpenStore)>,
     queues: Vec<VecDeque<Waiting>>,
     /// A move changes it at the moment when readers can see it.
-    map: Arc<Mutex<Map>>,
+    table: Arc<Mutex<Table>>,
     /// The range that is moving, and how that ends.
     moving: Option<(HashRange, oneshot::Receiver<Result<(), Error>>)>,
     /// How many moves were finished.
@@ -88,7 +90,15 @@ fn open(disks: &[FakeDisk], missing: Option<usize>, seed: u64) -> Result<Opened,
         .enumerate()
         .filter(|(at, _)| Some(*at) != missing);
     let sources = there.map(|(_, disk)| source(disk)).collect();
-    open_stores(sources, with_cache(SMALL, seed), true)
+    open_stores(sources, with_cache(SMALL, seed), &ByRoom, true)
+}
+
+/// This also fails if a store has only a part of a partition.
+fn table(opened: &Opened) -> Arc<Mutex<Table>> {
+    let stores = opened.stores.iter();
+    let stores = stores.map(|(store, _)| (store.number(), store.territory()));
+    let table = Table::new(stores, opened.missing.is_empty()).unwrap();
+    Arc::new(Mutex::new(table))
 }
 
 impl Stores {
@@ -97,11 +107,8 @@ impl Stores {
             .map(|at| FakeDisk::new(seed + at))
             .collect();
         let opened = open(&disks, None, seed).unwrap();
-        let map = Map::new(
-            opened.stores.iter().map(|(store, _)| store.territory()),
-            true,
-        );
         Self {
+            table: table(&opened),
             queues: disks.iter().map(|_| VecDeque::new()).collect(),
             stores: opened
                 .stores
@@ -109,7 +116,6 @@ impl Stores {
                 .map(|(store, _)| store)
                 .enumerate()
                 .collect(),
-            map: Arc::new(Mutex::new(map.unwrap())),
             moving: None,
             moved: 0,
             last_joint: JointNo {
@@ -131,7 +137,8 @@ impl Stores {
 
     /// Which disk this key is on.
     fn place(&self, key: &[u8]) -> Option<usize> {
-        let store = lock(&self.map).find(self.hash(key)).ok()?;
+        let partition = Partition::of(self.hash(key));
+        let store = lock(&self.table).find(partition).ok()?;
         Some(self.stores[store].0)
     }
 
@@ -244,11 +251,17 @@ impl Stores {
         let to = (from + 1 + random.below(self.stores.len() - 1)) % self.stores.len();
         let shared = |at: usize| Arc::clone(self.stores[at].1.shared());
         let (old, new) = (shared(from), shared(to));
-        let share = if random.chance(20) { 1.0 } else { 0.02 };
-        let avoid = staticdb_types::Ranges::default();
-        let Some(range) = choose(&old.territory(), &new.territory(), &avoid, share) else {
+        let most = if random.chance(20) { u16::MAX } else { 1300 };
+        let chooser = Chooser {
+            from: 0,
+            territories: &[old.territory(), new.territory()],
+            avoid: &staticdb_types::Ranges::default(),
+            place: |_| Some(1),
+        };
+        let Choice::Move(first, _) = chooser.first() else {
             return;
         };
+        let range = chooser.with_next(first, 1, most);
         let Ok(mut step) = Transfer::new(&old, &new) else {
             return;
         };
@@ -273,8 +286,9 @@ impl Stores {
             return;
         };
         let (reply, result) = oneshot::channel();
-        let map = Arc::clone(&self.map);
-        let then = move || lock(&map).change(range, to);
+        let table = Arc::clone(&self.table);
+        let partitions = range.partitions().expect("only whole partitions move");
+        let then = move || lock(&table).give(partitions, to);
         let parts = vec![(self.stores[from].0, give), (self.stores[to].0, take)];
         self.start_joint(parts, reply, Some(Box::new(then)));
         self.moving = Some((range, result));
@@ -444,9 +458,7 @@ impl Stores {
         self.stores.clear();
         self.queues.iter_mut().for_each(VecDeque::clear);
         let opened = open(&disks, missing, self.seed).unwrap();
-        let shared = opened.stores.iter().map(|(store, _)| store.territory());
-        let map = Map::new(shared, missing.is_none()).unwrap();
-        self.map = Arc::new(Mutex::new(map));
+        self.table = table(&opened);
         self.moving = None;
         let there = (0..disks.len()).filter(|at| Some(*at) != missing);
         let stores = opened.stores.into_iter().map(|(store, _)| store);
@@ -516,7 +528,7 @@ impl Stores {
             Answer::OnDisk(search) => shared.search(&search, &mut file)?,
         };
         let Found::Here(value) = found.without_version() else {
-            panic!("the map is wrong");
+            panic!("the table is wrong");
         };
         Ok(value.map(|value| read(value, &mut file)))
     }

@@ -1,7 +1,9 @@
 //! Which folders belong to a database, and what happens if some are missing, new or wrong.
 
 use super::*;
+use crate::members::{Members, StoreFile, write};
 use staticdb_types::testing::Random;
+use staticdb_types::{HashRange, KeyHash, Partition, Ranges};
 
 const STORE: &str = "STORE";
 
@@ -209,23 +211,89 @@ async fn commits_without_a_store_file_are_damage() {
     assert!(matches!(error, Error::Damaged { .. }), "{error}");
 }
 
-/// The space of a new database is divided like the limits.
-#[test]
-fn larger_disks_get_more_keys() {
-    use crate::members::divide;
-    let share = |limits: &[u64]| -> Vec<f64> {
-        let all = divide(limits);
-        let ranges = all.iter().flat_map(|own| own.iter());
-        let together: staticdb_types::Ranges = ranges.collect();
-        assert!(together.covers(staticdb_types::HashRange::ALL));
-        all.iter().map(staticdb_types::Ranges::share).collect()
+/// The disks of a database whose stores have these keys, whatever they are.
+fn disks_with(stores: &[Ranges]) -> Vec<FakeDisk> {
+    let disks = new_disks(stores.len() as u64);
+    let file = StoreFile {
+        database_id: [1; 16],
+        hash_secret: [2; 16],
+        members: Members {
+            version: 1,
+            next_no: 9,
+            stores: (1..).take(disks.len()).map(|no| (no, [3; 16])).collect(),
+        },
+        partitioner: "hash".to_owned(),
     };
-    let is_near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
-    assert!(is_near(&share(&[7]), &[1.0]));
-    assert!(is_near(&share(&[1, 1, 2]), &[0.25, 0.25, 0.5]));
-    assert!(is_near(&share(&[1 << 50, 1 << 48]), &[0.8, 0.2]));
-    let huge = [1 << 60; 3];
-    assert!(is_near(&share(&huge), &[1.0 / 3.0; 3]));
+    for ((disk, own), store_no) in disks.iter().zip(stores).zip(1..) {
+        staticdb_disk::create(disk, store_no, own.clone()).unwrap();
+        write(disk, store_no, &file).unwrap();
+    }
+    disks
+}
+
+/// Otherwise two disks could answer for the same key, or none.
+#[tokio::test]
+async fn every_partition_has_to_be_on_one_disk_as_a_whole() {
+    let range = |first: u64, last: u64| -> Ranges {
+        let (first, last) = (KeyHash(first), KeyHash(last));
+        [HashRange { first, last }].into_iter().collect()
+    };
+    let end = Partition(7000).range().last.0;
+    let good = disks_with(&[range(0, end), range(end + 1, u64::MAX)]);
+    let database = open(&good, Options::default()).await.unwrap();
+    database.commit(set("key", *b"value")).await.unwrap();
+    database.close().await;
+
+    let next = Partition(7001).range().last.0;
+    for bad in [
+        // The middle one is nowhere, on both, or in two parts.
+        [range(0, end), range(next + 1, u64::MAX)],
+        [range(0, next), range(end + 1, u64::MAX)],
+        [range(0, end + 5), range(end + 6, u64::MAX)],
+        // Something is missing at the start or at the end.
+        [range(1, end), range(end + 1, u64::MAX)],
+        [range(next + 1, u64::MAX), range(end + 1, next)],
+        [range(0, end), Ranges::default()],
+        [HashRange::ALL, HashRange::ALL].map(|all| [all].into_iter().collect()),
+    ] {
+        let disks = disks_with(&bad);
+        let error = error(open(&disks, Options::default()).await);
+        assert!(matches!(error, Error::Damaged { .. }), "{error}");
+    }
+    // While a disk is missing, two others can still have the same.
+    let same = [range(0, end), range(0, end), range(end + 1, u64::MAX)];
+    let disks = disks_with(&same);
+    let error = error(open(&disks[..2], without_missing()).await);
+    assert!(matches!(error, Error::Damaged { .. }), "{error}");
+}
+
+/// A newer version can find keys in another way. Nobody else may guess where they are.
+#[tokio::test]
+async fn an_unknown_partitioner_is_refused() {
+    let (disks, _) = filled(2).await;
+    let rename = |disk: &FakeDisk, name: &str| {
+        let (store_no, mut file) = StoreFile::read(&disk.read(STORE)).unwrap();
+        assert_eq!(file.partitioner, "hash");
+        file.partitioner = name.to_owned();
+        disk.overwrite(STORE, &file.encode(store_no));
+    };
+    let all: Vec<_> = disks.iter().map(FakeDisk::after_kill).collect();
+    all.iter().for_each(|disk| rename(disk, "ranges of text"));
+    // Not even a new folder is added.
+    for disks in [all.clone(), [&all[..], &new_disks(1)].concat()] {
+        let steps = disks.iter().map(FakeDisk::steps).sum::<u64>();
+        let error = error(open(&disks, Options::default()).await);
+        let expected = "the database divides its keys in a way";
+        assert!(error.to_string().starts_with(expected), "{error}");
+        assert!(matches!(error, Error::Invalid(_)));
+        // Only the names were made safe.
+        let now = disks.iter().map(FakeDisk::steps).sum::<u64>();
+        assert_eq!(now - steps, disks.len() as u64);
+    }
+    // They have to agree.
+    rename(&disks[1], "ranges of text");
+    let error = error(open(&disks, Options::default()).await);
+    assert!(matches!(error, Error::Invalid(_)), "{error}");
 }
 
 #[tokio::test]

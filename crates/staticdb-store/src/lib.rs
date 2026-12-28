@@ -16,6 +16,8 @@ mod members;
 mod mover;
 mod opening;
 mod options;
+mod partitions;
+mod placement;
 mod problems;
 mod router;
 

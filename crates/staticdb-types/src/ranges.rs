@@ -1,5 +1,7 @@
 //! Ranges of key hashes, and partitions.
 
+use std::ops::RangeInclusive;
+
 use crate::bytes::{Input, Problem};
 use crate::hash::{Bound, KeyHash};
 
@@ -44,6 +46,13 @@ impl HashRange {
         self.last.0.checked_add(1) == Some(other.first.0)
     }
 
+    /// The numbers of the partitions in this range, or `None` if it has only a part of one.
+    pub fn partitions(self) -> Option<RangeInclusive<u16>> {
+        let [first, last] = [self.first, self.last].map(Partition::of);
+        let is_whole = self.first == first.range().first && self.last == last.range().last;
+        is_whole.then_some(first.0..=last.0)
+    }
+
     /// Which share of all hashes this is.
     #[expect(clippy::cast_precision_loss, reason = "it is only an estimate")]
     pub fn share(self) -> f64 {
@@ -56,6 +65,9 @@ impl HashRange {
 pub struct Partition(pub u16);
 
 impl Partition {
+    /// How many there are.
+    pub const COUNT: usize = 1 << u16::BITS;
+
     /// How many bits of a hash come after its partition.
     const REST: u32 = u64::BITS - u16::BITS;
 
@@ -151,6 +163,16 @@ impl Ranges {
 
     /// Adds a range. Nothing happens to what is there already.
     pub fn add(&mut self, mut range: HashRange) {
+        // Long lists are put together in order. Then only the last one matters.
+        if let Some(last) = self.0.last_mut()
+            && last.last < range.first
+        {
+            match last.is_followed_by(range) {
+                true => last.last = range.last,
+                false => self.0.push(range),
+            }
+            return;
+        }
         self.0.retain(|own| {
             let touches =
                 own.overlaps(range) || own.is_followed_by(range) || range.is_followed_by(*own);
@@ -315,5 +337,25 @@ mod tests {
         write_ranges(&mut out, &ranges);
         assert_eq!(out.len(), 4 + 2 * 16);
         assert_eq!(read_ranges(&mut Input(&out)), Ok(ranges));
+    }
+
+    #[test]
+    fn a_range_knows_whether_it_has_whole_partitions() {
+        let [one, other] = [7, 9].map(|number| Partition(number).range());
+        let whole = range(one.first.0, other.last.0);
+        assert_eq!(whole.partitions(), Some(7..=9));
+        assert_eq!(one.partitions(), Some(7..=7));
+        assert_eq!(HashRange::ALL.partitions(), Some(0..=u16::MAX));
+        assert_eq!(HashRange::ALL.partitions().unwrap().len(), Partition::COUNT);
+        let (first, last) = (whole.first.0, whole.last.0);
+        for (first, last) in [
+            (first - 1, last),
+            (first + 1, last),
+            (first, last - 1),
+            (first, last + 1),
+            (first + 1, first + 1),
+        ] {
+            assert_eq!(range(first, last).partitions(), None);
+        }
     }
 }
