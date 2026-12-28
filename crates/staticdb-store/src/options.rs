@@ -63,7 +63,8 @@ pub struct Options {
     /// up to about 256 MiB more for each folder.
     pub cache_memory: usize,
     /// Open the database although some of its folders are missing. Everything that only they
-    /// could tell gives [`Error::Unavailable`](crate::Error::Unavailable).
+    /// could tell gives [`Error::Unavailable`](crate::Error::Unavailable). Until all of them are
+    /// back, no collection can be created and no folder added or emptied.
     pub without_missing: bool,
 }
 

@@ -118,6 +118,11 @@ impl Database {
         Arc::clone(staticdb_disk::testing::shared(store))
     }
 
+    #[cfg(test)]
+    pub(crate) const fn router(&self) -> &Arc<Router> {
+        &self.router
+    }
+
     async fn start(
         sources: Vec<Source>,
         settings: Settings,

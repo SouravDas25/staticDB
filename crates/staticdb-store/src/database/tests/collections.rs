@@ -624,12 +624,13 @@ async fn nobody_has_to_wait_for_a_new_collection() {
             1 => database.close().await,
             _ => drop(database),
         }
-        release.join().unwrap();
+        // After closing, another program can open the folder, so nothing may be written any more.
         let start = Instant::now();
         while lists(&disks).iter().any(|list| list.len() != 1) {
             assert!(end == 2 && start.elapsed() < Duration::from_secs(10));
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        release.join().unwrap();
     }
 }
 
@@ -858,6 +859,27 @@ async fn there_can_be_many_collections() {
     assert!(database.collection("new").is_some());
     assert!(database.collection(&name(COUNT)).is_some());
     database.close().await;
+}
+
+/// Past a limit, a list would not fit in one group of the file any more. Before that, a new one is
+/// refused, and nothing is written.
+#[test]
+fn a_million_collections_are_the_most() {
+    let disks = new_disks(1);
+    Quiet::open(&disks, false).unwrap();
+    let entries: Vec<_> = (1..1_000_000)
+        .map(|number| entry(number, Keys::Plain, &number.to_string()))
+        .collect();
+    make_list(&disks[0], 1, &entries).unwrap();
+    let mut database = Quiet::open(&disks, false).unwrap();
+    let last = database.create("the last one", Keys::Plain).unwrap();
+    assert_eq!(last.number, CollectionNo(1_000_000));
+    let steps = disks[0].steps();
+    let result = database.create("one too many", Keys::Plain);
+    assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
+    // The others can still be found.
+    assert_eq!(database.create("77", Keys::Plain).unwrap().number.0, 77);
+    assert_eq!(disks[0].steps(), steps);
 }
 
 /// Runs something without any async runtime.

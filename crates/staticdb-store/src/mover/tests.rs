@@ -637,6 +637,67 @@ async fn empty_and_remove(options: Options) {
     database.close().await;
 }
 
+/// A partition moves while a commit to it waits, at two different moments: because the partition is
+/// closed, and because the queue of the old store is full. Either way, the commit goes to the new
+/// store, together with the large value that is still on the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_follows_its_partition() {
+    let disks = new_disks(2);
+    // Nothing moves by itself.
+    let settings = Settings {
+        moving: Pace {
+            check: Duration::from_secs(1000),
+            ..SMALL_STEPS.moving
+        },
+        ..SMALL_STEPS
+    };
+    let database = open_with(&disks, settings, Options::default()).await;
+    let database = Arc::new(database.unwrap());
+    let plain = plain(&database).await;
+    let router = Arc::clone(database.router());
+    let bytes = Random(1).bytes(50_000);
+    for is_closed in [true, false] {
+        let key = key_in(&database, 1, u32::from(is_closed));
+        database.commit(set(&plain, &key, *b"old")).await.unwrap();
+        let upload = plain.upload(&key, &bytes[..], None).await.unwrap();
+        let mut changes = Changes::new();
+        let result = changes.set_uploaded(&plain, &key, upload, DataType::Block);
+        result.unwrap();
+        let partition = router.route(key.as_bytes()).partition();
+        let mut places = Vec::new();
+        if !is_closed {
+            while let Ok(place) =
+                tokio::time::timeout(Duration::from_millis(100), router.stores()[0].place()).await
+            {
+                places.push(place.unwrap());
+            }
+        }
+        let closed = is_closed.then(|| router.close(partition.0..=partition.0));
+        let commit = {
+            let database = Arc::clone(&database);
+            tokio::spawn(async move { database.commit(changes).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!commit.is_finished());
+        // Moving it closes and opens it too.
+        let mover = Arc::clone(&router);
+        let step = move || move_range(&mover, 0, 1, partition.range(), settings.moving);
+        let (range, _) = tokio::task::spawn_blocking(step).await.unwrap().unwrap();
+        assert_eq!(range, partition.range());
+        drop((closed, places));
+        commit.await.unwrap().unwrap();
+        assert_eq!(value(&plain, &key).await.unwrap(), bytes);
+        let large = database
+            .stores()
+            .into_iter()
+            .map(|store| store.large_values);
+        let count = if is_closed { 1 } else { 2 };
+        assert_eq!(large.collect::<Vec<_>>(), [0, count]);
+    }
+    drop(router);
+    Arc::into_inner(database).unwrap().close().await;
+}
+
 /// Taking an empty store off the list fails, but one disk has the new list already. Whatever moved
 /// back to that store would be lost, because it does not belong to the database any more after the
 /// next opening.

@@ -1,7 +1,8 @@
 //! The store of StaticDB: spreads a database over one or more folders, usually one on each SSD.
 //!
-//! It decides which of them gets what, and moves data between them. Everything about a single
-//! one is in `staticdb-disk`.
+//! It has the list of collections, turns the address of an object into a key, decides which folder
+//! gets what, and moves data between them. Everything about a single one is in `staticdb-disk`, which
+//! only knows keys and bytes.
 //!
 //! Only `staticdb` is meant for programs. This crate can change at any time.
 
