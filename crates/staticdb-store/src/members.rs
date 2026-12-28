@@ -111,14 +111,14 @@ fn make(places: Vec<Place>) -> Result<Found, Error> {
             place.disk.flush_names("")?;
         }
     }
-    let mut limits = Vec::new();
+    let mut limits = Vec::with_capacity(places.len());
     for place in &places {
         limits.push(match place.limit {
             Some(limit) => limit,
             None => place.disk.total_space()? / 10 * 8,
         });
     }
-    let mut stores = Vec::new();
+    let mut stores = Vec::with_capacity(places.len());
     for (place, store_no) in places.iter().zip(1..) {
         stores.push((store_no, random(&*place.disk)?));
     }
@@ -164,7 +164,7 @@ pub(crate) fn divide(limits: &[u64]) -> Vec<Ranges> {
         let end = (limits << 64) / total.max(1);
         u64::try_from(end.saturating_sub(1)).unwrap_or(u64::MAX)
     };
-    let mut all = Vec::new();
+    let mut all = Vec::with_capacity(limits.len());
     for (at, limit) in limits.iter().enumerate() {
         before += u128::from(*limit);
         let last = if at + 1 == limits.len() {
@@ -246,7 +246,7 @@ fn join(places: Vec<Place>, mut file: StoreFile, without_missing: bool) -> Resul
             },
         ));
     }
-    let mut stores = Vec::new();
+    let mut stores = Vec::with_capacity(known.len());
     for (store_no, place) in known {
         let version = place.file.as_ref().map(|(_, own)| own.members.version);
         if version != Some(file.members.version) {

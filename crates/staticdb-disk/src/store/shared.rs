@@ -57,6 +57,7 @@ pub struct Shared {
     /// `visible`.
     pub(super) large: RwLock<LargeValues>,
     pub(super) most_small: usize,
+    pub(super) most_unflushed: u64,
     pub(super) space: Space,
     /// Held while an upload checks for room and takes it. Otherwise several could take the
     /// same room, and there would be too little left for merging.
@@ -467,6 +468,11 @@ impl Shared {
 
     pub const fn most_small(&self) -> usize {
         self.most_small
+    }
+
+    /// After how many bytes an upload starts a flush.
+    pub const fn most_unflushed(&self) -> u64 {
+        self.most_unflushed
     }
 
     /// Makes sure that everything written to the page file so far stays there.

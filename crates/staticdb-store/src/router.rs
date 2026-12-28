@@ -10,13 +10,12 @@ use std::io;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
-use crate::options::Options;
 use crate::problems::{VALUE_TOO_LARGE, no_answer, wrong};
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Notify, oneshot};
 
 use crate::members::{self, StoreFile};
 use crate::opening::Opened;
-use staticdb_disk::{Changes, QueuePlace, STREAM_MEMORY, Store, Ticket};
+use staticdb_disk::{BufferPool, Changes, QueuePlace, Store, Ticket};
 use staticdb_joint::{JointHead, JointNo, Reply, Then};
 use staticdb_types::{Error, HashRange, KeyHash, KeyHasher, Territory, check_key};
 
@@ -34,8 +33,8 @@ pub(crate) struct Router {
     /// can never wait for each other.
     last_joint: Mutex<JointNo>,
     largest_value: u64,
-    /// How many streams can still be opened, because each one takes some memory.
-    streams: Arc<Semaphore>,
+    /// The memory for all streams.
+    buffers: Arc<BufferPool>,
     /// What the `STORE` files say. Stores that are not in it any more are empty.
     file: Mutex<StoreFile>,
 }
@@ -131,7 +130,11 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Router {
     /// Starts the threads of all stores.
-    pub fn start(opened: Opened, options: &Options) -> Result<Self, Error> {
+    pub fn start(
+        opened: Opened,
+        largest_value: u64,
+        buffers: Arc<BufferPool>,
+    ) -> Result<Self, Error> {
         let is_complete = opened.missing.is_empty();
         let territories = opened.stores.iter().map(|(store, _)| store.territory());
         let map = Map::new(territories, is_complete)?;
@@ -139,7 +142,6 @@ impl Router {
         let start = |(store, recovery)| Store::start(store, recovery).map(Arc::new);
         let stores = opened.stores.into_iter().map(start);
         let stores = stores.collect::<io::Result<_>>()?;
-        let streams = (options.stream_memory / STREAM_MEMORY).clamp(1, Semaphore::MAX_PERMITS);
         Ok(Self {
             stores,
             missing: opened.missing,
@@ -150,8 +152,8 @@ impl Router {
                 opening: opened.opening,
                 count: 0,
             }),
-            largest_value: options.largest_value,
-            streams: Arc::new(Semaphore::new(streams)),
+            largest_value,
+            buffers,
             file: Mutex::new(opened.file),
         })
     }
@@ -164,9 +166,8 @@ impl Router {
         self.largest_value
     }
 
-    /// How many streams can still be opened, because each one takes some memory.
-    pub const fn streams(&self) -> &Arc<Semaphore> {
-        &self.streams
+    pub const fn buffers(&self) -> &Arc<BufferPool> {
+        &self.buffers
     }
 
     /// Whether only one store belongs to the database.
@@ -242,7 +243,7 @@ impl Router {
             let stores = self.stores.iter().enumerate();
             stores.filter(|(_, store)| store.number() != store_no)
         };
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(self.stores.len());
         for (at, _) in others().filter(|(_, store)| !self.is_removed(store.number())) {
             let (reply, result) = oneshot::channel();
             self.send_alone(at, Changes::new(), reply);
@@ -286,7 +287,7 @@ impl Router {
             let (version, mut parts) = self.split(changes)?;
             for (at, part) in &mut parts {
                 self.stores[*at]
-                    .prepare(part, &self.stores, &self.streams)
+                    .prepare(part, &self.stores, &self.buffers)
                     .await?;
             }
             let mut places = Vec::with_capacity(parts.len());

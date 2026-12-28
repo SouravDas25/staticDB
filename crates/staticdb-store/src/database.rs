@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use crate::mover::Mover;
 use crate::opening::{Source, open_stores};
 use crate::router::Router;
-use staticdb_disk::{Changes, Found, Recovery, Status, Upload, ValueStream};
+use staticdb_disk::{BufferPool, Changes, Found, Recovery, Status, Upload, ValueStream};
 use staticdb_files::RealDisk;
 use staticdb_types::{Error, Object};
 
@@ -125,7 +125,9 @@ impl Database {
                     ..settings.disk
                 };
                 let opened = open_stores(sources, disk, options.without_missing)?;
-                let router = Arc::new(Router::start(opened, &options)?);
+                let (memory, size) = (options.stream_memory, options.stream_buffer);
+                let buffers = BufferPool::new(memory, size, disk.most_small);
+                let router = Arc::new(Router::start(opened, options.largest_value, buffers)?);
                 // Without all stores, nothing can move, and with only one, there is nowhere to
                 // move to.
                 let can_move = router.missing().is_empty() && router.stores().len() > 1;
@@ -177,6 +179,9 @@ impl Database {
     /// Give the size if it is known. Then there is certain to be room for all of it, and an
     /// upload that ends too early is noticed.
     ///
+    /// Unless the size is known to be under 255 KiB, it waits if too many streams are open. See
+    /// [`Options::stream_memory`].
+    ///
     /// If this fails or the caller stops waiting, nothing is left behind.
     ///
     /// ```no_run
@@ -213,9 +218,8 @@ impl Database {
         if size.is_some_and(|size| size > router.largest_value()) {
             return Err(VALUE_TOO_LARGE);
         }
-        // It is only closed together with the database.
-        let _memory = router.streams().acquire().await;
-        router.count_refused(store.upload(input, size, router.largest_value()).await)
+        let upload = store.upload(input, size, router.largest_value(), router.buffers());
+        router.count_refused(upload.await)
     }
 
     /// The object of this key, or `None` if there is none. It never waits for commits. The key
@@ -264,7 +268,7 @@ impl Database {
         let mut route = self.router.route(key)?;
         loop {
             let store = self.router.next_store(&mut route)?;
-            let found = store.get_stream(key, self.router.streams()).await;
+            let found = store.get_stream(key, self.router.buffers()).await;
             let found = found.map_err(|error| in_store(error, store.number()))?;
             if let Found::Here(value) = found {
                 return Ok(value);

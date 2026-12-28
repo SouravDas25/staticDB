@@ -21,6 +21,7 @@
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod buffers;
 mod cache;
 mod changes;
 mod compaction;
@@ -40,11 +41,12 @@ mod transfer;
 mod wal;
 mod worker;
 
+pub use buffers::BufferPool;
 pub use changes::{Changes, Upload};
 pub use queue::QueuePlace;
 pub use space::Fill;
 pub use store::{Found, Opening, Settings, Store as OpenStore, Ticket, create};
-pub use stream::{STREAM_MEMORY, ValueStream};
+pub use stream::ValueStream;
 pub use transfer::Transfer;
 pub use wal::Recovery;
 pub use worker::{Status, Store};

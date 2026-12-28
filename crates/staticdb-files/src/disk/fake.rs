@@ -33,6 +33,14 @@ pub enum Fault {
     Broken(u64),
 }
 
+/// What can be made to wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Read,
+    Write,
+    Flush,
+}
+
 #[derive(Clone)]
 pub struct FakeDisk(Arc<Mutex<State>>);
 
@@ -44,8 +52,10 @@ struct State {
     name_changes: Vec<NameChange>,
     files: Vec<Contents>,
     fault: Fault,
-    /// Writing and flushing wait for a while.
-    is_held: bool,
+    /// These wait for a while.
+    held: Vec<Work>,
+    /// How many calls wait now.
+    waiting: usize,
     /// Files cannot be made longer with `set_size`, as on a full disk.
     is_full: bool,
     /// How much fits on the disk.
@@ -153,7 +163,8 @@ impl FakeDisk {
             name_changes: Vec::new(),
             files: Vec::new(),
             fault: Fault::None,
-            is_held: false,
+            held: Vec::new(),
+            waiting: 0,
             is_full: false,
             capacity: usize::MAX / 2,
             steps: 0,
@@ -202,26 +213,39 @@ impl FakeDisk {
 
     /// Until this is dropped, writing and flushing wait.
     pub fn hold(&self) -> impl Drop {
+        self.hold_only(&[Work::Write, Work::Flush])
+    }
+
+    /// Until this is dropped, these wait. Only one can be there at a time.
+    pub fn hold_only(&self, work: &[Work]) -> impl Drop + use<> {
         struct Held(FakeDisk);
         impl Drop for Held {
             fn drop(&mut self) {
-                self.0.state().is_held = false;
+                self.0.state().held.clear();
             }
         }
-        self.state().is_held = true;
+        self.state().held = work.to_vec();
         Held(self.clone())
     }
 
-    /// The same, once the disk is not held.
-    fn state_for_step(&self) -> MutexGuard<'_, State> {
-        loop {
-            let state = self.state();
-            if !state.is_held {
-                return state;
+    /// How many calls wait because the disk is held.
+    pub fn waiting(&self) -> usize {
+        self.state().waiting
+    }
+
+    /// The same as [`FakeDisk::state`], once this kind of work is not held.
+    fn state_for(&self, work: Work) -> MutexGuard<'_, State> {
+        let mut state = self.state();
+        if state.held.contains(&work) {
+            state.waiting += 1;
+            while state.held.contains(&work) {
+                drop(state);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                state = self.state();
             }
-            drop(state);
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            state.waiting -= 1;
         }
+        state
     }
 
     pub fn power_is_off(&self) -> bool {
@@ -239,7 +263,8 @@ impl FakeDisk {
             name_changes: state.name_changes.clone(),
             files: state.files.clone(),
             fault: Fault::None,
-            is_held: false,
+            held: Vec::new(),
+            waiting: 0,
             is_full: false,
             capacity: state.capacity,
             steps: 0,
@@ -281,7 +306,8 @@ impl FakeDisk {
             name_changes: Vec::new(),
             files,
             fault: Fault::None,
-            is_held: false,
+            held: Vec::new(),
+            waiting: 0,
             is_full: false,
             capacity: state.capacity,
             steps: 0,
@@ -538,13 +564,13 @@ struct FakeFile {
 
 impl DiskFile for FakeFile {
     fn read_at(&self, buffer: &mut [u8], position: u64) -> io::Result<usize> {
-        let state = self.disk.state();
+        let state = self.disk.state_for(Work::Read);
         let position = usize::try_from(position).unwrap();
         Ok(state.files[self.file].now.read(buffer, position))
     }
 
     fn write_at(&self, bytes: &[u8], position: u64) -> io::Result<usize> {
-        let mut state = self.disk.state_for_step();
+        let mut state = self.disk.state_for(Work::Write);
         let end = usize::try_from(position).unwrap() + bytes.len();
         state.check_room(self.file, end)?;
         let step = state.step();
@@ -585,7 +611,7 @@ impl DiskFile for FakeFile {
     }
 
     fn flush(&self) -> io::Result<()> {
-        let mut state = self.disk.state_for_step();
+        let mut state = self.disk.state_for(Work::Flush);
         let step = state.step();
         state.flushes += 1;
         let forget = matches!((&step, state.fault), (Step::Fail, Fault::Forget(_)));
