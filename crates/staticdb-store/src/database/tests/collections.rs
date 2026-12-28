@@ -548,10 +548,14 @@ async fn every_store_is_needed_to_create_something() {
 /// or dropped right after that.
 #[tokio::test]
 async fn nobody_has_to_wait_for_a_new_collection() {
-    for end in 0..3 {
-        let disks = new_disks(2);
+    // With one disk, there is nobody who moves data and also needs the list.
+    for (count, end) in [1, 2]
+        .into_iter()
+        .flat_map(|count| [0, 1, 2].map(|end| (count, end)))
+    {
+        let disks = new_disks(count);
         let database = open(&disks, Options::default()).await.unwrap();
-        let gate = disks[1].hold_only(&[Work::Write, Work::Flush]);
+        let gate = disks[disks.len() - 1].hold_only(&[Work::Write, Work::Flush]);
         {
             let mut create = pin!(database.create_collection("orders", Keys::Plain));
             let wait = Duration::from_millis(50);

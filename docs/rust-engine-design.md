@@ -2290,7 +2290,7 @@ These need nothing above them:
   in many cases first without one of its disks. What was confirmed or seen once is there with the same
   number, and all disks have the same list.
 - **Random lives,** in which disks are also added, and opening is interrupted. 800 of them are part of the
-  usual tests. `COLLECTION_LIVES=<count>` does more. By hand, 24,000 were done, in which 189,000 calls were
+  usual tests. `COLLECTION_LIVES=<count>` does more. By hand, 24,000 were done, in which 149,000 calls were
   confirmed. Nothing was lost or mixed up.
 - **Two failures in a row,** and then the newest list is missing. A collection that was used meanwhile is
   also in that list.
@@ -2321,15 +2321,17 @@ These need nothing above them:
 - **A whole database against a simple model.** Collections are created, commits change several objects in
   several of them, partitions move, disks are added, emptied and left out, and each life ends in a crash.
   Then everything on all disks is compared with the model. 120 of them, with six lives each, are part of
-  the usual tests. `WORLDS=<first>..<last>` does more. By hand, 3,000 were done, with 417,000 confirmed
-  commits. The first ones found an old mistake: a store could get data after it was off the list.
+  the usual tests. `WORLDS=<first>..<last>` does more. By hand, 4,500 were done, with 626,000 confirmed
+  commits, the last 1,500 after the collections were moved into `STORE`. The first ones found an old mistake: a store could get data after it was off the list.
 - **With threads.** Tasks change objects in two collections all the time, and others create collections and
   use them at once, while data moves to new disks.
 - **Balance.** Fill one SSD past its warning level. Partitions must move to the others until it is
   below it again.
 - **Deliberate breaks.** Forty rules about partitions, collections, addresses and commits were broken, one
   at a time. The tests noticed thirty-five at once, and four more after tests for them were added or made
-  stricter. The last one made no difference.
+  stricter. The last one made no difference. After the collections were moved into `STORE`, fifteen rules
+  about that were broken. The tests noticed fourteen at once, and the last one after its test was made
+  stricter.
 - **Speed.** Measure writes with one, two and more SSDs. This is the check that several
   SSDs actually help.
 
