@@ -455,6 +455,18 @@ impl Work<'_> {
             }
         };
 
+        // Some of them cannot take anything right now. What stays where it is needs nothing.
+        let (mut takers, mut is_waiting) = (Vec::with_capacity(plan.takers.len()), false);
+        for taker in &plan.takers {
+            let store = self.router.numbered(taker.number)?;
+            if self.at(taker.number) == Some(plan.from) {
+                takers.push(taker.clone());
+            } else if store.waiting_tables() >= MANY_TABLES {
+                is_waiting = true;
+            } else if store.status().free >= 2 * self.pace.step {
+                takers.push(taker.clone());
+            }
+        }
         let territories: Vec<_> = self
             .stores()
             .iter()
@@ -465,17 +477,27 @@ impl Work<'_> {
             territories: &territories,
             avoid: &self.avoid,
             place: |partition| {
-                let taker = self.placement.place(partition, &plan.takers)?;
-                self.at(plan.takers[taker].number)
+                let taker = self.placement.place(partition, &takers)?;
+                self.at(takers[taker].number)
             },
         };
         let (first, to_at) = match chooser.first() {
             Choice::Move(first, to) => (first, to),
+            // It was only an estimate how much each of them would have to take. With a new plan,
+            // those that are ready can take more.
+            Choice::NoRoom if drained.is_some() && plan.has_moved => {
+                self.stop();
+                return Ok(Progress::MustWait);
+            }
+            Choice::NoRoom if is_waiting => {
+                if self.steps > 0 {
+                    self.save_memory();
+                }
+                return Ok(Progress::MustWait);
+            }
             Choice::NoRoom => {
                 self.stop();
                 return match drained {
-                    // It was only an estimate how much each of them would have to take.
-                    Some(_) if plan.has_moved => Ok(Progress::MustWait),
                     Some(_) => Err(Error::StoreFull(self.fullest(drained))),
                     None => Ok(Progress::Nothing),
                 };
@@ -493,24 +515,10 @@ impl Work<'_> {
         let store = |at: usize| Arc::clone(&self.stores()[at]);
         let (from, to) = (store(plan.from), store(to_at));
         let is_to = |taker: &Taker| taker.number == to.number();
-        let room = plan.takers.iter().find(|taker| is_to(taker));
+        let room = takers.iter().find(|taker| is_to(taker));
         let amount = room.map_or(0.0, |taker| taker.room).min(plan.amount);
         let most = partitions_with(&weights, plan.from, amount);
         let range = chooser.with_next(first, to_at, most);
-
-        if to.waiting_tables() >= MANY_TABLES {
-            if self.steps > 0 {
-                self.save_memory();
-            }
-            return Ok(Progress::MustWait);
-        }
-        if to.status().free < 2 * self.pace.step {
-            // Another one may have more room.
-            if let Some(plan) = &mut self.plan {
-                plan.takers.retain(|taker| !is_to(taker));
-            }
-            return Ok(Progress::MustWait);
-        }
         for store in [&from, &to] {
             store.set_cleaning(false);
         }
