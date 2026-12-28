@@ -5,12 +5,12 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 
 use super::*;
-use crate::clearing::Marks;
+use crate::clearing::{Marks, look_through, write_again};
 use crate::levels::Part;
 use crate::store::layers::Layers;
 use staticdb_files::PAGES;
 use staticdb_files::testing::{SLOT, SLOT_DATA, position};
-use staticdb_types::Partition;
+use staticdb_types::{Bound, Partition};
 
 /// Larger than what sorted tables have.
 const BIG: usize = SMALL.most_small + 1000;
@@ -428,6 +428,52 @@ fn a_new_table_keeps_its_place() {
     bench.restart();
     assert_eq!(bench.finish(), 1);
     assert_eq!(bench.parts().len(), 3);
+}
+
+/// The front of a table can have been merged into a deeper level already. It does not count any more,
+/// and it is not written again.
+#[test]
+fn what_was_merged_already_is_left_out() {
+    let mut bench = Bench::new(UNMERGED);
+    bench.put("red", 0..10, 100);
+    bench.put("blue", 0..10, 100);
+    bench.save();
+    bench.clear("red");
+    let shared = bench.shared();
+    let mut file = shared.open_file().unwrap();
+    let all = bench.parts().remove(0);
+    let objects = scan(shared, &all, &mut file);
+    assert_eq!(objects.len(), 20);
+    let clearing = shared.clearing();
+    for (at, (first, ..)) in objects.iter().enumerate() {
+        let start = Bound {
+            hash: shared.hasher.hash(first),
+            key: Some(first.clone()),
+        };
+        let part = Part {
+            start,
+            ..all.clone()
+        };
+        let (gone, left): (Vec<_>, Vec<_>) = objects[at..]
+            .iter()
+            .cloned()
+            .partition(|(key, ..)| !bench.gone.is_needed(key));
+
+        let questions = clearing.ask(ClearingNo(0));
+        let (hasher, closing) = (&shared.hasher, &shared.closing);
+        let found = look_through(&part, &questions, hasher, &mut file, closing).unwrap();
+        assert_eq!(found.bytes > 0, !gone.is_empty());
+        assert_eq!(found.all_bytes == found.bytes, left.is_empty());
+        let pages = &shared.pages;
+        let table = write_again(&part, true, &questions, pages, hasher, &mut file, closing);
+        let written = table.unwrap().map(|table| Part {
+            table: Arc::new(table),
+            start: Bound::START,
+            ..all.clone()
+        });
+        let written = written.map(|part| scan(shared, &part, &mut file));
+        assert_eq!(written.unwrap_or_default(), left);
+    }
 }
 
 /// Every key is asked for once for each number, and nobody asks again after a restart.

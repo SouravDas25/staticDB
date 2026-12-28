@@ -2109,8 +2109,8 @@ These need nothing above them:
   1 million confirmed commits. Nothing was lost, and no disk ever said too much.
 - **With threads.** Many tasks use one collection after another while their partitions go round between
   three disks. A disk without anything to do finishes, and closing does not wait for it.
-- **Deliberate breaks.** Thirty-six rules were broken, one at a time. The tests noticed thirty at once, and
-  the other six after tests for them were added or made stricter.
+- **Deliberate breaks.** Forty-one rules were broken, one at a time. The tests noticed thirty-four at once,
+  and the other seven after tests for them were added or made stricter.
 
 **Space limits**
 
