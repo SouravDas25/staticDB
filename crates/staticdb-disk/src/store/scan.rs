@@ -9,16 +9,31 @@ use crate::levels::Part;
 use crate::memtable::Newest;
 use crate::table::{Cursor, Entry, Kind};
 use staticdb_files::PageFile;
-use staticdb_types::{Bound, Error, HashRange, HashedKey, Key, KeyHash};
+use staticdb_types::{Bound, CommitNo, Error, HashRange, HashedKey, Key, KeyHash};
 
 impl Shared {
-    /// Passes on the current object of each key in this range. It gives the hash of the first
-    /// key that was not passed on, if `use_object` ends it before the end.
+    /// The same as [`Shared::scan_versions`] for whoever does not need the versions.
     pub fn scan(
         &self,
         range: HashRange,
         file: &mut PageFile,
         mut use_object: impl FnMut(&HashedKey<'_>, &Entry<'_>) -> Result<ControlFlow<()>, Error>,
+    ) -> Result<Option<KeyHash>, Error> {
+        self.scan_versions(range, file, |key, _, entry| use_object(key, entry))
+    }
+
+    /// Passes on the current object of each key in this range, with the commit that saved it. It
+    /// gives the hash of the first key that was not passed on, if `use_object` ends it before the
+    /// end.
+    pub fn scan_versions(
+        &self,
+        range: HashRange,
+        file: &mut PageFile,
+        mut use_object: impl FnMut(
+            &HashedKey<'_>,
+            CommitNo,
+            &Entry<'_>,
+        ) -> Result<ControlFlow<()>, Error>,
     ) -> Result<Option<KeyHash>, Error> {
         let (layers, limit) = self.now();
         let start = Bound {
@@ -78,15 +93,18 @@ impl Shared {
                 let (key, entry) = (cursor.key(), cursor.entry());
                 let flow = match entry.kind {
                     Kind::Delete => ControlFlow::Continue(()),
-                    Kind::Put | Kind::PutLarge => use_object(&key, &entry)?,
+                    Kind::Put | Kind::PutLarge => use_object(&key, cursor.commit_no(), &entry)?,
                 };
                 (key.hash, flow)
             } else {
-                let ((_, key), (_, stored)) = memory.peek().expect("it comes first");
+                let ((_, key), (commit_no, stored)) = memory.peek().expect("it comes first");
                 let key = self.hasher.with_hashes(key);
                 let flow = match stored {
                     None => ControlFlow::Continue(()),
-                    Some(stored) => use_object(&key, &Entry::new(Some(stored), &mut place))?,
+                    Some(stored) => {
+                        let entry = Entry::new(Some(stored), &mut place);
+                        use_object(&key, *commit_no, &entry)?
+                    }
                 };
                 (key.hash, flow)
             };

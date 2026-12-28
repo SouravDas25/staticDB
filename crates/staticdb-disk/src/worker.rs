@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::buffers::{BufferPool, read_full};
 use crate::changes::{Changes, Upload, Uploaded};
 use crate::entries::{MAX_ENTRIES, MOST_ENTRY_HEAD};
+use crate::handover::{Copied, Handover, Note};
 use crate::queue::{Queue, QueuePlace, Received};
 use crate::space::Fill;
 use crate::store;
@@ -31,7 +32,9 @@ use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
 use staticdb_joint::Wake;
-use staticdb_types::{CommitNo, Error, Object, Territory, Version};
+use staticdb_types::{
+    CommitNo, Error, Leaving, MoveNo, Moving, Object, Partition, Territory, Version,
+};
 
 /// How many commits can wait, and how many reads. Past that, callers wait for a place in the
 /// queue.
@@ -260,12 +263,83 @@ impl Store {
     /// Puts a commit into the queue. If the writer is gone, whoever waits for the commit gets
     /// an error.
     pub fn send(&self, changes: Changes, ticket: Ticket, place: Option<QueuePlace>) {
-        let waiting = Waiting {
-            changes,
-            ticket,
-            refused: None,
-        };
-        let _ = self.jobs.send(Job::Commit(waiting, place));
+        let _ = self
+            .jobs
+            .send(Job::Commit(Waiting::new(changes, ticket), place));
+    }
+
+    /// The first step of moving partitions away: no commit from after this can change them. Reads go
+    /// on. The answer comes once every commit from before is visible. With it, a
+    /// [`Transfer`](crate::Transfer) can copy everything.
+    ///
+    /// This is only in memory. After a restart, or with [`Store::open_partitions`], they can be
+    /// changed again. On each store, the numbers have to go up.
+    pub fn close_partitions(
+        &self,
+        number: MoveNo,
+        partitions: impl IntoIterator<Item = Partition>,
+    ) -> oneshot::Receiver<Result<Moving, Error>> {
+        let (waiting, result) = Waiting::closing(number, partitions, self.number());
+        // If the writer is gone, nobody answers.
+        let _ = self.jobs.send(Job::Commit(waiting, None));
+        result
+    }
+
+    /// Gives a move up. The other store has to drop its copy, if it has one.
+    pub fn open_partitions(&self, number: MoveNo) -> oneshot::Receiver<Result<(), Error>> {
+        let (waiting, result) = Waiting::reopening(number);
+        let _ = self.jobs.send(Job::Commit(waiting, None));
+        result
+    }
+
+    /// The second step, on the new store: notes that it has a complete copy. Nobody can read it yet.
+    pub fn save_copy(&self, copy: Copied) -> oneshot::Receiver<Result<(), Error>> {
+        self.save_note(Ok(Handover::Copied(Arc::new(copy))))
+    }
+
+    /// The third step, on the old store. It decides the move, so the other store must have saved its
+    /// copy before. From now on, this store never changes the partitions again, but still reads
+    /// them.
+    ///
+    /// After [`Error::ResultUnknown`], nobody knows who has them. Then neither store may do anything
+    /// about this move until both were opened again. After any other error, nothing has happened.
+    pub fn give_partitions(
+        &self,
+        moving: &Moving,
+        to: u32,
+    ) -> oneshot::Receiver<Result<(), Error>> {
+        self.save_note(Ok(Handover::Note(Note::Given(Leaving {
+            number: moving.number,
+            to,
+            ranges: moving.ranges.clone(),
+        }))))
+    }
+
+    /// The fourth step, on the new store: its copy counts from now on, and the partitions can be
+    /// changed here. New versions are higher than any on the old store.
+    pub fn own_copy(&self, number: MoveNo) -> oneshot::Receiver<Result<(), Error>> {
+        self.save_note(self.shared.owning(number))
+    }
+
+    /// Instead of the third step: the copy is gone. The old store must not have given the partitions
+    /// away.
+    pub fn drop_copy(&self, number: MoveNo) -> oneshot::Receiver<Result<(), Error>> {
+        self.save_note(Ok(Handover::Note(Note::Dropped(number))))
+    }
+
+    /// The last step, on the old store, once the new one has them and nobody reads them here any
+    /// more. Their data is cleaned up.
+    pub fn release_partitions(&self, number: MoveNo) -> oneshot::Receiver<Result<(), Error>> {
+        self.save_note(Ok(Handover::Note(Note::Released(number))))
+    }
+
+    fn save_note(&self, handover: Result<Handover, Error>) -> oneshot::Receiver<Result<(), Error>> {
+        let (reply, result) = oneshot::channel();
+        match handover.and_then(Changes::handing_over) {
+            Ok(changes) => self.send(changes, Ticket::Own(reply), None),
+            Err(error) => drop(reply.send(Err(error))),
+        }
+        result
     }
 
     /// Saves these changes if all of these checks hold when it is their turn. If not, nothing is

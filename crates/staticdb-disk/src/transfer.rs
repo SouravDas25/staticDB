@@ -1,8 +1,13 @@
 //! Moves keys from one store to another.
 //!
-//! The data of a range is copied to the new store as a finished sorted table. Then a joint
-//! commit hands the range over, all or nothing. So every key has exactly one owner at every
-//! moment, also after a crash. Until that commit, nothing refers to the copy.
+//! Their data is copied to the new store as a finished sorted table. There are two ways to go on:
+//!
+//! - A joint commit hands a range over, all or nothing. Until then, nothing refers to the copy. The
+//!   objects get new versions.
+//! - Whole partitions move with one note after another, which each store saves alone. See
+//!   [`crate::handover`]. The objects keep their versions.
+//!
+//! So every key has exactly one owner at every moment, also after a crash.
 
 use std::collections::HashMap;
 use std::io;
@@ -10,18 +15,23 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::changes::Changes;
-use crate::handover::{Handover, Taken};
+use crate::handover::{Copied, Handover, Taken};
 use crate::store::Shared;
 use crate::stored::{Pointer, Stored};
-use crate::table::Entry;
+use crate::table::{Entry, Table};
 use crate::worker::Store;
 use staticdb_files::{OwnerId, PageFile, Place, Unflushed};
-use staticdb_types::{Error, HashRange, KeyHash, KeyId};
+use staticdb_types::{
+    CommitNo, Error, HashRange, HashedKey, KeyHash, KeyId, Moving, Partition, Ranges,
+};
 
 /// Copies of large values that are on the new disk already.
 type Copies = HashMap<(KeyId, OwnerId), (Unflushed, OwnerId)>;
 
-/// Moves one range of keys from one store to another.
+/// The objects that were copied: a table, unless there are none, and the large values.
+type Objects = (Option<Arc<Table>>, Vec<(KeyId, KeyHash, Arc<Place>)>);
+
+/// Copies keys from one store to another.
 pub struct Transfer {
     old: Arc<Shared>,
     new: Arc<Shared>,
@@ -92,6 +102,19 @@ impl Transfer {
         Ok((range, small_bytes + large_bytes))
     }
 
+    /// Copies the large values in these partitions, while everything can still change. Gives how
+    /// many bytes the partitions have.
+    pub fn prepare_partitions(
+        &mut self,
+        partitions: impl IntoIterator<Item = Partition>,
+    ) -> Result<u64, Error> {
+        let mut bytes = 0;
+        for range in partitions.into_iter().collect::<Ranges>().iter() {
+            bytes += self.prepare(range, u64::MAX, u64::MAX)?.1;
+        }
+        Ok(bytes)
+    }
+
     fn copy_large(&mut self, value: &Place) -> Result<(Unflushed, OwnerId), Error> {
         let mut writing = self.new.start_upload(Some(value.size()))?;
         let mut done = 0;
@@ -121,16 +144,49 @@ impl Transfer {
     }
 
     fn take(&mut self, range: HashRange) -> Result<Taken, Error> {
-        let (old, new) = (Arc::clone(&self.old), Arc::clone(&self.new));
-        let hasher = old.hasher();
         // These objects are older than anything that the new store will ever have for their
         // keys. The number only has to be one that its readers can see.
-        let commit_no = new.last_commit();
+        let commit_no = self.new.last_commit();
+        let ranges = [range].into_iter().collect();
+        let (table, large) = self.copy_objects(&ranges, Some(commit_no))?;
+        Ok(Taken {
+            range,
+            table,
+            large,
+        })
+    }
+
+    /// Writes everything in these partitions to the new store, after the old one has closed them.
+    /// Every object keeps its version. The new store does not know about the copy until it has
+    /// saved it.
+    pub fn copy_closed(mut self, moving: &Moving) -> Result<Copied, Error> {
+        if moving.from != self.old.store_no() {
+            return Err(Error::Invalid("another store has closed these partitions"));
+        }
+        let (table, large) = self.copy_objects(&moving.ranges, None)?;
+        Ok(Copied {
+            moving: moving.clone(),
+            table,
+            large,
+        })
+    }
+
+    /// Copies all objects in these ranges. They keep their versions, unless all of them get the
+    /// number of this commit.
+    fn copy_objects(
+        &mut self,
+        ranges: &Ranges,
+        as_commit: Option<CommitNo>,
+    ) -> Result<Objects, Error> {
+        let (old, new) = (Arc::clone(&self.old), Arc::clone(&self.new));
+        let hasher = old.hasher();
+        // The versions of another store can be any numbers, and nobody knows the lowest one yet.
+        let lowest = as_commit.unwrap_or(CommitNo(0));
         let mut builder = None;
         let mut large = Vec::new();
         let mut scan_file = old.open_file()?;
-        old.scan(range, &mut scan_file, |key, entry| {
-            let builder = builder.get_or_insert_with(|| new.builder(commit_no));
+        let mut copy = |key: &HashedKey<'_>, commit_no: CommitNo, entry: &Entry<'_>| {
+            let builder = builder.get_or_insert_with(|| new.builder(lowest));
             let mut place = [0; _];
             let stored;
             let mut entry = *entry;
@@ -153,21 +209,21 @@ impl Transfer {
                 large.push((id, key.hash, copy.0));
                 entry = Entry::new(Some(&stored), &mut place);
             }
-            let result = builder.add(key, commit_no, entry);
+            let result = builder.add(key, as_commit.unwrap_or(commit_no), entry);
             result.map_err(|error| new.not_written(error))?;
             Ok(ControlFlow::Continue(()))
-        })?;
+        };
+        for range in ranges.iter() {
+            old.scan_versions(range, &mut scan_file, &mut copy)?;
+        }
         let table = builder.map(|builder| builder.finish()).transpose();
         let table = table.map_err(|error| new.not_written(error))?;
         // One flush for everything.
         let flushed = new.flush()?;
         let large = large.into_iter();
         let large = large.map(|(id, hash, value)| (id, hash, Arc::new(value.after(&flushed))));
-        Ok(Taken {
-            range,
-            table: table.map(|table| Arc::new(table.after(&flushed))),
-            large: large.collect(),
-        })
+        let table = table.map(|table| Arc::new(table.after(&flushed)));
+        Ok((table, large.collect()))
     }
 }
 

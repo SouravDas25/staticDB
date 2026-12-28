@@ -24,6 +24,7 @@ mod checks;
 mod commits;
 mod layers;
 mod opening;
+mod planned;
 mod scan;
 mod shared;
 

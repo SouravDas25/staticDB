@@ -2,7 +2,7 @@
 //! under "File formats" in the design document.
 
 use crate::changes::{Change, Changes, MAX_CHANGES};
-use crate::handover::{Handover, HandoverInfo};
+use crate::handover::HandoverInfo;
 use crate::stored::{Pointer, Stored};
 use staticdb_files::{Group, PlaceInfo};
 use staticdb_joint::{JointHead, Settled, read_joint_no, write_joint_no};
@@ -119,7 +119,7 @@ pub struct Commit {
     pub joint: Option<JointHead>,
     /// What is saved for each key, and the place of a large value. `None` deletes the key.
     pub changes: Vec<(Key, Option<Stored>, Option<PlaceInfo>)>,
-    pub handover: Option<HandoverInfo>,
+    pub handover: Option<Box<HandoverInfo>>,
 }
 
 fn read_entry(input: &mut Input<'_>) -> Result<Entry, Problem> {
@@ -154,16 +154,17 @@ fn read_entry(input: &mut Input<'_>) -> Result<Entry, Problem> {
     let mut changes = Vec::new();
     let mut handover = None;
     while let Some(&kind) = input.0.first() {
-        if ![Handover::GIVE, Handover::TAKE].contains(&kind) {
+        if !HandoverInfo::has_kind(kind) {
             changes.push(read_change(&mut input)?);
             continue;
         }
-        if input.u32() != Some(kind.into()) || joint.is_none() || handover.is_some() {
+        if input.u32() != Some(kind.into()) || handover.is_some() {
             return Err("a handover is in the wrong place");
         }
         let size = input.u32().ok_or(SHORT)? as usize;
         let value = input.take(size).ok_or(SHORT)?;
-        handover = Some(HandoverInfo::read(kind, value)?);
+        let read = HandoverInfo::read(kind, value, joint.is_some())?;
+        handover = Some(Box::new(read));
     }
     Ok(Entry::Commit(Commit {
         number,
@@ -224,11 +225,13 @@ fn length(length: usize) -> [u8; 4] {
 mod tests {
     use super::*;
     use crate::changes::{Upload, Uploaded};
+    use crate::handover::{Copied, CopyInfo, Handover, Note, next_commit};
     use staticdb_files::fake::FakeDisk;
     use staticdb_files::testing::{SLOT, place_info};
     use staticdb_files::{GROUP_HEAD, Marker, OwnerId, Pages, Room, write_group};
     use staticdb_joint::JointNo;
     use staticdb_types::testing::all_kinds_of_keys;
+    use staticdb_types::{KeyId, Leaving, MoveNo, Moving, Partition};
 
     const MARKER: Marker = *b"\xFFmarker!";
 
@@ -341,6 +344,124 @@ mod tests {
             handover: None,
         };
         assert_eq!(entries, [Entry::Settled(settled), Entry::Commit(commit)]);
+    }
+
+    /// A copy from another store, without a table. Its large values are 100,000 bytes long.
+    fn copied(disk: &FakeDisk, large: u32) -> (Copied, Vec<PlaceInfo>) {
+        Pages::create(disk, 1).unwrap();
+        let pages = Pages::open(std::sync::Arc::new(disk.clone()), 1, SLOT).unwrap();
+        let mut other = pages.start();
+        pages.reserve(&mut other, Room::For(10 * SLOT)).unwrap();
+        drop(other);
+        let infos = (0..large)
+            .map(|at| place_info(OwnerId(70 + u64::from(at)), 100_000, &[(1 + 2 * at, 2)]));
+        let infos: Vec<_> = infos.collect();
+        let places = infos.iter().zip(20..).map(|(info, id)| {
+            let place = pages.claim(info).unwrap();
+            let hash = Partition(3).range().first;
+            (KeyId(id), hash, std::sync::Arc::new(place))
+        });
+        let copied = Copied {
+            moving: Moving {
+                number: MoveNo {
+                    opening: 1,
+                    count: 2,
+                },
+                from: 5,
+                ranges: [3, 7].map(Partition).into_iter().collect(),
+                last_commit: CommitNo(6),
+            },
+            table: None,
+            large: places.collect(),
+        };
+        (copied, infos)
+    }
+
+    /// Each note is alone in its commit, and only one of them says by itself from where the numbers
+    /// go on.
+    #[test]
+    fn notes_about_moves_come_back() {
+        let disk = FakeDisk::new(1);
+        let (copied, infos) = copied(&disk, 2);
+        let moving = copied.moving.clone();
+        let number = moving.number;
+        let copy = CopyInfo {
+            table: None,
+            large: copied
+                .large
+                .iter()
+                .zip(infos)
+                .map(|((id, hash, _), info)| (*id, *hash, info))
+                .collect(),
+        };
+        let leaving = Leaving {
+            number,
+            to: 8,
+            ranges: moving.ranges.clone(),
+        };
+        let notes = [
+            (7, 16 + 4 + 4 + 32, Note::Given(leaving)),
+            (8, 16 + 8, Note::Owns(number, CommitNo(6))),
+            (9, 16, Note::Dropped(number)),
+            (10, 16, Note::Released(number)),
+        ];
+        let notes = notes.map(|(kind, size, note)| {
+            let info = HandoverInfo::Note(note.clone());
+            (kind, size, Handover::Note(note), info)
+        });
+        // The move, no table, and the two large values with their lengths.
+        let size = 16 + 4 + 8 + 4 + 32 + 4 + 2 * (4 + 24 + 16 + 8);
+        let first = (
+            6,
+            size,
+            Handover::Copied(std::sync::Arc::new(copied)),
+            HandoverInfo::Copied(moving, copy),
+        );
+        for (kind, size, handover, info) in std::iter::once(first).chain(notes) {
+            let next = match handover.note() {
+                Some(Note::Owns(..)) => 7,
+                _ => 4,
+            };
+            assert_eq!(next_commit(CommitNo(3), handover.note()), CommitNo(next));
+            assert_eq!(next_commit(CommitNo(9), handover.note()), CommitNo(10));
+            let changes = Changes::handing_over(handover).unwrap();
+            assert_eq!(changes.size(), 8 + size);
+            let mut out = Vec::new();
+            write_commits(&mut out, [(CommitNo(9), None, &changes)]);
+            assert_eq!(out.len(), 16 + 8 + size);
+            assert_eq!(out[16..20], [kind, 0, 0, 0]);
+            assert_eq!(out[20..24], length(size));
+            assert_eq!([24, 32].map(|at| out[at]), [1, 2]);
+            let read = |entries: &[u8]| super::entries(&Group { number: 1, entries });
+            let commit = Commit {
+                number: CommitNo(9),
+                joint: None,
+                changes: Vec::new(),
+                handover: Some(Box::new(info)),
+            };
+            assert_eq!(read(&out), Ok(vec![Entry::Commit(commit)]));
+            // It is never cut off, longer, twice in a commit or a part of a joint one.
+            let resized = |entry: &[u8]| {
+                let mut entry = entry.to_vec();
+                let rest = length(entry.len() - 16);
+                entry[12..16].copy_from_slice(&rest);
+                read(&entry)
+            };
+            for cut in 17..out.len() {
+                assert!(resized(&out[..cut]).is_err(), "{kind}, cut {cut}");
+            }
+            assert!(resized(&[&out[..], &out[16..]].concat()).is_err());
+            let mut longer = [&out[..], &[0; 3]].concat();
+            longer[20..24].copy_from_slice(&length(size + 3));
+            assert!(resized(&longer).is_err());
+            let head = JointHead {
+                number: JointNo::default(),
+                stores: [1].into(),
+            };
+            let mut out = Vec::new();
+            write_commits(&mut out, [(CommitNo(9), Some(&head), &changes)]);
+            assert!(read(&out).is_err());
+        }
     }
 
     #[test]

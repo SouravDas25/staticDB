@@ -1,6 +1,7 @@
 //! What all threads of a store use: reading, writing large values, saving memory tables and
 //! merging.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,6 +11,7 @@ use std::thread;
 use crate::cache::{Cache, Moment};
 use crate::changes::Changes;
 use crate::compaction::{Borders, Failure, Goal, Limits, Step};
+use crate::handover::{Copied, Handover, Note};
 use crate::large::LargeValues;
 use crate::levels::{Part, Tables};
 use crate::manifest::{Change, MANIFEST, Manifest};
@@ -24,12 +26,12 @@ use staticdb_files::{
 };
 use staticdb_joint::{JointNo, JointPart};
 use staticdb_types::{
-    Bound, CommitNo, DataType, Error, HashedKey, Key, KeyHash, KeyHasher, KeyId, Object, Territory,
-    Version,
+    Bound, CommitNo, DataType, Error, HashedKey, Key, KeyHash, KeyHasher, KeyId, MoveNo, Object,
+    Territory, Version,
 };
 
 use super::commits::Half;
-use super::layers::{FullTable, Layers, Listed};
+use super::layers::{CHECKED, FullTable, Layers, Listed};
 
 /// With more new tables than this, commits are slowed down, so that merging can keep up.
 pub(super) const MANY_NEW_TABLES: usize = 8;
@@ -57,6 +59,9 @@ pub struct Shared {
     /// The current large value of every key that has one. It changes together with
     /// `visible`.
     pub(super) large: RwLock<LargeValues>,
+    /// Complete copies of partitions from other stores that are not in use yet. Reading and merging
+    /// know nothing about them, so if one is dropped, its room is free right away.
+    pub(super) copies: Mutex<BTreeMap<MoveNo, Arc<Copied>>>,
     pub(super) most_small: usize,
     pub(super) most_unflushed: u64,
     pub(super) space: Space,
@@ -316,6 +321,13 @@ impl Shared {
         Arc::clone(&self.now().0.territory)
     }
 
+    /// What to note so that the copy with this number belongs to the store.
+    pub fn owning(&self, number: MoveNo) -> Result<Handover, Error> {
+        let territory = self.territory();
+        let copy = territory.copy(number).map_err(Error::Invalid)?;
+        Ok(Handover::Note(Note::Owns(number, copy.last_commit)))
+    }
+
     /// The page file for one more thread.
     pub fn open_file(&self) -> io::Result<PageFile> {
         self.pages.open_file()
@@ -524,8 +536,8 @@ impl Shared {
         self.cache.objects().len()
     }
 
-    /// How many slots are in use without belonging to a table or to the large value of a
-    /// key.
+    /// How many slots are in use without belonging to a table, to the large value of a key or to a
+    /// copy from another store.
     #[cfg(any(test, feature = "testing"))]
     pub fn unknown_slots(&self) -> u64 {
         use staticdb_files::testing::{slots_for, slots_in_use};
@@ -535,6 +547,12 @@ impl Shared {
         let tables = parts.map(|part| part.table.place().size());
         let values = self.large.read().unwrap();
         let sizes = tables.chain(values.iter().map(|value| value.size()));
+        let copies = lock(&self.copies);
+        let copies = copies.values().flat_map(|copy| {
+            let large = copy.large.iter().map(|(.., place)| place.size());
+            large.chain(copy.table.as_ref().map(|table| table.place().size()))
+        });
+        let sizes = sizes.chain(copies);
         slots_in_use(&self.pages) - sizes.map(slots_for).sum::<u64>()
     }
 
@@ -645,9 +663,11 @@ impl Shared {
             number.opening >= oldest && !part.as_ref().is_some_and(is_over)
         });
         changes.extend(given_up.map(|(number, _)| Change::GivenUp(*number)));
+        let copies = extra.copies.iter();
+        changes.extend(copies.map(|(number, copy)| Change::Copy(*number, copy.clone())));
         if !extra.moves.is_empty() {
             for step in &extra.moves {
-                step.apply(&mut territory);
+                step.apply(&mut territory).expect(CHECKED);
             }
             changes.push(Change::Territory(territory.clone()));
         }

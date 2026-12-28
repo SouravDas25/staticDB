@@ -75,7 +75,8 @@ pub struct Object {
     pub bytes: Arc<[u8]>,
 }
 
-/// The number of a commit. The first one is 1, and each one is 1 higher.
+/// The number of a commit. The first one is 1, and each one is 1 higher. Only a store that takes
+/// over partitions can leave some out, so that it goes on above the store that had them before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitNo(pub u64);
 

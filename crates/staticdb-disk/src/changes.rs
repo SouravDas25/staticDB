@@ -46,8 +46,8 @@ impl Upload {
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
     by_key: BTreeMap<Key, Change>,
-    /// A range of keys that moves to another store, or comes from one.
-    handover: Option<Handover>,
+    /// What it says about keys that move to another store, or come from one.
+    handover: Option<Box<Handover>>,
     /// How many bytes the changes take in the WAL.
     size: usize,
 }
@@ -128,7 +128,7 @@ impl Changes {
         self.change(key.as_ref(), Change::Delete)
     }
 
-    /// The part of one store when a range of keys moves.
+    /// What one store saves when keys move.
     #[doc(hidden)]
     pub fn handing_over(handover: Handover) -> Result<Self, Error> {
         let size = CHANGE_HEAD + handover.encode().len();
@@ -137,14 +137,14 @@ impl Changes {
         }
         Ok(Self {
             by_key: BTreeMap::new(),
-            handover: Some(handover),
+            handover: Some(Box::new(handover)),
             size,
         })
     }
 
     #[doc(hidden)]
-    pub const fn handover(&self) -> Option<&Handover> {
-        self.handover.as_ref()
+    pub fn handover(&self) -> Option<&Handover> {
+        self.handover.as_deref()
     }
 
     /// Adds a change that was in another commit before.

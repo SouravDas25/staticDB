@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use staticdb_files::{OwnerId, Place, PlaceInfo};
-use staticdb_types::{HashRange, Input, KeyHash, KeyId, Problem};
+use staticdb_types::{Input, KeyHash, KeyId, Problem, Ranges};
 
 /// Everything about a large value, for the manifest or a handover.
 pub fn write_large(out: &mut Vec<u8>, key: KeyId, hash: KeyHash, place: &PlaceInfo) {
@@ -53,10 +53,10 @@ impl LargeValues {
         (value.owner() == owner).then(|| Arc::clone(value))
     }
 
-    /// The keys in this range that have a large value.
-    pub fn in_range(&self, range: HashRange) -> Vec<(KeyId, KeyHash)> {
+    /// The keys in these ranges that have a large value.
+    pub fn in_ranges(&self, ranges: &Ranges) -> Vec<(KeyId, KeyHash)> {
         let all = self.0.iter();
-        let inside = all.filter(|(_, (hash, _))| range.contains(*hash));
+        let inside = all.filter(|(_, (hash, _))| ranges.contains(*hash));
         inside.map(|(key, (hash, _))| (*key, *hash)).collect()
     }
 

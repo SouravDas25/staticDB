@@ -71,11 +71,7 @@ pub type Versioned = BTreeMap<Key, (Object, Version)>;
 type Newest = BTreeMap<Key, (CommitNo, Option<Stored>)>;
 
 pub fn waiting(changes: Changes, ticket: Ticket) -> Waiting {
-    Waiting {
-        changes,
-        ticket,
-        refused: None,
-    }
+    Waiting::new(changes, ticket)
 }
 
 impl Store {
