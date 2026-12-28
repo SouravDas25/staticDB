@@ -2,30 +2,40 @@
 //!
 //! A commit is first saved in the WAL. Most can be shown right after that. A joint commit first
 //! has to be saved by other stores too, and whatever comes after it waits as well.
+//!
+//! What a store notes when partitions move is saved in the same way, so it has its place in the
+//! order of all commits.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError, RwLockWriteGuard};
 
 use crate::changes::{Change as KeyChange, Changes};
-use crate::handover::{Handover, Taken};
+use crate::clearing::Marks;
+use crate::handover::{Copied, Handover, Note, next_commit};
+use crate::large::LargeValues;
 use crate::levels::Part;
+use crate::memtable::Memtable;
+use crate::table::Table;
 use crate::wal::Wal;
 use staticdb_files::{Lock, Place, SaveError};
 use staticdb_joint::{Joint, JointHead, JointNo, JointPart, Reply, Settled, Then, Verdict, Wake};
 use staticdb_types::{
-    Bound, CommitNo, Error, HashRange, KeyHash, KeyHasher, KeyId, Territory, Version,
+    Bound, ClearingNo, CommitNo, Error, KeyHash, KeyHasher, KeyId, MoveNo, Moving, Partition,
+    Ranges, Territory, Version,
 };
+use tokio::sync::oneshot;
 
 use super::checks::{Attempt, Newest, Tried, Verified};
-use super::layers::{FullTable, Layers, Move, Recent};
+use super::layers::{CHECKED, Extra, FullTable, Layers, Move, Recent};
+use super::planned::Planned;
 use super::shared::{Shared, lock};
 
 /// How many full memory tables can wait until they are saved. Then commits wait too.
 pub(super) const MOST_WAITING: usize = 1;
 
-/// The error for a commit to keys that another store has.
-pub(super) const ELSEWHERE: Error = Error::Invalid("the keys do not belong to this store");
+/// The error for a copy that was made before some of its objects were no longer needed.
+const OLD_COPY: Error = Error::Invalid("the copy can have objects that are not needed any more");
 
 /// What a store shows to its readers when a commit becomes visible.
 pub struct Half {
@@ -102,42 +112,97 @@ impl Half {
         old: &mut Vec<Arc<Place>>,
     ) {
         let values = self.shared.large.write();
-        let mut values = values.unwrap_or_else(PoisonError::into_inner);
-        let mut extra = lock(&self.recent.extra);
-        let step = match handover {
+        let mut objects = Objects {
+            values: values.unwrap_or_else(PoisonError::into_inner),
+            extra: lock(&self.recent.extra),
+            copies: lock(&self.shared.copies),
+        };
+        match handover {
             Handover::Give(range) => {
-                for (id, hash) in values.in_range(*range) {
-                    old.extend(values.set(id, hash, None));
-                    extra.large.insert(id, None);
-                }
-                Move::Gave(*range, self.number)
+                objects.give_away(&[*range].into_iter().collect(), old);
             }
             Handover::Take(taken) => {
-                for (id, hash, large) in &taken.large {
-                    let before = values.set(*id, *hash, Some(Arc::clone(large)));
-                    assert!(before.is_none(), "the store had none of these keys");
-                    extra.large.insert(*id, Some((*hash, large.info())));
-                }
-                if let Some(part) = taken_part(taken, self.number) {
-                    layers.tables.taken.push(part.clone());
-                    extra.taken.push(part);
-                }
-                Move::Took(taken.range)
+                let table = taken.table.as_ref();
+                objects.take_in(table, &taken.large, taken.cleared, self.number, layers);
             }
-        };
-        step.apply(Arc::make_mut(&mut layers.territory));
-        extra.moves.push(step);
+            Handover::Copied(copied) => {
+                let number = copied.moving.number;
+                objects.extra.add_copy(number, copied.info());
+                objects.copies.insert(number, Arc::clone(copied));
+            }
+            Handover::Note(Note::Given(_)) => {}
+            Handover::Note(Note::Owns(number, _)) => {
+                let copied = objects.end_copy(*number);
+                let table = copied.table.as_ref();
+                objects.take_in(table, &copied.large, copied.cleared, self.number, layers);
+            }
+            Handover::Note(Note::Dropped(number)) => {
+                let copied = objects.end_copy(*number);
+                old.extend(copied.large.iter().map(|(.., large)| Arc::clone(large)));
+                self.shared.freed.store(true, Ordering::Relaxed);
+            }
+            Handover::Note(Note::Released(number)) => {
+                let leaving = layers.territory.leaving(*number).expect(CHECKED);
+                objects.give_away(&leaving.ranges, old);
+            }
+        }
+        let step = Move::new(handover, self.number);
+        let territory = Arc::make_mut(&mut layers.territory);
+        step.apply(territory).expect(CHECKED);
+        objects.extra.moves.push(step);
     }
 }
 
-/// It has nothing that the store ever gave away, or the store could not have taken it.
-pub(super) fn taken_part(taken: &Taken, number: CommitNo) -> Option<Part> {
-    let table = Arc::clone(taken.table.as_ref()?);
-    Some(Part {
-        table,
-        start: Bound::START,
-        clean: number,
-    })
+/// What changes when keys move, apart from the layers.
+struct Objects<'a> {
+    values: RwLockWriteGuard<'a, LargeValues>,
+    extra: MutexGuard<'a, Extra>,
+    copies: MutexGuard<'a, BTreeMap<MoveNo, Arc<Copied>>>,
+}
+
+impl Objects<'_> {
+    /// From now on, the store has nothing in these ranges.
+    fn give_away(&mut self, ranges: &Ranges, old: &mut Vec<Arc<Place>>) {
+        for (id, hash) in self.values.in_ranges(ranges) {
+            old.extend(self.values.set(id, hash, None));
+            self.extra.large.insert(id, None);
+        }
+    }
+
+    /// From this commit on, the store also has these objects.
+    fn take_in(
+        &mut self,
+        table: Option<&Arc<Table>>,
+        large: &[(KeyId, KeyHash, Arc<Place>)],
+        cleared: ClearingNo,
+        number: CommitNo,
+        layers: &mut Layers,
+    ) {
+        for (id, hash, large) in large {
+            let before = self.values.set(*id, *hash, Some(Arc::clone(large)));
+            assert!(before.is_none(), "the store had none of these keys");
+            self.extra.large.insert(*id, Some((*hash, large.info())));
+        }
+        if let Some(table) = table {
+            let part = Part {
+                table: Arc::clone(table),
+                start: Bound::START,
+                // It has nothing that the store ever gave away, or the store could not have taken
+                // it. Whatever is given away from now on has a higher number, and so do all commits
+                // that are saved from now on, wherever the ones in this table are from.
+                clean: number,
+                marks: Marks::cleared(cleared),
+            };
+            layers.tables.taken.push(part.clone());
+            self.extra.taken.push(part);
+        }
+    }
+
+    /// The copy with this number is no longer one that nobody uses.
+    fn end_copy(&mut self, number: MoveNo) -> Arc<Copied> {
+        self.extra.remove_copy(number);
+        self.copies.remove(&number).expect(CHECKED)
+    }
 }
 
 /// A commit that somebody wants to be saved.
@@ -157,6 +222,23 @@ pub enum Ticket {
     Checked(Box<Attempt>),
     /// Other stores have parts of it too.
     Part(Arc<JointPart<Half>>),
+    /// It has no changes and is not saved. No later commit can change these partitions.
+    Close(Box<Closing>),
+    /// Takes that back.
+    Open(Box<Reopening>),
+}
+
+/// What closing partitions waits with. The answer comes once everything before it is visible, and
+/// says which commit was the last one.
+pub struct Closing {
+    pub moving: Moving,
+    pub reply: oneshot::Sender<Result<Moving, Error>>,
+}
+
+/// What opening them again waits with.
+pub struct Reopening {
+    pub number: MoveNo,
+    pub reply: Reply,
 }
 
 impl Ticket {
@@ -168,10 +250,53 @@ impl Ticket {
     }
 }
 
+impl Waiting {
+    /// Closes these partitions, so that they can move to another store. On each store, the numbers
+    /// have to go up.
+    pub fn closing(
+        number: MoveNo,
+        partitions: impl IntoIterator<Item = Partition>,
+        store_no: u32,
+    ) -> (Self, oneshot::Receiver<Result<Moving, Error>>) {
+        let (reply, result) = oneshot::channel();
+        let moving = Moving {
+            number,
+            from: store_no,
+            ranges: partitions.into_iter().collect(),
+            last_commit: CommitNo(0),
+        };
+        let ticket = Ticket::Close(Box::new(Closing { moving, reply }));
+        (Self::new(Changes::new(), ticket), result)
+    }
+
+    /// Lets commits change the partitions again that were closed with this number.
+    pub fn reopening(number: MoveNo) -> (Self, oneshot::Receiver<Result<(), Error>>) {
+        let (reply, result) = oneshot::channel();
+        let ticket = Ticket::Open(Box::new(Reopening { number, reply }));
+        (Self::new(Changes::new(), ticket), result)
+    }
+
+    /// Whether it needs no room in memory.
+    fn is_small(&self) -> bool {
+        match self.ticket {
+            Ticket::Close(_) | Ticket::Open(_) => true,
+            _ => self.changes.handover().and_then(Handover::note).is_some(),
+        }
+    }
+
+    pub const fn new(changes: Changes, ticket: Ticket) -> Self {
+        Self {
+            changes,
+            ticket,
+            refused: None,
+        }
+    }
+}
+
 /// A commit that is saved, but not shown to readers yet.
 pub(super) struct Pending {
     /// `None` if it was not saved after all, because it is a joint commit that was given up, or
-    /// because its checks failed.
+    /// because its checks failed. Closing partitions is never saved.
     pub(super) number: Option<CommitNo>,
     pub(super) changes: Changes,
     pub(super) ticket: Ticket,
@@ -200,6 +325,10 @@ pub struct Store {
     pub(super) note: Option<Settled>,
     /// Those in the note that were given up.
     pub(super) unnoted: Vec<Arc<JointPart<Half>>>,
+    /// Partitions that are about to move, and the last number that some were closed with. See
+    /// [`Planned`].
+    pub(super) closed: Vec<Moving>,
+    pub(super) last_closed: Option<MoveNo>,
     // Unlocks when everything else is gone.
     pub(super) _lock: Lock,
 }
@@ -270,58 +399,70 @@ impl Store {
     /// Together they must fit in one group. See `format::MAX_ENTRIES`. Large values have to
     /// be on the disk already.
     pub fn save(&mut self, group: Vec<Waiting>) {
-        let admitted = self.admit(group);
-        let has_any = admitted.iter().any(|(_, is_saved)| *is_saved);
+        let (admitted, planned) = self.admit(group);
+        let has_any = admitted.iter().any(|(_, number)| number.is_some());
         let result = if has_any {
             self.write(&admitted)
         } else {
             Ok(())
         };
-        for (waiting, is_saved) in admitted {
-            match (&result, is_saved, &waiting.ticket) {
-                (Ok(()), true, ticket) => {
-                    self.last_commit.0 += 1;
+        if result.is_ok() {
+            self.closed = planned.closed;
+            self.last_closed = planned.last_closed;
+        }
+        for (waiting, number) in admitted {
+            match (&result, number, &waiting.ticket) {
+                (Ok(()), Some(number), ticket) => {
+                    self.last_commit = number;
                     if let Ticket::Part(part) = ticket {
                         part.saved();
                     }
-                    let pending = self.pending(Some(self.last_commit), waiting);
+                    let pending = self.pending(Some(number), waiting);
                     self.pending.push_back(pending);
                 }
-                (Err(error), true, _) => self.refuse_one(waiting, error),
+                (Err(error), Some(_), _) => self.refuse_one(waiting, error),
                 // What made its check fail may be in this group, and is not there after all.
-                (Err(error), false, Ticket::Checked(_)) => {
+                // Closing goes by the last commit, which is another one now.
+                (Err(error), None, Ticket::Checked(_) | Ticket::Close(_)) => {
                     self.refuse_one(waiting, &unwritten(error));
                 }
-                (_, false, _) => self.skip(waiting),
+                // This has nothing to do with the others.
+                (_, None, Ticket::Open(opening)) => {
+                    let number = opening.number;
+                    self.closed.retain(|moving| moving.number != number);
+                    self.skip(waiting);
+                }
+                (_, None, _) => self.skip(waiting),
             }
         }
         self.settle();
     }
 
-    /// Decides which of these commits are saved. Those with `false` are not, but keep their place
-    /// in the order. See [`Store::skip`].
-    fn admit(&mut self, group: Vec<Waiting>) -> Vec<(Waiting, bool)> {
+    /// Decides which of these commits are saved, and which numbers they get. Those without one are
+    /// not, but keep their place in the order. See [`Store::skip`].
+    fn admit(&mut self, group: Vec<Waiting>) -> (Vec<(Waiting, Option<CommitNo>)>, Planned) {
         let mut newest = Newest::before(self, &group);
+        let mut planned = Planned::new(self);
         let mut last = self.last_commit;
-        let mut admitted: Vec<(Waiting, bool)> = Vec::with_capacity(group.len());
+        let mut admitted: Vec<(Waiting, Option<CommitNo>)> = Vec::with_capacity(group.len());
         for mut waiting in group {
-            let refused = waiting.refused.take().or_else(|| {
-                let before = admitted.iter().map(|(before, _)| &before.changes);
-                (!self.can_have(&waiting, before)).then_some(ELSEWHERE)
-            });
+            let note = waiting.changes.handover().and_then(Handover::note);
+            let next = next_commit(last, note);
+            let refused = waiting.refused.take();
+            let refused =
+                refused.or_else(|| self.plan(&mut planned, &mut waiting, last, next).err());
             match (refused, &waiting.ticket) {
-                (Some(error), Ticket::Own(_) | Ticket::Checked(_)) => {
-                    self.refuse_one(waiting, &error);
-                }
                 (Some(error), Ticket::Part(part)) => {
                     part.failed(error);
                     self.note_skipped(&Arc::clone(part));
-                    admitted.push((waiting, false));
+                    admitted.push((waiting, None));
                 }
+                (Some(error), _) => self.refuse_one(waiting, &error),
+                (None, Ticket::Close(_) | Ticket::Open(_)) => admitted.push((waiting, None)),
                 // There is no point in saving a part if another one is missing.
                 (None, Ticket::Part(part)) if part.verdict() == Verdict::GivenUp => {
                     self.note_skipped(&Arc::clone(part));
-                    admitted.push((waiting, false));
+                    admitted.push((waiting, None));
                 }
                 (None, ticket) => {
                     let verified = match (&newest, ticket) {
@@ -333,39 +474,79 @@ impl Store {
                     match verified {
                         Verified::Yes => {
                             // The others get no number, because the WAL has no gaps.
-                            last.0 += 1;
+                            last = next;
                             if let Some(newest) = &mut newest {
                                 newest.add(&waiting.changes, ticket, last);
                             }
-                            admitted.push((waiting, true));
+                            admitted.push((waiting, Some(last)));
                         }
-                        Verified::No => admitted.push((waiting, false)),
+                        Verified::No => admitted.push((waiting, None)),
                         Verified::Unknown => look_again(waiting),
                     }
                 }
             }
         }
-        admitted
+        (admitted, planned)
     }
 
-    /// Writes those that are to be saved to the WAL.
-    pub(super) fn write(&mut self, group: &[(Waiting, bool)]) -> Result<(), Error> {
+    /// Checks whether a commit is possible after all that were planned so far, and adds it to them.
+    fn plan(
+        &self,
+        planned: &mut Planned,
+        waiting: &mut Waiting,
+        last: CommitNo,
+        next: CommitNo,
+    ) -> Result<(), Error> {
+        let changes = &waiting.changes;
+        match &mut waiting.ticket {
+            Ticket::Close(_) | Ticket::Open(_) if self.shared.is_stopped() => {
+                return Err(Error::Unavailable);
+            }
+            Ticket::Close(closing) => return planned.close(&mut closing.moving, last),
+            Ticket::Open(opening) => return planned.open(opening.number),
+            _ => {}
+        }
+        if let Some(handover) = changes.handover() {
+            if handover.is_joint() != matches!(waiting.ticket, Ticket::Part(_)) {
+                return Err(Error::Invalid("keys cannot move with this kind of commit"));
+            }
+            if let Handover::Copied(copied) = handover
+                && !copied.places().all(|place| self.shared.has(place))
+            {
+                return Err(Error::Invalid("the copy is on the disk of another store"));
+            }
+            // The store may have said already that it has nothing unneeded up to its number. This is
+            // the thread that changes the number, so it cannot go up meanwhile.
+            let number = self.shared.clearing().number;
+            if handover.cleared().is_some_and(|cleared| cleared < number) {
+                return Err(OLD_COPY);
+            }
+            return planned.hand_over(handover, next, self.shared.store_no);
+        }
+        let checked = match &waiting.ticket {
+            Ticket::Checked(attempt) => Some(attempt.looked.checks().keys()),
+            _ => None,
+        };
+        let keys = changes.keys().chain(checked.into_iter().flatten());
+        planned.check_keys(keys, &self.shared.hasher)
+    }
+
+    /// Writes those that have a number to the WAL.
+    pub(super) fn write(&mut self, group: &[(Waiting, Option<CommitNo>)]) -> Result<(), Error> {
         if self.shared.is_stopped() {
             return Err(Error::Unavailable);
         }
-        if self.memory_is_full() {
+        let is_small = group.iter().all(|(waiting, _)| waiting.is_small());
+        if self.memory_is_full() && !(is_small && self.must_wait()) {
             assert!(!self.must_wait(), "a full table has to be saved first");
             self.start_memory_table()?;
         }
-        let first = self.last_commit.0 + 1;
-        let commits = group.iter().filter(|(_, is_saved)| *is_saved);
-        let commits = (first..).map(CommitNo).zip(commits);
-        let commits = commits.map(|(number, (waiting, _))| {
+        let commits = group.iter().filter_map(|(waiting, number)| {
             let joint = match &waiting.ticket {
-                Ticket::Own(_) | Ticket::Checked(_) => None,
                 Ticket::Part(part) => Some(part.head()),
+                _ => None,
             };
-            (number, joint, &waiting.changes)
+            Some(((*number)?, joint, &waiting.changes))
         });
         let size = self.wal.size();
         let result = self.wal.save(self.note.as_ref(), commits);
@@ -375,49 +556,14 @@ impl Store {
         Ok(())
     }
 
-    /// Checks whether these keys belong to this store, or can be given away or taken. The
-    /// database makes sure of it, but if it was ever wrong, data would be lost.
-    pub(super) fn can_have<'a>(
-        &'a self,
-        waiting: &Waiting,
-        before: impl Iterator<Item = &'a Changes>,
-    ) -> bool {
-        let changes = &waiting.changes;
-        let territory = self.shared.territory();
-        let pending = self.pending.iter().map(|pending| &pending.changes);
-        let is_moving = pending.chain(before).find_map(Changes::handover);
-        if let Some(handover) = changes.handover() {
-            // One after another.
-            return is_moving.is_none()
-                && match handover {
-                    Handover::Give(range) => territory.can_give(*range).is_ok(),
-                    Handover::Take(taken) => territory.can_take(taken.range).is_ok(),
-                };
-        }
-        if is_moving.is_none() && territory.own.covers(HashRange::ALL) {
-            return true;
-        }
-        let gone = match is_moving {
-            Some(Handover::Give(range)) => Some(*range),
-            _ => None,
-        };
-        let checked = match &waiting.ticket {
-            Ticket::Checked(attempt) => Some(attempt.looked.checks().keys()),
-            Ticket::Own(_) | Ticket::Part(_) => None,
-        };
-        let keys = changes.keys().chain(checked.into_iter().flatten());
-        let mut hashes = keys.map(|key| self.shared.hasher.hash(key));
-        hashes.all(|hash| {
-            territory.own.contains(hash) && gone.is_none_or(|gone| !gone.contains(hash))
-        })
-    }
-
-    /// Tells everybody that their commit was not saved.
+    /// Tells everybody that their commit was not saved, because there is no room for more in memory.
+    /// Whatever takes hardly any is done all the same. Giving up a copy may be what makes room.
     pub fn refuse(&mut self, group: Vec<Waiting>, error: &Error) {
-        for waiting in group {
+        let (small, large): (Vec<_>, Vec<_>) = group.into_iter().partition(Waiting::is_small);
+        for waiting in large {
             self.refuse_one(waiting, error);
         }
-        self.settle();
+        self.save(small);
     }
 
     pub(super) fn refuse_one(&mut self, waiting: Waiting, error: &Error) {
@@ -425,6 +571,12 @@ impl Store {
             Ticket::Own(reply) => {
                 // The caller may have stopped waiting.
                 let _ = reply.send(Err(error.clone()));
+            }
+            Ticket::Close(closing) => {
+                let _ = closing.reply.send(Err(error.clone()));
+            }
+            Ticket::Open(opening) => {
+                let _ = opening.reply.send(Err(error.clone()));
             }
             Ticket::Checked(attempt) => {
                 let _ = attempt.reply.send(Err(error.clone()));
@@ -481,7 +633,8 @@ impl Store {
         self.give_up_together();
         while let Some(first) = self.pending.front() {
             let is_done = match &first.ticket {
-                Ticket::Checked(_) if first.number.is_none() => self.answer_changed(),
+                Ticket::Checked(_) if first.number.is_none() => self.answer_unsaved(),
+                Ticket::Close(_) | Ticket::Open(_) => self.answer_unsaved(),
                 Ticket::Own(_) | Ticket::Checked(_) => self.show_own(),
                 Ticket::Part(part) => match part.verdict() {
                     Verdict::Open => false,
@@ -550,15 +703,23 @@ impl Store {
         let is_next = |pending: &Pending| {
             !matches!(pending.ticket, Ticket::Part(_))
                 && pending.number.is_some()
+                && pending.changes.handover().is_none()
                 && Arc::ptr_eq(&pending.recent, &recent)
         };
         let count = self.pending.iter().take_while(|next| is_next(next)).count();
-        let group: Vec<_> = self.pending.drain(..count).collect();
-        let mut old = Vec::new();
-        self.half(&group).show(&mut old);
-        if !old.is_empty() {
-            drop(old);
-            self.shared.freed.store(true, Ordering::Relaxed);
+        // Whatever moves keys is shown alone, while nobody reads.
+        let is_move = count == 0;
+        let group: Vec<_> = self.pending.drain(..count.max(1)).collect();
+        let half = self.half(&group);
+        if is_move {
+            make_visible(vec![half], None);
+        } else {
+            let mut old = Vec::new();
+            half.show(&mut old);
+            if !old.is_empty() {
+                drop(old);
+                self.shared.freed.store(true, Ordering::Relaxed);
+            }
         }
         for pending in group {
             match (pending.ticket, pending.number) {
@@ -574,11 +735,15 @@ impl Store {
         true
     }
 
-    /// The checks of the first pending commit failed. By now, everybody can see why.
-    fn answer_changed(&mut self) -> bool {
-        let first = self.pending.pop_front().expect("there is one");
-        if let Ticket::Checked(attempt) = first.ticket {
-            let _ = attempt.reply.send(Err(Error::Changed));
+    /// The first one in the order was not saved, and everything before it is visible now.
+    fn answer_unsaved(&mut self) -> bool {
+        // The caller may have stopped waiting.
+        match self.pending.pop_front().expect("there is one").ticket {
+            // Its checks failed. By now, everybody can see why.
+            Ticket::Checked(attempt) => drop(attempt.reply.send(Err(Error::Changed))),
+            Ticket::Close(closing) => drop(closing.reply.send(Ok(closing.moving))),
+            Ticket::Open(opening) => drop(opening.reply.send(Ok(()))),
+            Ticket::Own(_) | Ticket::Part(_) => unreachable!("they are answered elsewhere"),
         }
         true
     }
@@ -739,7 +904,9 @@ impl Store {
         let result = self.wal.start_file();
         let next_wal = self.check_wal(result)?;
         self.shared.space.wal_grew(self.wal.size());
-        let recent = Arc::new(Recent::default());
+        // Commits to keys that are not needed any more all came before that was known.
+        let cleared = self.shared.clearing().number;
+        let recent = Arc::new(Recent::new(Memtable::default(), Extra::default(), cleared));
         let next = self.pending.front().map(|pending| pending.file_no);
         let full = FullTable {
             recent: std::mem::replace(&mut self.recent, Arc::clone(&recent)),

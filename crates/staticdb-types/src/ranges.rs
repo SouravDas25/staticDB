@@ -1,8 +1,7 @@
-//! Ranges of key hashes, and which of them belong to a store.
+//! Ranges of key hashes, and partitions.
 
 use crate::bytes::{Input, Problem};
 use crate::hash::{Bound, KeyHash};
-use crate::object::CommitNo;
 
 /// All hashes from the first to the last one, both included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +51,29 @@ impl HashRange {
     }
 }
 
+/// All keys whose hash starts with these 16 bits. It is always in one store as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Partition(pub u16);
+
+impl Partition {
+    /// How many bits of a hash come after its partition.
+    const REST: u32 = u64::BITS - u16::BITS;
+
+    /// The partition that a key with this hash is in.
+    pub const fn of(hash: KeyHash) -> Self {
+        let [.., low, high] = hash.0.to_le_bytes();
+        Self(u16::from_le_bytes([low, high]))
+    }
+
+    pub const fn range(self) -> HashRange {
+        let first = (self.0 as u64) << Self::REST;
+        HashRange {
+            first: KeyHash(first),
+            last: KeyHash(first | (u64::MAX >> u16::BITS)),
+        }
+    }
+}
+
 /// For the manifest and for handovers.
 pub fn write_range(out: &mut Vec<u8>, range: HashRange) {
     out.extend_from_slice(&range.first.0.to_le_bytes());
@@ -66,6 +88,21 @@ pub fn read_range(input: &mut Input<'_>) -> Result<HashRange, Problem> {
         true => Ok(HashRange { first, last }),
         false => Err("a range ends before it starts"),
     }
+}
+
+/// Writes how many ranges there are, and then all of them.
+pub fn write_ranges(out: &mut Vec<u8>, ranges: &Ranges) {
+    let count = u32::try_from(ranges.0.len()).expect("there are few ranges");
+    out.extend_from_slice(&count.to_le_bytes());
+    for range in ranges.iter() {
+        write_range(out, range);
+    }
+}
+
+/// Reads what [`write_ranges`] wrote.
+pub fn read_ranges(input: &mut Input<'_>) -> Result<Ranges, Problem> {
+    let count = input.u32().ok_or("a list of ranges is cut off")?;
+    (0..count).map(|_| read_range(input)).collect()
 }
 
 /// Any number of ranges, in order. They never touch each other.
@@ -151,6 +188,12 @@ impl Ranges {
     }
 }
 
+impl FromIterator<Partition> for Ranges {
+    fn from_iter<I: IntoIterator<Item = Partition>>(partitions: I) -> Self {
+        partitions.into_iter().map(Partition::range).collect()
+    }
+}
+
 impl FromIterator<HashRange> for Ranges {
     fn from_iter<I: IntoIterator<Item = HashRange>>(ranges: I) -> Self {
         let mut all = Self::default();
@@ -158,76 +201,6 @@ impl FromIterator<HashRange> for Ranges {
             all.add(range);
         }
         all
-    }
-}
-
-/// Which keys belong to a store.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Territory {
-    pub own: Ranges,
-    /// What was given away, and with which commit. Tables can still have old data from there.
-    pub given: Vec<(HashRange, CommitNo)>,
-}
-
-impl Territory {
-    pub fn new(own: Ranges) -> Self {
-        Self {
-            own,
-            given: Vec::new(),
-        }
-    }
-
-    /// Whether this range can be given to another store.
-    pub fn can_give(&self, range: HashRange) -> Result<(), Problem> {
-        match self.own.covers(range) {
-            true => Ok(()),
-            false => Err("a store gave away keys that it does not have"),
-        }
-    }
-
-    /// Whether this range can be taken from another store. Old data from it would come back
-    /// if the store still had some.
-    pub fn can_take(&self, range: HashRange) -> Result<(), Problem> {
-        if self.own.overlaps(range) {
-            return Err("a store took keys that it has already");
-        }
-        match self.given.iter().any(|(given, _)| given.overlaps(range)) {
-            true => Err("a store took keys of which it still has old data"),
-            false => Ok(()),
-        }
-    }
-
-    pub fn give(&mut self, mut range: HashRange, mut commit: CommitNo) -> Result<(), Problem> {
-        self.can_give(range)?;
-        self.own.remove(range);
-        // Neighbours become one. The store had none of these keys since it gave them away, or
-        // they would no longer be listed. So the later commit is right for both.
-        self.given.retain(|&(given, given_with)| {
-            let touches = given.is_followed_by(range) || range.is_followed_by(given);
-            if touches {
-                range.first = range.first.min(given.first);
-                range.last = range.last.max(given.last);
-                commit = commit.max(given_with);
-            }
-            !touches
-        });
-        self.given.push((range, commit));
-        Ok(())
-    }
-
-    pub fn take(&mut self, range: HashRange) -> Result<(), Problem> {
-        self.can_take(range)?;
-        self.own.add(range);
-        Ok(())
-    }
-
-    /// Takes the ranges that were given away off the list if there is no old data from them
-    /// any more. Gives whether there were any.
-    pub fn forget(&mut self, has_data: impl Fn(HashRange, CommitNo) -> bool) -> bool {
-        let before = self.given.len();
-        self.given
-            .retain(|&(range, commit)| has_data(range, commit));
-        self.given.len() < before
     }
 }
 
@@ -319,26 +292,28 @@ mod tests {
         assert_eq!(HashRange::between(&Bound::START, None), HashRange::ALL);
     }
 
+    /// They follow each other without a gap, and each hash is in the one that it says.
     #[test]
-    fn old_data_keeps_a_range_from_coming_back() {
-        let mut store = Territory::new([range(10, 50)].into_iter().collect());
-        assert!(store.give(range(5, 12), CommitNo(1)).is_err());
-        store.give(range(10, 19), CommitNo(3)).unwrap();
-        store.give(range(30, 39), CommitNo(7)).unwrap();
-        store.give(range(20, 24), CommitNo(5)).unwrap();
-        // Two of them are neighbours.
-        assert_eq!(store.given.len(), 2);
-        assert!(store.given.contains(&(range(10, 24), CommitNo(5))));
-        for bad in [range(0, 10), range(24, 24), range(35, 36), range(50, 60)] {
-            assert!(store.take(bad).is_err(), "{bad:?}");
+    fn partitions_have_all_hashes() {
+        let mut next = Some(0);
+        for number in 0..=u16::MAX {
+            let range = Partition(number).range();
+            assert_eq!(Some(range.first.0), next);
+            for hash in [range.first, KeyHash(range.first.0 + 12345), range.last] {
+                assert_eq!(Partition::of(hash), Partition(number));
+            }
+            next = range.last.0.checked_add(1);
         }
-        store.take(range(51, 60)).unwrap();
-        let has_data = |_, commit| commit == CommitNo(7);
-        assert!(store.forget(has_data));
-        assert!(!store.forget(has_data));
-        assert_eq!(store.given, [(range(30, 39), CommitNo(7))]);
-        store.take(range(10, 24)).unwrap();
-        let own = [range(10, 29), range(40, 60)];
-        assert_eq!(store.own.0, own);
+        assert_eq!(next, None);
+        let some = [7, 9, 8, 7, 65_535].map(Partition);
+        let ranges: Ranges = some.into_iter().collect();
+        let first = Partition(7).range().first;
+        let last = Partition(9).range().last;
+        let expected = [HashRange { first, last }, Partition(65_535).range()];
+        assert_eq!(ranges.0, expected);
+        let mut out = Vec::new();
+        write_ranges(&mut out, &ranges);
+        assert_eq!(out.len(), 4 + 2 * 16);
+        assert_eq!(read_ranges(&mut Input(&out)), Ok(ranges));
     }
 }

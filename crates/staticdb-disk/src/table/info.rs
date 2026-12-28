@@ -1,6 +1,7 @@
 //! What the manifest says about a sorted table.
 
 use super::{BLOCK, FOOTER};
+use crate::clearing::Marks;
 use staticdb_files::{OwnerId, PlaceInfo};
 use staticdb_types::{Bound, CommitNo, Input, Problem, read_bound, write_bound};
 
@@ -14,6 +15,8 @@ pub struct TableInfo {
     pub first_commit: CommitNo,
     /// It has nothing from ranges that were given away with this commit or before.
     pub clean: CommitNo,
+    /// What is known about objects that are not needed.
+    pub marks: Marks,
     /// 1 is the deepest level. 0 is for new tables, which are not in a level yet.
     pub level: u8,
     /// Everything in the table before this no longer counts.
@@ -34,6 +37,7 @@ pub fn write_table(out: &mut Vec<u8>, table: &TableInfo) {
     }
     out.extend_from_slice(&table.first_commit.0.to_le_bytes());
     out.extend_from_slice(&table.clean.0.to_le_bytes());
+    table.marks.write(out);
     out.extend_from_slice(&[table.level, 0]);
     write_bound(out, &table.start);
     table.place.write(out);
@@ -46,6 +50,7 @@ pub fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
     let deletes = input.u32().ok_or(SHORT)?;
     let first_commit = CommitNo(input.u64().ok_or(SHORT)?);
     let clean = CommitNo(input.u64().ok_or(SHORT)?);
+    let marks = Marks::from_input(input)?;
     let [level, reserved] = input.array().ok_or(SHORT)?;
     let start = read_bound(input)?;
     let place = PlaceInfo::read(input)?;
@@ -60,6 +65,7 @@ pub fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
         deletes,
         first_commit,
         clean,
+        marks,
         level,
         start,
         place,

@@ -21,9 +21,11 @@ pub mod testing;
 mod tests;
 
 mod checks;
+mod clearing;
 mod commits;
 mod layers;
 mod opening;
+mod planned;
 mod scan;
 mod shared;
 
@@ -34,7 +36,7 @@ use crate::stored::MOST_SMALL;
 pub use checks::{Attempt, Checks, LookUp, Looked, Tried};
 pub use commits::{Store, Ticket, Waiting};
 pub use opening::{Opening, create};
-pub use shared::{Answer, Found, Shared, Value};
+pub use shared::{Answer, Done, Found, Shared, Value};
 
 /// Sizes that tests make small.
 #[derive(Debug, Clone, Copy)]

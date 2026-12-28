@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use crate::clearing::Marks;
 use crate::table::{Table, TableInfo};
 use staticdb_types::{Bound, CommitNo, HashRange, HashedKey};
 
@@ -18,6 +19,8 @@ pub struct Part {
     pub start: Bound,
     /// It has nothing from ranges that were given away with this commit or before.
     pub clean: CommitNo,
+    /// What is known about objects that are not needed.
+    pub marks: Marks,
 }
 
 impl Part {
@@ -25,6 +28,7 @@ impl Part {
     pub fn info(&self, level: u8) -> TableInfo {
         TableInfo {
             clean: self.clean,
+            marks: self.marks,
             ..self.table.info(level, self.start.clone())
         }
     }
@@ -66,6 +70,7 @@ impl Tables {
             table: Arc::new(table),
             start: info.start.clone(),
             clean: info.clean,
+            marks: info.marks,
         };
         match usize::from(info.level).checked_sub(1) {
             None => self.new.push(part),
@@ -85,6 +90,31 @@ impl Tables {
             self.levels.resize_with(level + 1, Vec::new);
         }
         &mut self.levels[level]
+    }
+
+    /// The tables that can have something that is not needed, also those from other stores.
+    pub fn all(&self) -> impl Iterator<Item = &Part> {
+        let new = self.taken.iter().chain(&self.new);
+        self.levels.iter().flatten().chain(new)
+    }
+
+    /// Puts another table in the place of this one, or none if nothing is left of it.
+    pub fn replace(&mut self, before: &Part, after: Option<Part>) {
+        for parts in std::iter::once(&mut self.new).chain(&mut self.levels) {
+            let mut all = parts.iter();
+            if let Some(at) = all.position(|part| Arc::ptr_eq(&part.table, &before.table)) {
+                parts.splice(at..=at, after);
+                break;
+            }
+        }
+        self.drop_empty_levels();
+    }
+
+    /// The highest level always has a table.
+    pub fn drop_empty_levels(&mut self) {
+        while self.levels.last().is_some_and(Vec::is_empty) {
+            self.levels.pop();
+        }
     }
 
     /// The tables that can hold this key, newest first.

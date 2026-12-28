@@ -6,7 +6,9 @@
 //!
 //! It knows which keys it has, but nothing about other stores. Whoever uses several of them
 //! decides which one gets a commit, lets them save joint commits, and moves keys with a
-//! [`Transfer`]. No file format is visible from outside.
+//! [`Transfer`]. Whole partitions move in small steps, from [`Store::close_partitions`] to
+//! [`Store::release_partitions`]. Objects that nobody needs any more are removed in the background,
+//! see [`Store::clear_out`]. No file format is visible from outside.
 //!
 //! Only `staticdb` is meant for programs. This crate can change at any time.
 
@@ -24,6 +26,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod buffers;
 mod cache;
 mod changes;
+mod clearing;
 mod compaction;
 mod entries;
 mod handover;
@@ -38,11 +41,15 @@ mod stored;
 mod stream;
 mod table;
 mod transfer;
+#[cfg(any(test, feature = "testing"))]
+mod unfinished;
 mod wal;
 mod worker;
 
 pub use buffers::BufferPool;
 pub use changes::{Changes, Upload};
+pub use clearing::IsNeeded;
+pub use handover::Copied;
 pub use queue::QueuePlace;
 pub use space::Fill;
 pub use store::{Checks, Found, Opening, Settings, Store as OpenStore, Ticket, create};
@@ -59,6 +66,7 @@ pub mod testing {
     pub use crate::space::Reserve;
     pub use crate::store::testing::*;
     pub use crate::store::{Answer, Shared, Value, Waiting};
+    pub use crate::unfinished::{Todo, unfinished_moves};
 
     /// What all threads of this store use.
     pub const fn shared(store: &crate::Store) -> &std::sync::Arc<Shared> {

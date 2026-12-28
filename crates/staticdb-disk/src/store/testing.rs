@@ -9,15 +9,16 @@ use std::io;
 use std::sync::Arc;
 
 use crate::changes::Changes;
+use crate::clearing::Marks;
 use crate::compaction::Limits;
 use crate::levels::Part;
 use crate::space::Reserve;
 use crate::stored::Stored;
 use staticdb_files::testing::SLOT;
-use staticdb_files::{Disk, PageFile, Place};
-use staticdb_types::{CommitNo, Error, HashRange, Key, Object, Version};
+use staticdb_files::{Disk, OwnerId, PageFile, Place};
+use staticdb_types::{Bound, CommitNo, Error, HashRange, Key, Object, Version};
 
-use crate::table::Cursor;
+use crate::table::{Cursor, Table};
 use crate::wal::Recovery;
 use staticdb_files::{create_complete, random};
 use staticdb_joint::settle;
@@ -71,11 +72,7 @@ pub type Versioned = BTreeMap<Key, (Object, Version)>;
 type Newest = BTreeMap<Key, (CommitNo, Option<Stored>)>;
 
 pub fn waiting(changes: Changes, ticket: Ticket) -> Waiting {
-    Waiting {
-        changes,
-        ticket,
-        refused: None,
-    }
+    Waiting::new(changes, ticket)
 }
 
 impl Store {
@@ -84,6 +81,16 @@ impl Store {
         disk: Arc<dyn Disk>,
         settings: Settings,
         limit: Option<u64>,
+    ) -> Result<(Self, Recovery), Error> {
+        Self::open_with(disk, settings, limit, |opening| opening)
+    }
+
+    /// The same, but this changes something before it starts.
+    pub fn open_with(
+        disk: Arc<dyn Disk>,
+        settings: Settings,
+        limit: Option<u64>,
+        change: impl FnOnce(Opening) -> Opening,
     ) -> Result<(Self, Recovery), Error> {
         let lock = disk.lock("LOCK")?.ok_or(Error::Locked)?;
         disk.flush_names("")?;
@@ -100,7 +107,7 @@ impl Store {
                 secret
             }
         };
-        let opening = Opening::read(disk, lock, 1, secret, settings, limit)?;
+        let opening = change(Opening::read(disk, lock, 1, secret, settings, limit)?);
         let outcomes = settle(&[opening.standing()]).expect("nobody else can know more");
         let (store, recovery) = opening.finish(&outcomes)?;
         store.start();
@@ -128,7 +135,7 @@ impl Store {
 }
 
 /// Every key and its object, read from everywhere. It also checks that everything is where
-/// it belongs. What is left of keys that were given away does not count.
+/// it belongs. What is left of keys that were given away or that are not needed does not count.
 pub fn objects(store: &Store) -> Objects {
     let all = versioned_objects(store).into_iter();
     all.map(|(key, (object, _))| (key, object)).collect()
@@ -181,8 +188,17 @@ pub fn versioned_objects(store: &Store) -> Versioned {
 
     let mut large_values = 0;
     let mut objects = Versioned::new();
+    let clearing = shared.clearing();
     for (key, (commit_no, stored)) in newest {
         if !layers.territory.own.contains(shared.hasher.hash(&key)) {
+            continue;
+        }
+        if !clearing.is_needed(&key) {
+            // Its large value is gone already, or it still knows it.
+            if let Some(Stored::Large(pointer)) = &stored {
+                let value = shared.large_value(shared.hasher.id(&key), pointer.owner);
+                large_values += usize::from(value.is_some());
+            }
             continue;
         }
         let stored = stored.map(|stored| (stored, Version(commit_no)));
@@ -220,6 +236,10 @@ fn check_cache(shared: &Shared, layers: &Layers, saved: &Newest) {
             let mut given = layers.territory.given.iter();
             let is_listed = given.any(|(range, _)| range.contains(hash));
             assert!(is_listed, "{} is still in the cache", key.escape_ascii());
+            continue;
+        }
+        if !shared.clearing().is_needed(&key) {
+            // Nobody asks for it, and it goes when there is no more room.
             continue;
         }
         let change = (commit_no, Some(stored));
@@ -290,6 +310,45 @@ pub fn scan(
         }
     }
     all
+}
+
+/// Everything that a store has anywhere: in all tables, in the memory tables, and in copies that nobody
+/// uses. Gives the keys of all objects and deletes, and the large value if it says that there is one.
+/// What is in a damaged table is left out.
+pub fn everything(shared: &Shared) -> Vec<(Key, Option<OwnerId>)> {
+    let layers = shared.now().0;
+    let mut file = shared.open_file().unwrap();
+    let mut found = Vec::new();
+    let owner = |stored: Option<&Stored>| match stored {
+        Some(Stored::Large(pointer)) => Some(pointer.owner),
+        _ => None,
+    };
+    let copies = lock(&shared.copies);
+    let copies = copies.values().flat_map(|copy| &copy.table);
+    let copies: Vec<_> = copies.map(whole).collect();
+    let parts = layers.tables.all().chain(&copies);
+    for part in parts.filter(|part| !part.table.is_damaged()) {
+        let objects = scan(shared, part, &mut file).into_iter();
+        found.extend(objects.map(|(key, _, stored)| (key, owner(stored.as_ref()))));
+    }
+    let full = layers.full.iter().map(|full| &full.recent);
+    for recent in full.chain([&layers.recent]) {
+        let result: Result<(), ()> = recent.memory.each_newest(|key, _, stored| {
+            found.push((key.into(), owner(stored)));
+            Ok(())
+        });
+        result.unwrap();
+    }
+    found
+}
+
+fn whole(table: &Arc<Table>) -> Part {
+    Part {
+        table: Arc::clone(table),
+        start: Bound::START,
+        clean: CommitNo(0),
+        marks: Marks::default(),
+    }
 }
 
 /// Every slot is either free or belongs to exactly one table or large value.

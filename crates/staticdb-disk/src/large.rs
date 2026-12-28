@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use staticdb_files::{OwnerId, Place, PlaceInfo};
-use staticdb_types::{HashRange, Input, KeyHash, KeyId, Problem};
+use staticdb_types::{Input, KeyHash, KeyId, Problem, Ranges};
+
+/// Which large value of which key it is.
+pub type LargeId = (KeyId, OwnerId);
 
 /// Everything about a large value, for the manifest or a handover.
 pub fn write_large(out: &mut Vec<u8>, key: KeyId, hash: KeyHash, place: &PlaceInfo) {
@@ -53,11 +56,23 @@ impl LargeValues {
         (value.owner() == owner).then(|| Arc::clone(value))
     }
 
-    /// The keys in this range that have a large value.
-    pub fn in_range(&self, range: HashRange) -> Vec<(KeyId, KeyHash)> {
+    /// Takes this value out, unless the key has another one by now.
+    pub fn take(&mut self, (key, owner): LargeId) -> Option<Arc<Place>> {
+        self.get(key, owner)?;
+        self.0.remove(&key).map(|(_, value)| value)
+    }
+
+    /// The keys in these ranges that have a large value.
+    pub fn in_ranges(&self, ranges: &Ranges) -> Vec<(KeyId, KeyHash)> {
         let all = self.0.iter();
-        let inside = all.filter(|(_, (hash, _))| range.contains(*hash));
+        let inside = all.filter(|(_, (hash, _))| ranges.contains(*hash));
         inside.map(|(key, (hash, _))| (*key, *hash)).collect()
+    }
+
+    /// Which value each key has.
+    #[cfg(test)]
+    pub fn ids(&self) -> impl Iterator<Item = LargeId> {
+        self.0.iter().map(|(key, (_, value))| (*key, value.owner()))
     }
 
     #[cfg(any(test, feature = "testing"))]

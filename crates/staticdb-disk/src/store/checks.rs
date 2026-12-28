@@ -21,8 +21,9 @@ use staticdb_files::PageFile;
 use staticdb_joint::Verdict;
 use staticdb_types::{CommitNo, Error, Key, KeyHasher, Version, check_key};
 
-use super::commits::{ELSEWHERE, Store, Ticket, Waiting};
+use super::commits::{Store, Ticket, Waiting};
 use super::layers::Layers;
+use super::planned::ELSEWHERE;
 use super::shared::{Answer, Found, Search, Shared};
 
 /// The most that the checks of one commit can take. That is enough for 17,000 keys of 20 bytes, and
@@ -195,7 +196,7 @@ impl Newest {
         let keys = || {
             group.iter().filter_map(|waiting| match &waiting.ticket {
                 Ticket::Checked(attempt) => Some(attempt.looked.checks().keys()),
-                Ticket::Own(_) | Ticket::Part(_) => None,
+                _ => None,
             })
         };
         let count = keys().map(|keys| keys.len()).sum();
@@ -223,7 +224,7 @@ impl Newest {
     /// Adds a commit that comes after all others so far.
     pub(super) fn add(&mut self, changes: &Changes, ticket: &Ticket, number: CommitNo) {
         let counts = match ticket {
-            Ticket::Own(_) | Ticket::Checked(_) => true,
+            Ticket::Own(_) | Ticket::Checked(_) | Ticket::Close(_) | Ticket::Open(_) => true,
             Ticket::Part(part) => match part.verdict() {
                 Verdict::Counts => true,
                 Verdict::GivenUp => return,

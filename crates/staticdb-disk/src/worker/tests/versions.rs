@@ -89,7 +89,7 @@ async fn a_stream_that_waited_gives_the_new_version() {
     store.close().await;
 }
 
-fn number_in(bytes: &[u8]) -> u64 {
+pub(super) fn number_in(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
 }
 
