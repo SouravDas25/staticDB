@@ -278,7 +278,7 @@ impl Store {
         loop {
             let looked = self.look_up(&checks).await?;
             if looked.has_changed() {
-                // The writer could only say the same.
+                // Everybody can see that already, so there is no need to wait for its turn.
                 return Err(Error::Changed);
             }
             let place = self.place().await?;

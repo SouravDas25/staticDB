@@ -2,7 +2,7 @@
 //! is done by hand, so nothing here depends on luck.
 
 use super::*;
-use crate::store::checks::Newest;
+use crate::store::checks::{Newest, Verified};
 use staticdb_joint::Wake;
 use tokio::sync::oneshot;
 
@@ -427,6 +427,52 @@ fn check_lookup(
         }
     }
     check_slots(&store);
+}
+
+/// A memory table can be gone from one moment to the next while the writer looks for newer changes.
+/// Then it has to know that it may have missed some.
+#[test]
+fn a_table_is_saved_while_the_writer_looks() {
+    let disk = FakeDisk::new(1);
+    // Every commit starts a new memory table.
+    let settings = Settings {
+        memory_table: 1,
+        ..SMALL
+    };
+    let (mut store, _) = open(&disk, settings).unwrap();
+    let shared = Arc::clone(store.shared());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _end = SetOnDrop(&done);
+        scope.spawn(|| save_tables_until(&done, &shared));
+        scope.spawn(|| merge_tables_until(&done, &shared));
+        let commit = |store: &mut Store, key: &str| {
+            while store.must_wait() {
+                std::thread::yield_now();
+            }
+            Version(store.commit(&[set(key, b"1")]).unwrap())
+        };
+        let mut base = None;
+        for _ in 0..2000 {
+            let looked = look_up(&store, &[("key", base)]);
+            base = Some(commit(&mut store, "key"));
+            // The table with that change is full now, and can be saved at any moment.
+            commit(&mut store, "other");
+            let (waiting, _) = send(set("x", b"1"), Some(looked));
+            let group = [waiting];
+            let Ticket::Checked(attempt) = &group[0].ticket else {
+                panic!("it has checks");
+            };
+            loop {
+                let newest = Newest::before(&store, &group).unwrap();
+                match newest.verify(&attempt.looked, &shared.hasher) {
+                    Verified::Yes => panic!("the key has changed"),
+                    Verified::No => {}
+                    Verified::Unknown => break,
+                }
+            }
+        }
+    });
 }
 
 /// The changes come back as they were, so that the caller can try again.

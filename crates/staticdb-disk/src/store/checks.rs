@@ -66,7 +66,7 @@ impl Checks {
         Ok(())
     }
 
-    pub(super) fn keys(&self) -> impl Iterator<Item = &[u8]> {
+    pub(super) fn keys(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         self.all.iter().map(|(key, _)| &**key)
     }
 }
@@ -192,14 +192,18 @@ enum Last {
 impl Newest {
     /// Gives `None` if no commit in this group has checks. Then there is nothing to know.
     pub(super) fn before(store: &Store, group: &[Waiting]) -> Option<Self> {
-        let keys = group.iter().filter_map(|waiting| match &waiting.ticket {
-            Ticket::Checked(attempt) => Some(attempt.looked.checks().keys()),
-            Ticket::Own(_) | Ticket::Part(_) => None,
-        });
-        let waiting: HashMap<_, _> = keys.flatten().map(|key| (key.into(), None)).collect();
-        if waiting.is_empty() {
+        let keys = || {
+            group.iter().filter_map(|waiting| match &waiting.ticket {
+                Ticket::Checked(attempt) => Some(attempt.looked.checks().keys()),
+                Ticket::Own(_) | Ticket::Part(_) => None,
+            })
+        };
+        let count = keys().map(|keys| keys.len()).sum();
+        if count == 0 {
             return None;
         }
+        let mut waiting = HashMap::with_capacity(count);
+        waiting.extend(keys().flatten().map(|key| (key.into(), None)));
         // Both have to be from the same moment. If a memory table left the layers in between, its
         // commits would be in neither.
         let (layers, borders) = store.shared.listed_now();
@@ -241,22 +245,15 @@ impl Newest {
     pub(super) fn verify(&self, looked: &Looked, hasher: &KeyHasher) -> Verified {
         let mut result = Verified::Yes;
         for ((key, expected), found) in looked.checks.all.iter().zip(&looked.found) {
-            let now = match self.waiting[key] {
+            let last = self.waiting[key].or_else(|| self.in_memory(key, hasher));
+            let now = match last {
                 // If it counts, the check fails. If not, it does no harm to read the object again.
                 Some(Last::Undecided) => return Verified::No,
                 Some(Last::Version(version)) => version,
+                None if self.last_sorted <= looked.since => *found,
                 None => {
-                    let newest = self
-                        .layers
-                        .in_memory(hasher.hash(key), key, CommitNo(u64::MAX));
-                    match newest {
-                        Some(stored) => stored.map(|(_, version)| version),
-                        None if self.last_sorted <= looked.since => *found,
-                        None => {
-                            result = Verified::Unknown;
-                            continue;
-                        }
-                    }
+                    result = Verified::Unknown;
+                    continue;
                 }
             };
             if now != *expected {
@@ -264,5 +261,12 @@ impl Newest {
             }
         }
         result
+    }
+
+    /// The last change to this key in the memory tables, whether readers can see it or not.
+    fn in_memory(&self, key: &[u8], hasher: &KeyHasher) -> Option<Last> {
+        let last = CommitNo(u64::MAX);
+        let stored = self.layers.in_memory(hasher.hash(key), key, last)?;
+        Some(Last::Version(stored.map(|(_, version)| version)))
     }
 }
