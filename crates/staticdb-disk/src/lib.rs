@@ -45,7 +45,7 @@ pub use buffers::BufferPool;
 pub use changes::{Changes, Upload};
 pub use queue::QueuePlace;
 pub use space::Fill;
-pub use store::{Found, Opening, Settings, Store as OpenStore, Ticket, create};
+pub use store::{Checks, Found, Opening, Settings, Store as OpenStore, Ticket, create};
 pub use stream::ValueStream;
 pub use transfer::Transfer;
 pub use wal::Recovery;

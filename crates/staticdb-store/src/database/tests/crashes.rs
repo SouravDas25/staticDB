@@ -515,7 +515,7 @@ impl Stores {
             Answer::Known(found) => found,
             Answer::OnDisk(search) => shared.search(&search, &mut file)?,
         };
-        let Found::Here(value) = found else {
+        let Found::Here(value) = found.without_version() else {
             panic!("the map is wrong");
         };
         Ok(value.map(|value| read(value, &mut file)))

@@ -20,5 +20,5 @@ pub mod testing;
 pub use bytes::{Input, Problem, write_short};
 pub use error::Error;
 pub use hash::{Bound, HashedKey, KeyHash, KeyHasher, KeyId, read_bound, write_bound};
-pub use object::{CommitNo, DataType, Key, Label, MAX_KEY, Object, check_key};
+pub use object::{CommitNo, DataType, Key, Label, MAX_KEY, Object, Version, check_key};
 pub use ranges::{HashRange, Ranges, Territory, read_range, write_range};

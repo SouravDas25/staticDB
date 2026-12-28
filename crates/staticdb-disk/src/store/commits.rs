@@ -13,13 +13,19 @@ use crate::levels::Part;
 use crate::wal::Wal;
 use staticdb_files::{Lock, Place, SaveError};
 use staticdb_joint::{Joint, JointHead, JointNo, JointPart, Reply, Settled, Then, Verdict, Wake};
-use staticdb_types::{Bound, CommitNo, Error, HashRange, KeyHash, KeyHasher, KeyId, Territory};
+use staticdb_types::{
+    Bound, CommitNo, Error, HashRange, KeyHash, KeyHasher, KeyId, Territory, Version,
+};
 
+use super::checks::{Attempt, Newest, Tried, Verified};
 use super::layers::{FullTable, Layers, Move, Recent};
 use super::shared::{Shared, lock};
 
 /// How many full memory tables can wait until they are saved. Then commits wait too.
 pub(super) const MOST_WAITING: usize = 1;
+
+/// The error for a commit to keys that another store has.
+pub(super) const ELSEWHERE: Error = Error::Invalid("the keys do not belong to this store");
 
 /// What a store shows to its readers when a commit becomes visible.
 pub struct Half {
@@ -146,6 +152,9 @@ pub struct Waiting {
 pub enum Ticket {
     /// All of it is in this store.
     Own(Reply),
+    /// The same, but it is only saved if its checks hold. So one with checks is never a part of a
+    /// joint commit.
+    Checked(Box<Attempt>),
     /// Other stores have parts of it too.
     Part(Arc<JointPart<Half>>),
 }
@@ -161,7 +170,8 @@ impl Ticket {
 
 /// A commit that is saved, but not shown to readers yet.
 pub(super) struct Pending {
-    /// `None` if it was not saved after all, because it is a joint commit that was given up.
+    /// `None` if it was not saved after all, because it is a joint commit that was given up, or
+    /// because its checks failed.
     pub(super) number: Option<CommitNo>,
     pub(super) changes: Changes,
     pub(super) ticket: Ticket,
@@ -260,17 +270,49 @@ impl Store {
     /// Together they must fit in one group. See `format::MAX_ENTRIES`. Large values have to
     /// be on the disk already.
     pub fn save(&mut self, group: Vec<Waiting>) {
-        // Joint commits that are not saved stay in their place. See `Store::skip`.
+        let admitted = self.admit(group);
+        let has_any = admitted.iter().any(|(_, is_saved)| *is_saved);
+        let result = if has_any {
+            self.write(&admitted)
+        } else {
+            Ok(())
+        };
+        for (waiting, is_saved) in admitted {
+            match (&result, is_saved, &waiting.ticket) {
+                (Ok(()), true, ticket) => {
+                    self.last_commit.0 += 1;
+                    if let Ticket::Part(part) = ticket {
+                        part.saved();
+                    }
+                    let pending = self.pending(Some(self.last_commit), waiting);
+                    self.pending.push_back(pending);
+                }
+                (Err(error), true, _) => self.refuse_one(waiting, error),
+                // What made its check fail may be in this group, and is not there after all.
+                (Err(error), false, Ticket::Checked(_)) => {
+                    self.refuse_one(waiting, &unwritten(error));
+                }
+                (_, false, _) => self.skip(waiting),
+            }
+        }
+        self.settle();
+    }
+
+    /// Decides which of these commits are saved. Those with `false` are not, but keep their place
+    /// in the order. See [`Store::skip`].
+    fn admit(&mut self, group: Vec<Waiting>) -> Vec<(Waiting, bool)> {
+        let mut newest = Newest::before(self, &group);
+        let mut last = self.last_commit;
         let mut admitted: Vec<(Waiting, bool)> = Vec::with_capacity(group.len());
         for mut waiting in group {
             let refused = waiting.refused.take().or_else(|| {
                 let before = admitted.iter().map(|(before, _)| &before.changes);
-                let can_have = self.can_have(&waiting.changes, before);
-                let wrong = || Error::Invalid("the keys do not belong to this store");
-                (!can_have).then(wrong)
+                (!self.can_have(&waiting, before)).then_some(ELSEWHERE)
             });
             match (refused, &waiting.ticket) {
-                (Some(error), Ticket::Own(_)) => self.refuse_one(waiting, &error),
+                (Some(error), Ticket::Own(_) | Ticket::Checked(_)) => {
+                    self.refuse_one(waiting, &error);
+                }
                 (Some(error), Ticket::Part(part)) => {
                     part.failed(error);
                     self.note_skipped(&Arc::clone(part));
@@ -281,32 +323,29 @@ impl Store {
                     self.note_skipped(&Arc::clone(part));
                     admitted.push((waiting, false));
                 }
-                (None, _) => admitted.push((waiting, true)),
+                (None, ticket) => {
+                    let verified = match (&newest, ticket) {
+                        (Some(newest), Ticket::Checked(attempt)) => {
+                            newest.verify(&attempt.looked, &self.shared.hasher)
+                        }
+                        _ => Verified::Yes,
+                    };
+                    match verified {
+                        Verified::Yes => {
+                            // The others get no number, because the WAL has no gaps.
+                            last.0 += 1;
+                            if let Some(newest) = &mut newest {
+                                newest.add(&waiting.changes, ticket, last);
+                            }
+                            admitted.push((waiting, true));
+                        }
+                        Verified::No => admitted.push((waiting, false)),
+                        Verified::Unknown => look_again(waiting),
+                    }
+                }
             }
         }
-        let has_any = admitted.iter().any(|(_, is_saved)| *is_saved);
-        let result = if has_any {
-            self.write(&admitted)
-        } else {
-            Ok(())
-        };
-        for (waiting, is_saved) in admitted {
-            if !is_saved {
-                self.skip(waiting);
-                continue;
-            }
-            if let Err(error) = &result {
-                self.refuse_one(waiting, error);
-                continue;
-            }
-            self.last_commit.0 += 1;
-            if let Ticket::Part(part) = &waiting.ticket {
-                part.saved();
-            }
-            let pending = self.pending(Some(self.last_commit), waiting);
-            self.pending.push_back(pending);
-        }
-        self.settle();
+        admitted
     }
 
     /// Writes those that are to be saved to the WAL.
@@ -323,7 +362,7 @@ impl Store {
         let commits = (first..).map(CommitNo).zip(commits);
         let commits = commits.map(|(number, (waiting, _))| {
             let joint = match &waiting.ticket {
-                Ticket::Own(_) => None,
+                Ticket::Own(_) | Ticket::Checked(_) => None,
                 Ticket::Part(part) => Some(part.head()),
             };
             (number, joint, &waiting.changes)
@@ -340,9 +379,10 @@ impl Store {
     /// database makes sure of it, but if it was ever wrong, data would be lost.
     pub(super) fn can_have<'a>(
         &'a self,
-        changes: &Changes,
+        waiting: &Waiting,
         before: impl Iterator<Item = &'a Changes>,
     ) -> bool {
+        let changes = &waiting.changes;
         let territory = self.shared.territory();
         let pending = self.pending.iter().map(|pending| &pending.changes);
         let is_moving = pending.chain(before).find_map(Changes::handover);
@@ -361,7 +401,12 @@ impl Store {
             Some(Handover::Give(range)) => Some(*range),
             _ => None,
         };
-        let mut hashes = changes.iter().map(|(key, _)| self.shared.hasher.hash(key));
+        let checked = match &waiting.ticket {
+            Ticket::Checked(attempt) => Some(attempt.looked.checks().keys()),
+            Ticket::Own(_) | Ticket::Part(_) => None,
+        };
+        let keys = changes.keys().chain(checked.into_iter().flatten());
+        let mut hashes = keys.map(|key| self.shared.hasher.hash(key));
         hashes.all(|hash| {
             territory.own.contains(hash) && gone.is_none_or(|gone| !gone.contains(hash))
         })
@@ -381,6 +426,9 @@ impl Store {
                 // The caller may have stopped waiting.
                 let _ = reply.send(Err(error.clone()));
             }
+            Ticket::Checked(attempt) => {
+                let _ = attempt.reply.send(Err(error.clone()));
+            }
             Ticket::Part(ref part) => {
                 part.failed(error.clone());
                 self.note_skipped(&Arc::clone(part));
@@ -398,7 +446,9 @@ impl Store {
         self.unnoted.push(Arc::clone(part));
     }
 
-    /// Keeps the place of a part that is not saved in the order of all others.
+    /// Keeps the place of a commit that is not saved in the order of all others. If its checks
+    /// failed, the answer has to wait until everything before it is visible. Otherwise the caller
+    /// would read the same version again, and fail again.
     pub(super) fn skip(&mut self, waiting: Waiting) {
         let mut pending = self.pending(None, waiting);
         pending.is_noted = true;
@@ -431,7 +481,8 @@ impl Store {
         self.give_up_together();
         while let Some(first) = self.pending.front() {
             let is_done = match &first.ticket {
-                Ticket::Own(_) => self.show_own(),
+                Ticket::Checked(_) if first.number.is_none() => self.answer_changed(),
+                Ticket::Own(_) | Ticket::Checked(_) => self.show_own(),
                 Ticket::Part(part) => match part.verdict() {
                     Verdict::Open => false,
                     Verdict::GivenUp => self.drop_part(),
@@ -497,7 +548,9 @@ impl Store {
     pub(super) fn show_own(&mut self) -> bool {
         let recent = Arc::clone(&self.pending[0].recent);
         let is_next = |pending: &Pending| {
-            matches!(pending.ticket, Ticket::Own(_)) && Arc::ptr_eq(&pending.recent, &recent)
+            !matches!(pending.ticket, Ticket::Part(_))
+                && pending.number.is_some()
+                && Arc::ptr_eq(&pending.recent, &recent)
         };
         let count = self.pending.iter().take_while(|next| is_next(next)).count();
         let group: Vec<_> = self.pending.drain(..count).collect();
@@ -508,9 +561,24 @@ impl Store {
             self.shared.freed.store(true, Ordering::Relaxed);
         }
         for pending in group {
-            if let Ticket::Own(reply) = pending.ticket {
-                let _ = reply.send(Ok(()));
+            match (pending.ticket, pending.number) {
+                (Ticket::Own(reply), _) => {
+                    let _ = reply.send(Ok(()));
+                }
+                (Ticket::Checked(attempt), Some(number)) => {
+                    let _ = attempt.reply.send(Ok(Tried::Saved(Version(number))));
+                }
+                _ => unreachable!("they are not in this group"),
             }
+        }
+        true
+    }
+
+    /// The checks of the first pending commit failed. By now, everybody can see why.
+    fn answer_changed(&mut self) -> bool {
+        let first = self.pending.pop_front().expect("there is one");
+        if let Ticket::Checked(attempt) = first.ticket {
+            let _ = attempt.reply.send(Err(Error::Changed));
         }
         true
     }
@@ -694,5 +762,22 @@ impl Store {
     pub fn is_stopped(&self) -> bool {
         assert!(self.shared.is_stopped() || !self.wal.is_stopped());
         self.shared.is_stopped()
+    }
+}
+
+/// Gives a commit back, because nobody can tell without the disk whether its checks hold.
+fn look_again(waiting: Waiting) {
+    if let Ticket::Checked(attempt) = waiting.ticket {
+        // The caller may have stopped waiting.
+        let _ = attempt.reply.send(Ok(Tried::LookAgain(waiting.changes)));
+    }
+}
+
+/// The error for a commit that was not even tried to be written, because its group failed.
+fn unwritten(error: &Error) -> Error {
+    match error {
+        // It is certain that this one is not saved, but the store has stopped.
+        Error::ResultUnknown(_) => Error::Unavailable,
+        error => error.clone(),
     }
 }

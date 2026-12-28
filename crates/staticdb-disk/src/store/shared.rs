@@ -25,6 +25,7 @@ use staticdb_files::{
 use staticdb_joint::{JointNo, JointPart};
 use staticdb_types::{
     Bound, CommitNo, DataType, Error, HashedKey, Key, KeyHash, KeyHasher, KeyId, Object, Territory,
+    Version,
 };
 
 use super::commits::Half;
@@ -88,14 +89,23 @@ pub enum Value {
 
 /// What a store has for a key.
 #[derive(Debug, Clone)]
-pub enum Found<T = Value> {
+pub enum Found<T = (Value, Version)> {
     Here(Option<T>),
     /// The key belongs to another store.
     Elsewhere,
 }
 
+impl<T> Found<(T, Version)> {
+    pub fn without_version(self) -> Found<T> {
+        match self {
+            Self::Here(found) => Found::Here(found.map(|(value, _)| value)),
+            Self::Elsewhere => Found::Elsewhere,
+        }
+    }
+}
+
 /// What a store can say about a key without using the disk.
-pub enum Answer<T = Value> {
+pub enum Answer<T = (Value, Version)> {
     Known(Found<T>),
     OnDisk(Search),
 }
@@ -208,20 +218,27 @@ impl Shared {
     /// already have other data. Then a newer commit is visible by now, so looking again
     /// helps.
     #[expect(clippy::option_option, reason = "there can be no value, or no answer")]
-    pub(super) fn resolve(&self, key: &[u8], stored: Option<Stored>) -> Option<Option<Value>> {
-        Some(Some(match stored {
-            None => return Some(None),
-            Some(Stored::Small(object)) => Value::Small(object),
-            Some(Stored::Large(pointer)) => {
+    pub(super) fn resolve(
+        &self,
+        key: &[u8],
+        stored: Option<(Stored, Version)>,
+    ) -> Option<Option<(Value, Version)>> {
+        let Some((stored, version)) = stored else {
+            return Some(None);
+        };
+        let value = match stored {
+            Stored::Small(object) => Value::Small(object),
+            Stored::Large(pointer) => {
                 let id = self.hasher.id(key);
                 let values = self.large.read().unwrap_or_else(PoisonError::into_inner);
                 Value::Large(pointer.data_type, values.get(id, pointer.owner)?)
             }
-        }))
+        };
+        Some(Some((value, version)))
     }
 
     /// Looks for a key without using the disk.
-    pub(super) fn look(&self, key: &[u8], view: View) -> Result<Answer<Stored>, Error> {
+    pub(super) fn look(&self, key: &[u8], view: View) -> Result<Answer<(Stored, Version)>, Error> {
         let key = self.hasher.with_hashes(key);
         let layers = &view.layers;
         let doubt = &layers.doubt;
@@ -233,14 +250,11 @@ impl Shared {
         if !layers.territory.own.contains(key.hash) {
             return Ok(Answer::Known(Found::Elsewhere));
         }
-        let full = layers.full.iter().rev().map(|full| &full.recent);
-        for recent in std::iter::once(&layers.recent).chain(full) {
-            if let Some(stored) = recent.memory.get(key.hash, key.key, view.limit) {
-                return Ok(Answer::Known(Found::Here(stored)));
-            }
+        if let Some(stored) = layers.in_memory(key.hash, key.key, view.limit) {
+            return Ok(Answer::Known(Found::Here(stored)));
         }
-        if let Some(stored) = self.cache.get(&key, view.limit) {
-            return Ok(Answer::Known(Found::Here(Some(stored))));
+        if let Some(found) = self.cache.get(&key, view.limit) {
+            return Ok(Answer::Known(Found::Here(Some(found))));
         }
         let mut tables = layers.tables.with_key(&key);
         if tables.all(|table| table.rules_out(&key)) {
@@ -260,7 +274,7 @@ impl Shared {
         &self,
         search: &Search,
         file: &mut PageFile,
-    ) -> Result<Option<Stored>, Error> {
+    ) -> Result<Option<(Stored, Version)>, Error> {
         let key = HashedKey {
             key: &search.key,
             hash: search.hash,
@@ -277,7 +291,8 @@ impl Shared {
                     let since = view.moment;
                     self.cache.keep(&key, found.commit_no, stored, since);
                 }
-                return Ok(found.stored);
+                let version = Version(found.commit_no);
+                return Ok(found.stored.map(|stored| (stored, version)));
             }
         }
         Ok(None)

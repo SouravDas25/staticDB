@@ -85,8 +85,8 @@ fn the_file_stays_as_long_after_a_failed_commit() {
     assert_eq!(disk.read("pages.dat").len(), size);
 
     let (store, _) = open(&disk.after_kill(), SMALL);
-    let Ok(Answer::Known(Found::Here(Some(Value::Large(_, value))))) = store.shared().get(b"large")
-    else {
+    let found = store.shared().get(b"large");
+    let Ok(Answer::Known(Found::Here(Some((Value::Large(_, value), _))))) = found else {
         panic!("this disk has the whole commit");
     };
     let mut found = Vec::new();

@@ -22,6 +22,10 @@ pub enum Error {
     /// The commit may or may not have been saved. The stores that it is for refuse new commits
     /// until the database is opened again, which settles the question.
     ResultUnknown(Arc<io::Error>),
+    /// The commit is based on a version of an object that is not the current one any more. Nothing
+    /// changed. After reading the object again, the change can be made and tried again. No
+    /// function of `Database` gives this yet.
+    Changed,
     /// A store that is needed for this is missing, or has stopped accepting commits. Nothing
     /// changed.
     Unavailable,
@@ -73,6 +77,7 @@ impl fmt::Display for Error {
             Self::ResultUnknown(error) => {
                 write!(f, "the commit may or may not have been saved: {error}")
             }
+            Self::Changed => f.write_str("nothing was saved, because an object has changed since"),
             Self::Unavailable => f.write_str(
                 "a store is missing or has stopped, and the database must be opened again",
             ),

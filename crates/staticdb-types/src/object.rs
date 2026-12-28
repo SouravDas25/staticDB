@@ -79,6 +79,14 @@ pub struct Object {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitNo(pub u64);
 
+/// Which version of an object this is: the number of the commit that saved it last. So no two
+/// versions of the same key are ever equal.
+///
+/// Only this line says what it is made of. Versions can be compared, but nothing else can be
+/// learned from them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Version(pub CommitNo);
+
 /// Whether this can be a key.
 #[doc(hidden)]
 pub fn check_key(key: &[u8]) -> Result<(), Error> {

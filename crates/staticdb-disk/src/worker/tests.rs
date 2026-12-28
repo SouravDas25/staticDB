@@ -2,6 +2,7 @@ mod buffers;
 mod full;
 mod space;
 mod streams;
+mod versions;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -105,6 +106,14 @@ impl Store {
         self.count_refused(result.await)
     }
 
+    async fn save_if(&self, mut changes: Changes, checks: Checks) -> Result<Version, Error> {
+        let result = async {
+            self.store.prepare(&mut changes, &[], &self.buffers).await?;
+            self.store.save_if(changes, checks).await
+        };
+        self.count_refused(result.await)
+    }
+
     async fn upload(&self, input: impl AsyncRead, size: Option<u64>) -> Result<Upload, Error> {
         let (largest, buffers) = (self.largest_value, &self.buffers);
         let result = self.store.upload(input, size, largest, buffers).await;
@@ -175,6 +184,13 @@ fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<(), Error>>) {
     let ticket = Ticket::Own(reply);
     let place = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
     (Job::Commit(waiting(changes, ticket), Some(place)), result)
+}
+
+/// One check. `None` means that there has to be no object.
+fn check(key: &str, version: Option<Version>) -> Checks {
+    let mut checks = Checks::new();
+    checks.add(key, version).unwrap();
+    checks
 }
 
 /// Only the changes of a job.
@@ -345,7 +361,7 @@ async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(String, 
             tokio::spawn(async move {
                 let mut random = Random(round * 1000 + task);
                 let mut last = Vec::new();
-                for _ in 0..10 {
+                for number in 0..10 {
                     let mut changes = Changes::new();
                     let count = 1 + random.below(5);
                     last = (0..count)
@@ -357,7 +373,15 @@ async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(String, 
                     for (key, value) in &last {
                         changes.set(key, &value[..], DataType::Block).unwrap();
                     }
-                    store.commit(changes).await.unwrap();
+                    if number % 2 == 0 {
+                        store.commit(changes).await.unwrap();
+                    } else {
+                        let key = &last[0].0;
+                        let found = store.store.get_with_version(key.as_bytes()).await;
+                        let version = here(found.unwrap()).map(|(_, version)| version);
+                        let saved = store.save_if(changes, check(key, version)).await;
+                        assert_ne!(Some(saved.unwrap()), version);
+                    }
                     // Nobody else changes these keys.
                     for (key, value) in &last {
                         let object = store.get(key).await.unwrap().unwrap();
@@ -492,6 +516,11 @@ async fn endless_writer() {
     let store = open_folder(folder).await.unwrap();
     let mut out = std::io::stdout().lock();
     writeln!(out, "\nready").unwrap();
+    let read_version = async || {
+        let found = store.store.get_with_version(b"{pair}a").await.unwrap();
+        here(found).map(|(_, version)| version)
+    };
+    let mut version = read_version().await;
     for round in 0..=u64::MAX {
         let mut changes = Changes::new();
         for key in ["{pair}a", "{pair}b"] {
@@ -507,7 +536,14 @@ async fn endless_writer() {
             let large = vec![round.to_le_bytes()[0]; 100_000];
             changes.set("large", large, DataType::Block).unwrap();
         }
-        store.commit(changes).await.unwrap();
+        // Every second one is based on the one before.
+        if round % 2 == 0 {
+            store.commit(changes).await.unwrap();
+            version = read_version().await;
+        } else {
+            let saved = store.save_if(changes, check("{pair}a", version)).await;
+            version = Some(saved.unwrap());
+        }
         writeln!(out, "saved {round}").unwrap();
     }
 }

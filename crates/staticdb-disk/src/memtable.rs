@@ -7,7 +7,7 @@ use std::ops::Bound;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use crate::stored::Stored;
-use staticdb_types::{CommitNo, HashRange, Key, KeyHash};
+use staticdb_types::{CommitNo, HashRange, Key, KeyHash, Version};
 
 /// How many changes are added before readers get a turn.
 const TURN: usize = 256;
@@ -120,7 +120,12 @@ impl Memtable {
 
     /// The newest change to this key that is not newer than `limit`. It is `None` if
     /// there is none, and `Some(None)` if the key was deleted.
-    pub fn get(&self, hash: KeyHash, key: &[u8], limit: CommitNo) -> Option<Option<Stored>> {
+    pub fn get(
+        &self,
+        hash: KeyHash,
+        key: &[u8],
+        limit: CommitNo,
+    ) -> Option<Option<(Stored, Version)>> {
         let from: Target<'_> = (hash, key, Reverse(limit));
         let from: &dyn Sorted = &from;
         let table = self.read();
@@ -128,7 +133,8 @@ impl Memtable {
             .changes
             .range::<dyn Sorted, _>((Bound::Included(from), Bound::Unbounded));
         let (place, stored) = changes.next()?;
-        (place.hash == hash && *place.key == *key).then(|| stored.clone())
+        let with_version = |stored: &Stored| (stored.clone(), Version(place.commit_no.0));
+        (place.hash == hash && *place.key == *key).then(|| stored.as_ref().map(with_version))
     }
 
     /// Passes on the newest change to each key, in order.
@@ -201,6 +207,11 @@ mod tests {
         }))
     }
 
+    /// An object that was saved by this commit.
+    fn saved(text: &str, commit: u64) -> Option<(Stored, Version)> {
+        object(text).map(|stored| (stored, Version(CommitNo(commit))))
+    }
+
     #[test]
     fn readers_see_the_past() {
         let table = Memtable::default();
@@ -211,12 +222,12 @@ mod tests {
 
         for (limit, expected) in [
             (1, None),
-            (2, Some(object("old"))),
-            (3, Some(object("old"))),
+            (2, Some(saved("old", 2))),
+            (3, Some(saved("old", 2))),
             (4, Some(None)),
             (5, Some(None)),
-            (6, Some(object("new"))),
-            (9, Some(object("new"))),
+            (6, Some(saved("new", 6))),
+            (9, Some(saved("new", 6))),
         ] {
             assert_eq!(table.get(hash, b"a", CommitNo(limit)), expected, "{limit}");
         }
@@ -260,7 +271,7 @@ mod tests {
         table.add(CommitNo(1), changes);
         let get = |hash, key: &str| table.get(hash, key.as_bytes(), CommitNo(1));
         for key in ["a", "ab", "c"] {
-            assert_eq!(get(hash, key), Some(object(key)));
+            assert_eq!(get(hash, key), Some(saved(key, 1)));
         }
         assert_eq!(get(hash, ""), None);
         assert_eq!(get(hash, "b"), None);
@@ -279,7 +290,8 @@ mod tests {
             table.add(CommitNo(1), [(hash, key[..].into(), value(number))]);
         }
         for (number, key) in keys.iter().enumerate() {
-            assert_eq!(table.get(hash, key, CommitNo(1)), Some(value(number)));
+            let expected = saved(&number.to_string(), 1);
+            assert_eq!(table.get(hash, key, CommitNo(1)), Some(expected));
             let missing = [key, &b"?"[..]].concat();
             assert_eq!(table.get(hash, &missing, CommitNo(1)), None);
         }

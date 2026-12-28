@@ -8,10 +8,11 @@ use crate::changes::Changes;
 use crate::handover::Handover;
 use crate::levels::{Part, Tables};
 use crate::memtable::Memtable;
+use crate::stored::Stored;
 use crate::wal::WalStart;
 use staticdb_files::PlaceInfo;
 use staticdb_joint::{JointNo, JointPart};
-use staticdb_types::{CommitNo, HashRange, KeyHash, KeyHasher, KeyId, Ranges, Territory};
+use staticdb_types::{CommitNo, HashRange, KeyHash, KeyHasher, KeyId, Ranges, Territory, Version};
 
 use super::commits::Half;
 use super::shared::lock;
@@ -31,6 +32,18 @@ pub(super) struct Layers {
 }
 
 impl Layers {
+    /// What the memory tables say about a key, up to this commit. See [`Memtable::get`].
+    pub(super) fn in_memory(
+        &self,
+        hash: KeyHash,
+        key: &[u8],
+        limit: CommitNo,
+    ) -> Option<Option<(Stored, Version)>> {
+        let full = self.full.iter().rev().map(|full| &full.recent);
+        let mut newest_first = std::iter::once(&self.recent).chain(full);
+        newest_first.find_map(|recent| recent.memory.get(hash, key, limit))
+    }
+
     /// Which keys the store has if the manifest says this, but does not know yet what is in
     /// the memory tables.
     pub(super) fn territory_after(&self, listed: &Territory) -> Territory {

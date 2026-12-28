@@ -24,12 +24,14 @@ use crate::entries::{MAX_ENTRIES, MOST_ENTRY_HEAD};
 use crate::queue::{Queue, QueuePlace, Received};
 use crate::space::Fill;
 use crate::store;
-use crate::store::{Answer, Found, Shared, Ticket, Value, Waiting};
+use crate::store::{
+    Answer, Attempt, Checks, Found, LookUp, Looked, Shared, Ticket, Tried, Value, Waiting,
+};
 use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
 use staticdb_joint::Wake;
-use staticdb_types::{CommitNo, Error, Object, Territory};
+use staticdb_types::{CommitNo, Error, Object, Territory, Version};
 
 /// How many commits can wait, and how many reads. Past that, callers wait for a place in the
 /// queue.
@@ -266,6 +268,46 @@ impl Store {
         let _ = self.jobs.send(Job::Commit(waiting, place));
     }
 
+    /// Saves these changes if all of these checks hold when it is their turn. If not, nothing is
+    /// saved, and it gives [`Error::Changed`]. By then, whoever reads the objects again finds the
+    /// newer versions. Large values have to be on the disk already, see [`Store::prepare`].
+    ///
+    /// It gives the version that every changed object has now.
+    pub async fn save_if(&self, mut changes: Changes, checks: Checks) -> Result<Version, Error> {
+        let checks = Arc::new(checks);
+        loop {
+            let looked = self.look_up(&checks).await?;
+            if looked.has_changed() {
+                // Everybody can see that already, so there is no need to wait for its turn.
+                return Err(Error::Changed);
+            }
+            let place = self.place().await?;
+            let (reply, result) = oneshot::channel();
+            let attempt = Box::new(Attempt { looked, reply });
+            self.send(changes, Ticket::Checked(attempt), Some(place));
+            let stopped = |_| {
+                let error = io::Error::other("the writer thread stopped");
+                Error::ResultUnknown(Arc::new(error))
+            };
+            match result.await.map_err(stopped)?? {
+                Tried::Saved(version) => return Ok(version),
+                Tried::LookAgain(back) => changes = back,
+            }
+        }
+    }
+
+    /// Looks up which versions the keys of these checks have now.
+    async fn look_up(&self, checks: &Arc<Checks>) -> Result<Looked, Error> {
+        let unfinished = match self.shared.look_up(checks)? {
+            LookUp::Known(looked) => return Ok(looked),
+            LookUp::OnDisk(unfinished) => unfinished,
+        };
+        // It is only closed together with the store.
+        let _permit = self.reads.acquire().await;
+        self.on_disk(move |shared, file| shared.finish_look_up(unfinished, file))
+            .await
+    }
+
     /// Notes that something did not fit, and looks for room.
     pub fn was_refused(&self) {
         self.counters.refused.fetch_add(1, Ordering::Relaxed);
@@ -287,7 +329,7 @@ impl Store {
     }
 
     /// Where the value of this key is, if the key belongs to this store.
-    async fn find(&self, key: &[u8]) -> Result<Found<Value>, Error> {
+    async fn find(&self, key: &[u8]) -> Result<Found, Error> {
         let search = match self.shared.get(key)? {
             Answer::Known(found) => return Ok(found),
             Answer::OnDisk(search) => search,
@@ -301,11 +343,21 @@ impl Store {
     /// The object of this key, if the key belongs to this store. The whole value is read into
     /// memory.
     pub async fn get(&self, key: &[u8]) -> Result<Found<Object>, Error> {
-        let (data_type, value) = match self.find(key).await? {
+        let found = self.get_with_version(key).await?;
+        Ok(found.without_version())
+    }
+
+    /// The same, and which version of the object it is. A save can be based on that, see
+    /// [`Store::save_if`].
+    pub async fn get_with_version(&self, key: &[u8]) -> Result<Found<(Object, Version)>, Error> {
+        let (value, version) = match self.find(key).await? {
             Found::Elsewhere => return Ok(Found::Elsewhere),
             Found::Here(None) => return Ok(Found::Here(None)),
-            Found::Here(Some(Value::Small(object))) => return Ok(Found::Here(Some(object))),
-            Found::Here(Some(Value::Large(data_type, value))) => (data_type, value),
+            Found::Here(Some(found)) => found,
+        };
+        let (data_type, value) = match value {
+            Value::Small(object) => return Ok(Found::Here(Some((object, version)))),
+            Value::Large(data_type, value) => (data_type, value),
         };
         let read = move |_: &Shared, file: &mut PageFile| {
             let mut bytes = Vec::new();
@@ -313,7 +365,8 @@ impl Store {
             Ok(bytes.into())
         };
         let bytes = self.on_disk(read).await?;
-        Ok(Found::Here(Some(Object { data_type, bytes })))
+        let object = Object { data_type, bytes };
+        Ok(Found::Here(Some((object, version))))
     }
 
     /// The same as a stream. A large value first waits for two of these buffers.
@@ -322,20 +375,34 @@ impl Store {
         key: &[u8],
         buffers: &Arc<BufferPool>,
     ) -> Result<Found<ValueStream>, Error> {
+        let found = self.get_stream_with_version(key, buffers).await?;
+        Ok(found.without_version())
+    }
+
+    /// The same, and which version of the object it is.
+    pub async fn get_stream_with_version(
+        &self,
+        key: &[u8],
+        buffers: &Arc<BufferPool>,
+    ) -> Result<Found<(ValueStream, Version)>, Error> {
         let mut pair = None;
         loop {
-            let (data_type, value) = match self.find(key).await? {
+            let (value, version) = match self.find(key).await? {
                 Found::Elsewhere => return Ok(Found::Elsewhere),
                 Found::Here(None) => return Ok(Found::Here(None)),
-                Found::Here(Some(Value::Small(object))) => {
-                    return Ok(Found::Here(Some(ValueStream::small(object))));
+                Found::Here(Some(found)) => found,
+            };
+            let (data_type, value) = match value {
+                Value::Small(object) => {
+                    let stream = ValueStream::small(object);
+                    return Ok(Found::Here(Some((stream, version))));
                 }
-                Found::Here(Some(Value::Large(data_type, value))) => (data_type, value),
+                Value::Large(data_type, value) => (data_type, value),
             };
             if let Some(pair) = pair {
                 let disk = self.disk.downgrade();
                 let stream = ValueStream::large(data_type, value, disk, pair);
-                return Ok(Found::Here(Some(stream)));
+                return Ok(Found::Here(Some((stream, version))));
             }
             // It is looked up again after waiting. Until then, its room can be used again.
             drop(value);

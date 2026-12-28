@@ -4,7 +4,7 @@ Status: steps 1 to 5 are done: setup, the WAL with memory tables, sorted tables 
 them, and large values with a space limit. The code of step 6, several SSDs, is done too, but some of
 its tests were put off. See [Still to test](#still-to-test). It will be made simpler before anything
 else is built on it: see [Planned: collections and partition keys](#planned-collections-and-partition-keys).
-Everything else here is proposed. Written 2026-12-26, last changed 2026-12-27.
+Everything else here is proposed. Written 2026-12-26, last changed 2026-12-28.
 
 ## Goal
 
@@ -85,7 +85,7 @@ the same data on one machine
 
 ## Planned: collections and partition keys
 
-Decided on 2026-12-27. The first four steps are built, the rest is not, see
+Decided on 2026-12-27. The first six steps are built, the rest is not, see
 [Order of work](#order-of-work). The goal is the simplest logic that is still safe, with little
 CPU and memory. Where this section says something else than the ones below it, this one is the plan
 and the others describe the code as it is now.
@@ -348,24 +348,60 @@ let (order, version) = orders.get_with_version("user1", "order-17").await?;
 orders.replace(&order, version).await?;   // error `Changed` if somebody saved it since
 ```
 
+**So far, only a disk can do this.** Programs get it after step 9. Until then, an object that moves gets
+another commit number on its new disk, so a check could pass although the object has changed. Between
+the store and a disk, it looks like this:
+
+```rust
+let found = disk.get_with_version(key).await?;       // the object and its version, also as a stream
+let mut checks = Checks::new();
+checks.add(key, Some(version))?;                     // or `None`: there must be no object
+let version = disk.save_if(changes, checks).await?;  // the new version of all that it changed
+```
+
 - After `Changed`, the program reads the object again, makes its change again, and saves it again.
 - **If the answer never arrives,** for example after a timeout, the save may still have worked. Trying it
   again then gives `Changed` because of the program's own save. So it has to look first whether its
   change is there already, or it makes it twice.
-- **The version is the number of the commit** that saved the object last. Tables have it for every
-  object already, so this takes no more room.
+- **The version is the number of the commit** that saved the object last. Tables and the cache have it
+  for every object already, so this takes no more room.
 - The same check can ask that an object does not exist yet. A deleted object counts as one that does
   not exist.
-- A commit can check several objects of its partition key. If one check fails, nothing is saved.
+- A commit can check several objects of its partition key. If one check fails, nothing is saved. The
+  checks of one commit can take 1 MiB, which is enough for 17,000 keys of 20 bytes.
 - The disk checks right before it writes the commit to the WAL, in the order of the commits. A commit
-  also sees the ones that are flushed together with it. If one of those fails, so does this one.
-- **The check itself never waits for the SSD,** because all other commits would wait with it. The version
-  is looked up before the commit gets into the queue. It then stays in memory until the commit is done,
-  also if the object does not exist or is too large for memory.
+  also sees the ones that are flushed together with it. If that flush fails, all of them fail. A commit
+  whose check fails takes no commit number, because the numbers in the WAL have no gaps.
+- **The check itself never waits for the SSD,** because all other commits would wait with it. It takes
+  two steps:
+  1. Before the commit gets into the queue, its versions are looked up. The last commit that could be
+     seen at that moment is noted.
+  2. When it is its turn, the writer looks for a newer change to these keys: in the same group, among
+     the commits that nobody can see yet, and in the memory tables. If there is none, what was looked
+     up is still true, unless a commit from after the lookup is in a sorted table by now. Then nobody
+     can tell, and the versions are looked up again, without the program noticing. That is rare,
+     because a whole memory table has to be saved in between.
+- **`Changed` comes only when the newer version can be read.** Otherwise the program would read the old
+  one again, and fail again.
+- **Joint commits,** until they are gone: a commit with checks is never a part of one. If the last change
+  to a key is a joint commit that is not decided yet, the check fails. Reading again does no harm.
 - When a partition moves, its objects keep their versions, and the new disk goes on with higher commit
-  numbers than both disks had. So the same key never gets the same version twice.
+  numbers than both disks had. So the same key never gets the same version twice. This comes with
+  step 9.
 - A plain `put` checks nothing. It is for programs that do not read the object first.
 - Over HTTP, this is what `ETag` and `If-Match` are for.
+
+On the test machine, a check costs less than the numbers differ from run to run. These are commits per
+second with one object of 100 bytes, each measured three times without a cache:
+
+| Callers | Without checks | One check, object in memory | One check, object on the SSD |
+|---|---|---|---|
+| 1 | 400 to 490 | 330 to 430 | 420 to 430 |
+| 256 | 47,000 to 53,000 | 48,000 to 52,000 | 47,000 to 51,000 |
+| 4,096 | 172,000 to 178,000 | 166,000 to 176,000 | 168,000 to 186,000 |
+
+The operating system still had most of the objects "on the SSD" in its own cache. If 256 callers all
+change the same object, only one of them is saved with each flush, which is about 380 per second.
 
 ### What a disk saves
 
@@ -518,8 +554,8 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
 3. **Done.** Keys are bytes instead of text.
 4. **Done.** The memory as a cache with a size limit, instead of only the newest objects.
 5. **Done.** The pool of buffers for streams, and a flush every 64 MiB during an upload.
-6. Checking versions. The store can offer it only after step 9, because only the new way of moving keeps
-   the versions of objects.
+6. **Done.** Checking versions, inside a disk. The store can offer it only after step 9, because only the
+   new way of moving keeps the versions of objects.
 7. What a disk has to do when a partition moves: copy it out and in, give it away, own it and drop it.
    With crash tests: a crash and a failed flush at every step. Dropping old data is made new here, and
    can also ask for each key whether it is still needed.
@@ -899,7 +935,8 @@ later the number and size of shards.
 **Write.** One writer per store:
 
 1. Collects the commits that are waiting into one group of up to 64 MiB.
-2. Gives each commit the store's next commit number.
+2. Checks those that say [which versions](#two-saves-at-the-same-time) they are based on, and gives each
+   commit that is saved the store's next commit number.
 3. Appends the group to the WAL and flushes once.
 4. Puts the changes in the memory table and answers the callers, in order. A joint commit first has
    to be saved by its other stores too, and whatever comes after it waits for that.
@@ -1522,7 +1559,7 @@ Roughly from the top layer down:
 | | `transfer` | Copies a range of keys to another store, and prepares the handover |
 | | `stream` | Values as streams, for upload and download |
 | | `buffers` | The pool of buffers for streams |
-| | `store` | A store's logic: `opening` and recovery, `commits`, and in `shared` reading, saving tables and merging |
+| | `store` | A store's logic: `opening` and recovery, `commits`, their `checks`, and in `shared` reading, saving tables and merging |
 | | `compaction` | Chooses and merges sorted tables |
 | | `levels` | Which sorted tables there are, and which of them can hold a key |
 | | `memtable` | Recent changes in memory |
@@ -1540,7 +1577,7 @@ Roughly from the top layer down:
 | | `disk` | The only module that touches files. Tests swap in a fake one |
 | `staticdb-bitmap` | | The map of free slots |
 | `staticdb-types` | `hash`, `ranges` | Key hash, key groups and hash ranges |
-| | `object`, `error`, `bytes` | Objects and data types, all errors, and reading numbers from files |
+| | `object`, `error`, `bytes` | Objects with their versions and data types, all errors, and reading numbers from files |
 
 ### Tokio and threads
 
@@ -1668,7 +1705,9 @@ When a client disconnects or a request times out, Tokio drops the request at wha
   }
   ```
 
-- **Mixed-up numbers.** Owner, shard and commit numbers and key hashes are separate types.
+- **Mixed-up numbers.** Owner, shard and commit numbers, versions and key hashes are separate types.
+- **A commit with checks in several stores.** What a store gets with a commit says either that it has
+  checks or that it is a part of a joint commit.
 
 The compiler does not catch wrong calculations or steps in the wrong order around a crash.
 The tests below are for those.
@@ -1685,6 +1724,7 @@ There is one error type. The server turns it into HTTP codes:
 | `Damaged` | 500 | A checksum is wrong. The error names the file and position |
 | `ResultUnknown` | 500 | The change may or may not have been saved |
 | `NotSaved` | 503 | Writing failed and nothing changed. It is safe to try again |
+| `Changed` | 412 | The commit is based on an older version of an object. Nothing changed. Programs cannot get it before [step 9](#order-of-work) |
 | `Unavailable` | 503 | The SSD is missing, or its store has stopped accepting writes |
 | `StoreFull` | 507 | The store is full. From step 6 on, the error names it |
 | `Io` | 500 | The disk could not be read or used |
@@ -1818,6 +1858,24 @@ These need nothing above them:
   one and one with room for everything. After each step, all that is in it is compared with the tables.
 - **Deliberate breaks.** Seventeen rules were broken, one at a time. The tests noticed sixteen at once, and
   the last one after a test for it was added.
+
+**Versions**
+
+- **Step by step.** A commit is looked up and has its turn at every possible moment while its object is
+  changed, saved as a table and merged. The right version always passes and any other one fails,
+  wherever the object is. If it fails, nothing is written.
+- **In one group.** A hundred commits are based on the same version, and one of them is saved. Each is
+  based on the one before, with failing ones in between.
+- **Failures.** Fail at every step of saving a group with checks. Joint commits that are not decided yet,
+  count, are given up or stay in doubt.
+- **Nothing is lost.** Many tasks raise the same few numbers by reading, checking and trying again, while
+  tables are saved and merged all the time. At the end, the numbers have to be exactly right. The same
+  with failures and power cuts, where only the last save of each number may be unknown.
+- **Random use.** The random tests of a disk also use checks, right and wrong ones, some of them looked
+  up long before. After each step, all versions are compared with a simple model.
+- **A table is saved at the same moment** in which the writer looks for newer changes, thousands of times.
+- **Deliberate breaks.** Twenty-four rules were broken, one at a time. The tests noticed twenty-three at
+  once, and the last one after a test for it was added.
 
 **Space limits**
 

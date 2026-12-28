@@ -20,6 +20,7 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
+mod checks;
 mod commits;
 mod layers;
 mod opening;
@@ -30,6 +31,7 @@ use crate::compaction::Limits;
 use crate::space::Reserve;
 use crate::stored::MOST_SMALL;
 
+pub use checks::{Attempt, Checks, LookUp, Looked, Tried};
 pub use commits::{Store, Ticket, Waiting};
 pub use opening::{Opening, create};
 pub use shared::{Answer, Found, Shared, Value};
