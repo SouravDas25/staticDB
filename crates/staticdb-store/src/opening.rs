@@ -4,8 +4,7 @@ use std::io;
 use std::sync::Arc;
 use std::thread;
 
-use crate::collections;
-use crate::members::{self, Member, Place, StoreFile};
+use crate::members::{self, List, Member, Place};
 use crate::partitions::Partitioner;
 use crate::placement::Placement;
 use crate::problems::{in_store, name, wrong};
@@ -55,9 +54,8 @@ pub(crate) struct Opened {
     pub missing: Vec<u32>,
     /// The number of this opening.
     pub opening: u64,
-    pub file: StoreFile,
+    pub list: List,
     pub partitioner: Box<dyn Partitioner>,
-    pub collections: collections::Opening,
 }
 
 /// Opens all stores, or makes a new database. `placement` gives out the partitions of a new one.
@@ -75,7 +73,7 @@ pub(crate) fn open_stores(
     }
     let found = members::find(places, placement, without_missing)?;
 
-    let secret = found.file.hash_secret;
+    let secret = found.hash_secret;
     let openings = for_each(found.stores, |member| {
         let Member {
             disk,
@@ -103,7 +101,7 @@ pub(crate) fn open_stores(
     let is_complete = found.missing.is_empty();
     let last = stores.iter().map(|(store, _)| store.last_opening()).max();
     let opening = last.expect("there is at least one store") + 1;
-    if found.file.members.stores.len() > 1 {
+    if found.list.stores().count() > 1 {
         for (store, _) in &mut stores {
             store.start_opening(opening, is_complete.then_some(opening))?;
         }
@@ -113,8 +111,7 @@ pub(crate) fn open_stores(
         stores,
         missing: found.missing,
         opening,
-        file: found.file,
+        list: found.list,
         partitioner: found.partitioner,
-        collections: found.collections,
     })
 }

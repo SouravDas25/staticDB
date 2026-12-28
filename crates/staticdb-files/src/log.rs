@@ -1,5 +1,4 @@
-//! A file that grows by one group at a time. The WAL, the manifest and the list of collections are
-//! made of these.
+//! A file that grows by one group at a time. The WAL and the manifest are made of these.
 //!
 //! A group is written only after the one before it was flushed, so after a crash only
 //! the last group can be incomplete. Anything else that is wrong is damage.

@@ -1,20 +1,22 @@
-//! Which stores belong to a database.
+//! Which stores belong to a database, and which collections it has.
 //!
-//! Every store has a `STORE` file with the list of all of them. If the lists differ after a
-//! crash, the one with the highest version is right.
+//! Every store has a `STORE` file with the list of all stores and all collections. If the lists
+//! differ after a crash, the one with the highest version is right.
 //!
 //! A store counts as a part of the database once a list says so. By then, it has all of its other
-//! files, also the one with all collections.
+//! files.
 
 mod file;
+mod list;
 
 use std::io;
 use std::sync::Arc;
 
-use crate::collections::{self, holds_any};
+use crate::collections::CollectionNo;
 use crate::partitions::{Partitioner, for_new, with_name};
 use crate::placement::{Placement, give_out};
 pub(crate) use file::{Members, StoreFile};
+pub(crate) use list::List;
 use staticdb_disk::create;
 use staticdb_files::{Disk, Lock, create_complete, random};
 use staticdb_types::{Error, Ranges};
@@ -41,12 +43,30 @@ pub(crate) struct Member {
 
 /// All stores of a database that are there.
 pub(crate) struct Found {
-    /// The same in every store.
-    pub file: StoreFile,
+    pub list: List,
+    pub hash_secret: [u8; 16],
     pub partitioner: Box<dyn Partitioner>,
-    pub collections: collections::Opening,
     pub stores: Vec<Member>,
     pub missing: Vec<u32>,
+}
+
+impl Found {
+    /// Every store has this file by now.
+    fn new(
+        file: StoreFile,
+        partitioner: Box<dyn Partitioner>,
+        stores: Vec<Member>,
+        missing: Vec<u32>,
+    ) -> Self {
+        let disk = |store: &Member| (store.store_no, Arc::clone(&store.disk));
+        Self {
+            hash_secret: file.hash_secret,
+            list: List::new(file, stores.iter().map(disk).collect()),
+            partitioner,
+            stores,
+            missing,
+        }
+    }
 }
 
 impl Place {
@@ -117,13 +137,6 @@ pub(crate) fn find(
 /// Makes a new database.
 fn make(places: Vec<Place>, placement: &dyn Placement) -> Result<Found, Error> {
     for place in &places {
-        if place.file.is_none() && holds_any(&*place.disk)? {
-            // Starting over would lose them.
-            let problem = "there are collections here, but no STORE file";
-            return Err(Error::damaged("COLLECTIONS", 0, problem));
-        }
-    }
-    for place in &places {
         if place.file.is_some() {
             // Making it was interrupted, so it starts over.
             place.disk.remove(STORE)?;
@@ -154,6 +167,8 @@ fn make(places: Vec<Place>, placement: &dyn Placement) -> Result<Found, Error> {
             version: u64::from(places.len() == 1),
             next_no: u32::try_from(places.len()).expect("there are few folders") + 1,
             stores,
+            next_collection: CollectionNo(1),
+            collections: Vec::new(),
         },
         partitioner: partitioner.name().to_owned(),
     };
@@ -161,10 +176,8 @@ fn make(places: Vec<Place>, placement: &dyn Placement) -> Result<Found, Error> {
     let stores: Vec<_> = places
         .map(|(place, store_no)| place.become_member(store_no))
         .collect();
-    let mut collections = collections::Opening::new();
     for (store, own) in stores.iter().zip(shares) {
         create(&*store.disk, store.store_no, own)?;
-        collections.add_store(store.store_no, &*store.disk)?;
         write(&*store.disk, store.store_no, &file)?;
     }
     if file.members.version == 0 {
@@ -173,13 +186,7 @@ fn make(places: Vec<Place>, placement: &dyn Placement) -> Result<Found, Error> {
             write(&*store.disk, store.store_no, &file)?;
         }
     }
-    Ok(Found {
-        file,
-        partitioner,
-        collections,
-        stores,
-        missing: Vec::new(),
-    })
+    Ok(Found::new(file, partitioner, stores, Vec::new()))
 }
 
 /// Finds the stores of the database with this list, which is the newest one, and adds the
@@ -229,11 +236,6 @@ fn join(places: Vec<Place>, mut file: StoreFile, without_missing: bool) -> Resul
         return Err(Error::Missing(*first));
     }
 
-    let disks = known
-        .iter()
-        .map(|(store_no, place)| (*store_no, &*place.disk));
-    let mut collections = collections::Opening::read(disks)?;
-
     // One after another, so that a store in the list is always complete. The new one has the
     // new list first, and all others follow. If that is interrupted, the newest list is right.
     for place in new {
@@ -243,7 +245,6 @@ fn join(places: Vec<Place>, mut file: StoreFile, without_missing: bool) -> Resul
         file.members.next_no += 1;
         file.members.stores.push((store_no, id));
         create(&*place.disk, store_no, Ranges::default())?;
-        collections.add_store(store_no, &*place.disk)?;
         write(&*place.disk, store_no, &file)?;
         for (store_no, place) in &known {
             write(&*place.disk, *store_no, &file)?;
@@ -265,11 +266,5 @@ fn join(places: Vec<Place>, mut file: StoreFile, without_missing: bool) -> Resul
         stores.push(place.become_member(store_no));
     }
     stores.sort_by_key(|store| store.store_no);
-    Ok(Found {
-        file,
-        partitioner,
-        collections,
-        stores,
-        missing,
-    })
+    Ok(Found::new(file, partitioner, stores, missing))
 }

@@ -239,7 +239,7 @@ impl World {
                 .retain(|disk| store_no(disk).is_none_or(|number| numbers.contains(&number)));
         }
         let quiet = Quiet::open(&self.disks, false).unwrap();
-        self.collections.after_opening(&quiet.collections);
+        self.collections.after_opening(&quiet.collections());
         let mut found = Model::new();
         for (store, _) in &quiet.stores {
             check_slots(store);
@@ -256,12 +256,7 @@ impl World {
                 apply(&mut self.sure, changed);
             }
         }
-        let numbers: BTreeSet<_> = quiet
-            .collections
-            .all()
-            .iter()
-            .map(|one| one.number)
-            .collect();
+        let numbers: BTreeSet<_> = quiet.collections().iter().map(|one| one.number).collect();
         for key in found.keys() {
             let (number, _) = crate::address::read_back(key).expect("only addresses are saved");
             assert!(numbers.contains(&number), "a collection is not in the list");
@@ -314,7 +309,7 @@ impl World {
         }
         let database = open(&self.disks, some_cache(self.seed)).await.unwrap();
         self.collections
-            .after_opening(database.router.collections());
+            .after_opening(&database.router.collections().all());
         if self.random.chance(80) {
             let step = 1 + self.random.below(400) as u64;
             let faults = [Fault::PowerCut, Fault::Fail, Fault::Forget, Fault::Broken];

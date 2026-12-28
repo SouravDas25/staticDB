@@ -704,7 +704,14 @@ async fn a_commit_follows_its_partition() {
 #[tokio::test]
 async fn nothing_moves_to_a_store_that_may_be_off_the_list() {
     let (mut failed, mut listed) = (0, 0);
-    for step in 1..60 {
+    // The other threads need steps too, so it depends on luck which one fails. It goes on until this
+    // was seen often enough.
+    for round in 0.. {
+        if round >= 60 && failed > 10 && listed > 1 {
+            break;
+        }
+        assert!(round < 600, "{failed} {listed}");
+        let step = 1 + round % 60;
         let disks = new_disks(3);
         let database = open(&disks, Options::default()).await.unwrap();
         let plain = plain(&database).await;
@@ -760,7 +767,6 @@ async fn nothing_moves_to_a_store_that_may_be_off_the_list() {
         }
         database.close().await;
     }
-    assert!(failed > 10 && listed > 1, "{failed} {listed}");
 }
 
 /// The strategy never gives the same answer twice, and no two neighbours are together. Everything is

@@ -512,49 +512,52 @@ not fit, the whole key is hashed.
 
 ### Creating a collection
 
-The list of collections is on every SSD, in a file of its own called `COLLECTIONS`. Each change is
-added to its end, so that creating one collection does not write 100,000 others again. In memory, they
-are sorted by name, so finding one never needs an SSD.
+Every SSD already has a small file, `STORE`, that lists all SSDs of the database. The collections are in
+the same list. In memory, they are sorted by name, so finding one never needs an SSD.
 
 ```rust
 let orders = db.create_collection("orders", Keys::WithPartition).await?;
 ```
 
-- **It can be used once it is on every SSD,** with a flush on each, one SSD after the other. So whichever
-  SSD is lost or left out later, the others know its number.
-- **When the database opens,** the lists of all SSDs are put together. What is on one of them exists, and
-  the others get it before anything else is added. The same number with two meanings, or one name with
-  two numbers, is damage. So is an SSD without a list.
-- **No number is used twice.** The next one is one higher than the highest that was ever seen.
-- **An SSD that is added** gets the whole list before the first `STORE` file says that it belongs to the
-  database. If that is interrupted, it starts over.
+A new collection is added to the list, the list gets the next version number, and the whole file is
+written to one SSD after the other, with a flush on each. Taking an SSD off the list works in the same way.
+
+- **It can be used once it is on every SSD.** So whichever SSD is lost or left out later, the others know
+  its number.
+- **When the database opens,** the list with the highest version is right, and all others are replaced by it.
+- **A newer list has everything that an older one has.** If writing it to some SSD fails, the collection
+  stays in the list although nobody can use it yet, and the next list has it too. Otherwise it could be
+  lost: the database is opened without one SSD, the collection is there and gets orders, and then the SSD
+  comes back with a newer list that does not have it.
+- **No number is used twice.** The next one is in the list.
 - **One at a time,** on a thread of its own. If the caller stops waiting, it is finished all the same, and
   closing the database waits for it.
 - **It is not possible** while an SSD is missing, or while a disk has stopped after a failed flush.
 
 | What happens | Answer | After that |
 |---|---|---|
-| Writing to the first SSD fails | `NotSaved` | Nothing has changed |
-| Writing to a later one fails | `ResultUnknown` | It is on some SSDs, so it keeps its number. Whoever creates something next, the same one or another, first finishes this one |
-| A flush fails | `ResultUnknown` | Nothing can be created until the next opening, because nobody knows what the list on that SSD says |
+| Writing to an SSD or a flush fails | `ResultUnknown` | It can be tried again at once, and has the same number then. Creating another one finishes this one too |
 | Power cut or crash | None | If it is on one SSD, the next opening finishes it. If not, it does not exist |
 
 Creating the same one again always gives the same number. With another kind of keys, it is an error.
 
-**A list that is damaged at its very end** looks as if a crash had cut off an entry. With several SSDs, the
-others still have it. With only one, that collection is gone, as the last commit is in a damaged WAL.
-Then the next number is left out, so that its old objects can never turn up in a new collection. The
-bytes that were ignored are counted in `recovery`.
+**Why the whole file.** A file that only grows would write less, but it needs its own rules for entries that
+are cut off or only on some SSDs. That was built first and took more than twice as much code. Collections are
+like tables: there are few, and they are rarely created. So there can be at most 10,000. Whoever wants one
+for each user should use a partition key instead.
+
+**If adding an SSD was interrupted,** and a collection was then created without that SSD, its folder is
+refused later, because two different lists have the same version or it is not in the newest one. It has
+no data yet, so it can be emptied and added again.
 
 On the test machine, with one SSD:
 
 | What | Time |
 |---|---|
-| Creating a collection, with one folder | 2.1 ms |
-| The same with two folders | 4.1 ms |
-| Opening a database with 100,000 collections and nothing else | 0.09 s, and 14 MB of memory |
-| The same with two folders | 0.2 s |
-| Finding one of them by its name | 0.17 µs |
+| Creating a collection, with one folder | 3 ms |
+| The same with 10,000 collections, which are 280 KB | 5 ms |
+| With two folders | 5 ms |
+| Opening a database with 10,000 collections and nothing else | 18 ms |
 
 Addresses make reads from memory a little slower than before there were collections, because a key is put
 together and hashed for each one: 1.73 instead of 1.85 million per second with one caller, and about 6
@@ -828,8 +831,7 @@ folders on the same SSD work but gain nothing.
 
 ```
 E:\staticdb\
-├── STORE              which database and store this is
-├── COLLECTIONS        the list of all collections
+├── STORE              which database and store this is, and the list of all stores and collections
 ├── LOCK               stops a second program from opening the store
 ├── MANIFEST           which sorted tables and partitions it has, and where reading the WAL starts
 ├── wal\000012.wal     recent changes
@@ -1114,8 +1116,7 @@ large value 77 → slots: from 5 take 100, from 230 take 61
 
 Each SSD is given a limit when the database is opened, for example 80 GB of a 100 GB SSD.
 Without one, the limit is 80% of the SSD's size. It covers the page file, the WAL and the manifest. The
-space is not taken up front. `STORE` and `COLLECTIONS` do not count. They are small: 100,000 collections
-take about 5 MB on each SSD.
+space is not taken up front. `STORE` does not count. It is small: 10,000 collections take about 300 KB.
 
 | Used, as a share of the limit | What happens |
 |---|---|
@@ -1281,11 +1282,11 @@ Every file except `LOCK` starts with these 40 bytes:
 |---|---|---|
 | 0 | 8 | Signature: `89 53 44 42 0D 0A 1A 0A` |
 | 8 | 2 | Format version, `6`. Stores with an older one cannot be opened |
-| 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store, `5` collections |
+| 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
 | 16 | 8 | Number of the WAL file, `0` for the others |
-| 24 | 8 | Marker: random for each WAL, manifest and list of collections, `0` for the others |
+| 24 | 8 | Marker: random for each WAL and manifest, `0` for the others |
 | 32 | 4 | Store number |
 | 36 | 4 | Checksum of the 36 bytes before it |
 
@@ -1305,39 +1306,23 @@ After the header, `STORE` holds:
 |---|---|---|
 | 0 | 16 | Database ID, random |
 | 16 | 16 | Hash secret, random |
-| 32 | 8 | Version of the list of stores. `0` means that the database is still being made |
+| 32 | 8 | Version of the list of stores and collections. `0` means that the database is still being made |
 | 40 | 4 | Number for the next store that is added. No number is used twice |
 | 44 | 4 | Number of stores |
 | 48 | | For each store its number (4) and a random ID (16) |
 | | 1 | Length of the next field |
 | | | Name of the [`Partitioner`](#which-disk), `hash` for now |
+| | 4 | Number for the next collection. No number is used twice |
+| | 4 | Number of collections |
+| | | For each collection its number (4), `1` if it has partition keys or `0` if not (1), the length of its name (1), and its name in UTF-8 |
 | | 4 | Checksum of everything after the header |
 
 A new store writes `STORE` after its other files. A store that has a `STORE` file is therefore
-complete, and one without it starts over. If its WAL shows that there were commits, that is damage, and
-so are collections if no other folder has a `STORE` file either.
+complete, and one without it starts over. If its WAL shows that there were commits, that is damage.
 
 A new database with several stores first makes all of them with version `0`, and then writes every
 `STORE` again with version `1`. If it is interrupted before any store has version `1`, there was
 never a commit, and it starts over.
-
-### List of collections
-
-`COLLECTIONS` uses the same groups as the WAL, starting with group 1. The first group of an added store
-has the whole list. Every other group has one entry:
-
-| Offset | Size | Field |
-|---|---|---|
-| 0 | 1 | Kind. `1` means that the collection was created. Later, there are more |
-| 1 | 1 | `1` if it has partition keys, `0` if not |
-| 2 | 1 | Length of the name |
-| 3 | 1 | Reserved, `0` |
-| 4 | 4 | Number of the collection |
-| 8 | | Name, in UTF-8 |
-
-Which number a new collection gets, and what happens after a crash, is described under
-[Creating a collection](#creating-a-collection). A file with a whole list is complete before it gets its
-name. So if more than one entry is unreadable at the end, that is damage and no crash.
 
 ### WAL
 
@@ -1589,7 +1574,7 @@ same data. If their slots have new data by then, that is noticed as damage.
 |---|---|
 | Key, together with its partition key if there is one | 65,529 bytes of any kind. Each part has at least 1 |
 | Name of a collection | 1 to 255 bytes of UTF-8, without control characters |
-| Collections | 1,000,000. Each takes about 150 bytes of memory |
+| Collections | 10,000. The whole list is written each time that one is created |
 | Data type | 1 to 255 characters of printable ASCII |
 | Value | 0 bytes to 1 GiB. The upper limit is a setting, not part of the format |
 | A commit | 64 MiB, keys included. A large value counts as its pointer |
@@ -1600,9 +1585,9 @@ A 1 GiB value will still have to be sent to every copy.
 
 ## Recovery
 
-**Open.** First, the `STORE` files say which stores belong to the database, and the lists of collections
-are [put together](#creating-a-collection). Then all stores are opened at the same time. Each one reads its manifest, then replays its WAL from the file where the manifest
-says to start. Startup time depends on the WAL and the number of large values, not on the size
+**Open.** First, the newest `STORE` file says which stores belong to the database, and which collections
+there are. Then all stores are opened at the same time. Each one reads its manifest, then replays its WAL
+from the file where the manifest says to start. Startup time depends on the WAL and the number of large values, not on the size
 of the database. Older WAL files and unfinished files that a crash left behind are deleted.
 
 Replay stops at the first group that is incomplete or fails its checksum:
@@ -1620,7 +1605,7 @@ Opening also writes the last good group again and flushes it, in the WAL and in 
 along with the names of the files. If a program was killed before its flush, the operating
 system can still show a commit that is not on the disk yet. Without this, readers could see that
 commit, and a power cut could then take it away. Writing it again matters because Linux may not
-repeat a flush that failed. The list of collections is treated in the same way.
+repeat a flush that failed.
 
 Joint commits that the WAL does not say are settled are held back, with everything after them. Once
 all stores have read their WAL, they are settled as described under [Commits](#commits), and each
@@ -1849,7 +1834,7 @@ Rules for the borders between the crates:
 - **Only downwards.** A crate uses the ones below it, and never the other way round. The compiler
   makes sure of that. Inside a crate, modules do not use each other in circles either.
 - **Each file format stays inside the crate that writes the file.** `staticdb-disk` has the WAL, the
-  manifest and the sorted tables. `staticdb-store` has the `STORE` and `COLLECTIONS` files.
+  manifest and the sorted tables. `staticdb-store` has the `STORE` file.
   `staticdb-files` only knows headers, groups and places. Only it knows slots and blocks, and
   `staticdb-bitmap` below it knows nothing but numbers.
 - **What a key looks like** is known in two places. `staticdb-types` knows that it can start with a field
@@ -1876,13 +1861,13 @@ Roughly from the top layer down:
 | `staticdb` | `query` | Reads and runs the query language. Step 7 |
 | `staticdb-store` | `database`, `collection`, `changes` | What programs use |
 | | `address` | Where an object is, and the key that the disk gets for it |
-| | `collections` | The list of collections on every disk |
+| | `collections` | The collections that can be used, by their names |
 | | `partitions` | Which partition a key is in, and the table of who has which partition |
 | | `placement` | Who gets a partition |
 | | `mover` | Moves partitions between stores, and decides when |
 | | `router` | Finds the store for each partition key, and puts commits into the queues |
 | | `opening` | Opens all stores, and lets them settle what a crash left open |
-| | `members` | Which stores belong to a database. Makes, adds and removes them |
+| | `members` | The `STORE` files: which stores belong to a database, and which collections it has. Makes, adds and removes stores |
 | `staticdb-disk` | `worker` | A store's threads and queues. This is the store that others use |
 | | `transfer` | Copies whole partitions to another store |
 | | `unfinished` | Decides how to go on with moves after a crash. Only for tests, until step 9 of the plan |
@@ -1901,7 +1886,7 @@ Roughly from the top layer down:
 | | `wal`, `entries` | Writes and replays the WAL, and what its entries look like |
 | | `changes`, `handover` | The changes of a commit, and what it says when partitions move |
 | `staticdb-joint` | | Decides about joint commits |
-| `staticdb-files` | `log`, `groups` | A file of groups with one flush each, used for the WAL, the manifest and the list of collections |
+| `staticdb-files` | `log`, `groups` | A file of groups with one flush each, used for the WAL and the manifest |
 | | `pages` | Places in `pages.dat`: takes their room, writes and reads them in checked blocks |
 | | `slots` | Who has which slots, so that none has two owners |
 | | `disk` | The only module that touches files. Tests swap in a fake one |
@@ -2302,13 +2287,15 @@ These need nothing above them:
   ones, and parts that are not text. The same on a whole database, in memory and in sorted tables.
 - **Creating** a collection on one, two and three disks, with a power cut and every kind of failure at
   every step. The program tries again, wants something else or stops. Then the database is opened again,
-  in many cases first without one of its disks. What was confirmed is there with the same number on every
-  disk, no name has two numbers, and no number two names.
+  in many cases first without one of its disks. What was confirmed or seen once is there with the same
+  number, and all disks have the same list.
 - **Random lives,** in which disks are also added, and opening is interrupted. 800 of them are part of the
   usual tests. `COLLECTION_LIVES=<count>` does more. By hand, 24,000 were done, in which 189,000 calls were
   confirmed. Nothing was lost or mixed up.
-- **Damage.** Lists that do not fit together, that are missing, or that have a wrong byte anywhere.
-- **Many.** 100,000 collections, and many tasks that create the same ones.
+- **Two failures in a row,** and then the newest list is missing. A collection that was used meanwhile is
+  also in that list.
+- **Damage.** A wrong bit anywhere in the file, and lists that make no sense.
+- **Many.** 10,000 collections, and many tasks that create the same ones.
 - **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
   kept after closing. Closing while uploads stand still and tasks commit and read.
 

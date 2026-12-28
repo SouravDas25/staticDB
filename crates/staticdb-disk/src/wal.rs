@@ -15,14 +15,14 @@ use staticdb_types::{CommitNo, Error};
 pub const FOLDER: &str = "wal";
 const FIRST_FILE: u64 = 1;
 
-/// What was found when the store was opened.
+/// What was found in the write-ahead log when the store was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct Recovery {
     /// How many commits were read back. Older ones are already in sorted tables.
     pub commits: u64,
-    /// How many bytes were ignored, because a crash cut off the last commit, or a collection that was
-    /// just being created. That was never confirmed.
+    /// How many bytes at the end were ignored, because a crash cut their commit off.
+    /// That commit was never confirmed.
     pub ignored_bytes: u64,
 }
 

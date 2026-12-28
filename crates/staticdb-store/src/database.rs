@@ -170,13 +170,13 @@ impl Database {
     ///
     /// * [`Error::Invalid`]: this cannot be a name, or there is a collection with this name and
     ///   another kind of keys.
-    /// * [`Error::NotSaved`]: nothing has changed, and it is safe to try again.
-    /// * [`Error::ResultUnknown`]: it is not there now, but it can be there later, at the latest
-    ///   once the database was opened again. Creating the same one again finishes it.
+    /// * [`Error::ResultUnknown`]: it is not there now, but it can be there once another one was
+    ///   created or the database was opened again. Creating the same one again finishes it.
+    /// * [`Error::NotSaved`]: there was no thread for it, and nothing has changed.
     /// * [`Error::Missing`]: this is not possible while a store is missing.
     /// * [`Error::Unavailable`]: nothing has changed. A flush has failed before, so the database
     ///   has to be opened again.
-    /// * [`Error::TooLarge`]: there are a million collections already.
+    /// * [`Error::TooLarge`]: there are 10,000 collections already.
     pub async fn create_collection(&self, name: &str, keys: Keys) -> Result<Collection, Error> {
         let entry = self.router.create_collection(name, keys).await?;
         Ok(Collection::new(&self.router, entry))
@@ -287,10 +287,12 @@ impl Database {
         if let Some(missing) = self.router.missing().first() {
             return Err(Error::Missing(*missing));
         }
-        if self.router.is_removed(store) {
+        let list = self.router.list().await;
+        if list.is_removed(store) {
             return Ok(());
         }
-        let is_last = self.router.is_last(store);
+        let is_last = list.is_last(store);
+        drop(list);
         let (Some(mover), false) = (&self.mover, is_last) else {
             return Err(Error::Invalid("the last store cannot be removed"));
         };
@@ -308,7 +310,6 @@ impl Database {
     #[must_use]
     pub fn recovery(&self) -> Recovery {
         let mut all = Recovery::default();
-        all.ignored_bytes = self.router.collections().ignored_bytes();
         for store in self.router.stores() {
             let one = store.recovery();
             all.commits += one.commits;
@@ -337,8 +338,10 @@ impl Database {
                 let _ = result.await;
             }
         }
-        self.router.close_lists().await;
+        // If a collection is just being created, that is finished first.
+        let list = self.router.list().await;
         self.router.end();
+        drop(list);
         let stores = self.router.stores().iter();
         let closed: Vec<_> = stores.filter_map(|store| store.close()).collect();
         drop(self);

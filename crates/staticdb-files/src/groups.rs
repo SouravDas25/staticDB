@@ -13,7 +13,7 @@ pub const GROUP_HEAD: usize = 24;
 const SIGNATURE: [u8; 8] = [0x89, b'S', b'D', b'B', 0x0D, 0x0A, 0x1A, 0x0A];
 const VERSION: u16 = 6;
 
-/// Random bytes in the header of a file of groups that start each of them.
+/// Random bytes in the header of a WAL or manifest file that start each of its groups.
 /// They keep data inside a value from being taken for a group.
 pub type Marker = [u8; 8];
 
@@ -23,7 +23,6 @@ pub enum FileKind {
     Manifest = 2,
     Pages = 3,
     Store = 4,
-    Collections = 5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

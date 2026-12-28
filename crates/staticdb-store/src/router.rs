@@ -14,8 +14,8 @@ use std::thread;
 use crate::problems::{VALUE_TOO_LARGE, no_answer, wrong};
 use tokio::sync::{self, Notify, oneshot};
 
-use crate::collections::{Collections, Entry, Keys, Lists, check_name};
-use crate::members::{self, StoreFile};
+use crate::collections::{Collections, Entry, Keys, check_name};
+use crate::members::List;
 use crate::opening::Opened;
 use crate::partitions::{Partitioner, Table};
 use staticdb_disk::{BufferPool, Changes, QueuePlace, Store, Ticket};
@@ -36,18 +36,10 @@ pub(crate) struct Router {
     largest_value: u64,
     /// The memory for all streams.
     buffers: Arc<BufferPool>,
-    list: Mutex<StoreList>,
+    /// Which stores and collections there are, on the disks. It is locked while they are written.
+    list: Arc<sync::Mutex<List>>,
+    /// The collections that can be used.
     collections: Collections,
-    /// The files with the list of collections. Only one is created at a time.
-    lists: Arc<sync::Mutex<Lists>>,
-}
-
-/// Which stores belong to the database.
-struct StoreList {
-    /// The newest list that a `STORE` file can have. Stores that are not in it any more are empty.
-    file: StoreFile,
-    /// Every store in the list has it.
-    is_everywhere: bool,
 }
 
 /// Where everything goes.
@@ -81,8 +73,8 @@ impl Router {
         let start = |(store, recovery)| Store::start(store, recovery).map(Arc::new);
         let stores = opened.stores.into_iter().map(start);
         let stores = stores.collect::<io::Result<_>>()?;
-        let missing = opened.missing.first().copied();
-        let (collections, lists) = opened.collections.finish(missing);
+        let collections = Collections::default();
+        collections.set(opened.list.collections());
         Ok(Self {
             stores,
             missing: opened.missing,
@@ -99,12 +91,8 @@ impl Router {
             }),
             largest_value,
             buffers,
-            list: Mutex::new(StoreList {
-                file: opened.file,
-                is_everywhere: true,
-            }),
             collections,
-            lists: Arc::new(sync::Mutex::new(lists)),
+            list: Arc::new(sync::Mutex::new(opened.list)),
         })
     }
 
@@ -132,16 +120,16 @@ impl Router {
         keys: Keys,
     ) -> Result<Entry, Error> {
         check_name(name).map_err(Error::Invalid)?;
-        if let Some(entry) = self.collections.find_with(name, keys)? {
-            return Ok(entry);
+        if let Some(entry) = self.collections.find(name) {
+            return entry.check_keys(keys).map(|()| entry);
         }
-        let mut lists = Arc::clone(&self.lists).lock_owned().await;
+        let mut list = Arc::clone(&self.list).lock_owned().await;
         let (router, name) = (Arc::clone(self), name.to_owned());
         let (reply, result) = oneshot::channel();
         let create = move || {
-            let result = router.create_now(&mut lists, &name, keys);
+            let result = router.create_now(&mut list, &name, keys);
             // Whoever gets the answer can close the database right after it.
-            drop((lists, router));
+            drop((list, router));
             // The caller may have stopped waiting.
             let _ = reply.send(result);
         };
@@ -151,31 +139,37 @@ impl Router {
         result.await.map_err(|_| no_answer())?
     }
 
-    fn create_now(&self, lists: &mut Lists, name: &str, keys: Keys) -> Result<Entry, Error> {
+    fn create_now(&self, list: &mut List, name: &str, keys: Keys) -> Result<Entry, Error> {
         // Somebody else may have created it meanwhile.
-        if let Some(entry) = self.collections.find_with(name, keys)? {
-            return Ok(entry);
+        if let Some(entry) = self.collections.find(name) {
+            return entry.check_keys(keys).map(|()| entry);
         }
         // A missing store is the more useful reason. Others can have stopped because of it.
-        let is_stopped = |store_no| {
-            self.numbered(store_no)
-                .is_ok_and(|store| store.is_stopped())
-        };
-        if self.missing.is_empty() && lists.stores().any(is_stopped) {
-            return Err(Error::Unavailable);
+        if self.missing.is_empty() {
+            self.check_all_run(list)?;
         }
-        self.collections.create(lists, name, keys)
+        list.create(name, keys)?;
+        self.collections.set(list.collections());
+        Ok(self.collections.find(name).expect("it is in the list"))
     }
 
-    /// Waits until the collection that is just being created is finished, and closes the lists.
-    pub async fn close_lists(&self) {
-        self.lists.lock().await.close();
+    /// The list is only changed while all of its stores can still write.
+    fn check_all_run(&self, list: &List) -> Result<(), Error> {
+        for store_no in list.stores() {
+            // One that is missing has no threads that could have stopped.
+            if self
+                .numbered(store_no)
+                .is_ok_and(|store| store.is_stopped())
+            {
+                return Err(Error::Unavailable);
+            }
+        }
+        Ok(())
     }
 
-    /// Whether this is the only store that belongs to the database.
-    pub fn is_last(&self, store_no: u32) -> bool {
-        let list = lock(&self.list);
-        list.file.members.stores.len() == 1 && list.file.has(store_no)
+    /// The list of stores and collections. Nobody changes it as long as somebody has this.
+    pub async fn list(&self) -> sync::MutexGuard<'_, List> {
+        self.list.lock().await
     }
 
     fn routing(&self) -> RwLockReadGuard<'_, Routing> {
@@ -252,16 +246,9 @@ impl Router {
         }
     }
 
-    /// Whether this store was emptied and taken off the list. It can also be that only some disks have
-    /// that list. After a crash, the newest one is right, so the store may not get anything any more.
+    /// Whether this store was emptied and taken off the list, at least on some disks.
     pub fn is_leaving(&self, store_no: u32) -> bool {
-        !lock(&self.list).file.has(store_no)
-    }
-
-    /// Whether all disks agree on that.
-    pub fn is_removed(&self, store_no: u32) -> bool {
-        let list = lock(&self.list);
-        list.is_everywhere && !list.file.has(store_no)
+        !self.list.blocking_lock().has(store_no)
     }
 
     /// Takes a store without keys off the list of all stores. If this fails, it can be tried again.
@@ -281,28 +268,9 @@ impl Router {
         for result in results {
             result.blocking_recv().map_err(|_| no_answer())??;
         }
-        // Meanwhile, no collection is created. After this, the store does not get any new ones.
-        let mut lists = self.lists.blocking_lock();
-        let mut list = lock(&self.list);
-        if list.file.has(store_no) {
-            // This comes first. As soon as one disk has the new list, whatever this store got after
-            // that would be lost.
-            list.file.members.version += 1;
-            let stores = &mut list.file.members.stores;
-            stores.retain(|(number, _)| *number != store_no);
-            list.is_everywhere = false;
-        }
-        for (_, store) in others() {
-            if list.file.has(store.number()) {
-                if store.is_stopped() {
-                    return Err(Error::Unavailable);
-                }
-                members::write(&**store.files(), store.number(), &list.file)?;
-            }
-        }
-        list.is_everywhere = true;
-        lists.keep_stores(|number| list.file.has(number));
-        Ok(())
+        let mut list = self.list.blocking_lock();
+        self.check_all_run(&list)?;
+        list.remove(store_no)
     }
 
     pub fn numbered(&self, store_no: u32) -> Result<&Arc<Store>, Error> {

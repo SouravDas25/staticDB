@@ -1,7 +1,7 @@
 //! Which folders belong to a database, and what happens if some are missing, new or wrong.
 
 use super::*;
-use crate::collections::{Keys, entries_on, make_list};
+use crate::collections::{CollectionNo, Keys};
 use crate::members::{Members, StoreFile, write};
 use staticdb_types::testing::Random;
 use staticdb_types::{HashRange, KeyHash, Partition, Ranges};
@@ -204,8 +204,9 @@ fn making_and_adding_can_be_interrupted_anywhere() {
                     // Every disk has the whole list of collections, the new ones too.
                     let count = if has_data { 2 } else { 0 };
                     for (disk, store_no) in disks.iter().zip(1..) {
-                        let list = entries_on(disk, store_no).unwrap();
-                        assert_eq!(list.len(), count, "store {store_no}, step {step}");
+                        let (number, file) = StoreFile::read(&disk.read(STORE)).unwrap();
+                        let list = file.members.collections;
+                        assert_eq!((number, list.len()), (store_no, count), "step {step}");
                     }
                     if !was_interrupted {
                         break;
@@ -231,6 +232,49 @@ async fn commits_without_a_store_file_are_damage() {
     assert!(matches!(error, Error::Damaged { .. }), "{error}");
 }
 
+/// Adding a disk was interrupted, and only that disk knows about it. The database goes on without it
+/// and gets new collections. The list on that disk is never taken for the right one after that.
+#[tokio::test]
+async fn a_disk_that_was_not_added_cannot_bring_back_an_old_list() {
+    for count in 0..4 {
+        let (disks, keys) = filled(2).await;
+        let (_, mut file) = StoreFile::read(&disks[0].read(STORE)).unwrap();
+        file.members.version += 1;
+        file.members.stores.push((3, [7; 16]));
+        file.members.next_no = 4;
+        let new = FakeDisk::new(9);
+        staticdb_disk::create(&new, 3, Ranges::default()).unwrap();
+        write(&new, 3, &file).unwrap();
+
+        let database = open(&disks, Options::default()).await.unwrap();
+        for number in 0..count {
+            let name = format!("new {number}");
+            let created = database.create_collection(&name, Keys::Plain).await;
+            created.unwrap();
+        }
+        database.close().await;
+        let all = |new: &FakeDisk| [&disks[..], std::slice::from_ref(new)].concat();
+        match open(&all(&new), Options::default()).await {
+            Ok(database) => {
+                assert_eq!(count, 0, "a collection is lost");
+                database.close().await;
+                continue;
+            }
+            Err(error) => assert!(count > 0 && matches!(error, Error::Invalid(_)), "{error}"),
+        }
+        // The database still opens without it, and once it is empty, it can be added again.
+        for disks in [disks.clone(), all(&FakeDisk::new(9))] {
+            let database = open(&disks, Options::default()).await.unwrap();
+            assert_eq!(database.collections().len(), 2 + count);
+            let plain = database.collection("plain").unwrap();
+            for key in &keys {
+                assert!(value(&plain, key).await.is_some());
+            }
+            database.close().await;
+        }
+    }
+}
+
 /// The disks of a database whose stores have these keys, whatever they are.
 fn disks_with(stores: &[Ranges]) -> Vec<FakeDisk> {
     let disks = new_disks(stores.len() as u64);
@@ -241,12 +285,13 @@ fn disks_with(stores: &[Ranges]) -> Vec<FakeDisk> {
             version: 1,
             next_no: 9,
             stores: (1..).take(disks.len()).map(|no| (no, [3; 16])).collect(),
+            next_collection: CollectionNo(1),
+            collections: Vec::new(),
         },
         partitioner: "hash".to_owned(),
     };
     for ((disk, own), store_no) in disks.iter().zip(stores).zip(1..) {
         staticdb_disk::create(disk, store_no, own.clone()).unwrap();
-        make_list(disk, store_no, &[]).unwrap();
         write(disk, store_no, &file).unwrap();
     }
     disks
