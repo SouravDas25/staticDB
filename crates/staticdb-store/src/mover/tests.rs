@@ -143,8 +143,10 @@ fn ranges_stay_together() {
 async fn wait_for(what: &str, is_true: impl Fn() -> bool) {
     let start = Instant::now();
     while !is_true() {
+        // Usually it takes a second. But a store gets nothing while many of its tables are not merged
+        // yet, and tasks that write without a break on a busy computer can keep it like that.
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < Duration::from_secs(60),
             "it never happened: {what}"
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
