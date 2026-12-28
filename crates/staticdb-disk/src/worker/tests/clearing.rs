@@ -5,12 +5,11 @@ use std::collections::BTreeMap;
 use super::moves::{GROUPS, STORES, Stores, busy, create_all};
 use super::*;
 use crate::store::testing::everything;
-use staticdb_types::ClearingNo;
+use staticdb_types::{ClearingNo, split_key};
 
-/// The collection of a key like `{group}7/x`.
+/// The collection of a key whose group is followed by something like `7/x`.
 fn collection_of(key: &[u8]) -> u64 {
-    let key = str::from_utf8(key).unwrap();
-    let (_, rest) = key.split_once('}').unwrap();
+    let rest = str::from_utf8(split_key(key).unwrap().1).unwrap();
     rest.split_once('/').unwrap().0.parse().unwrap()
 }
 
@@ -28,7 +27,7 @@ async fn fill(store: &Store, collections: std::ops::Range<u64>, count: usize) {
     for number in 0..count {
         for collection in collections.clone() {
             let size = if number % 50 == 0 { 100_000 } else { 1000 };
-            let key = format!("{{{number}}}{collection}/x");
+            let key = in_group(number.to_string(), format!("{collection}/x"));
             store.commit(set(&key, vec![1; size])).await.unwrap();
         }
     }
@@ -57,7 +56,10 @@ async fn an_idle_store_clears_everything_out() {
     // A lower number than before changes nothing.
     store.store.clear_out(ClearingNo(2), from(9));
     for number in [1, 299] {
-        let found = store.get(&format!("{{{number}}}3/x")).await.unwrap();
+        let found = store
+            .get(&in_group(number.to_string(), "3/x"))
+            .await
+            .unwrap();
         assert_eq!(found.unwrap().bytes.len(), 1000);
     }
     assert_eq!(store.store.cleared(), ClearingNo(3));
@@ -72,7 +74,7 @@ async fn a_little_goes_with_the_next_merge() {
     let store = start(&disk, SMALL).await.unwrap();
     fill(&store, 1..4, 300).await;
     for number in 0..6 {
-        let key = format!("{{{number}}}0/x");
+        let key = in_group(number.to_string(), "0/x");
         let size = if number < 3 { 100_000 } else { 10 };
         store.commit(set(&key, vec![1; size])).await.unwrap();
     }
@@ -134,7 +136,7 @@ async fn a_rest_ends_when_there_is_something_to_do() {
     let disk = FakeDisk::new(1);
     let store = start(&disk, SMALL).await.unwrap();
     for number in 0..50 {
-        let key = format!("{{{number}}}1/x");
+        let key = in_group(number.to_string(), "1/x");
         store.commit(set(&key, vec![1; 100])).await.unwrap();
     }
     store.compact().await.unwrap();
@@ -152,7 +154,10 @@ async fn a_rest_ends_when_there_is_something_to_do() {
     wait_for("the last question", || asked.load(Ordering::Relaxed) == 50).await;
     wait_for("the mark", || store.store.cleared() == ClearingNo(1)).await;
     let start = Instant::now();
-    store.commit(set("{1}1/x", vec![2; 100])).await.unwrap();
+    store
+        .commit(set(&in_group("1", "1/x"), vec![2; 100]))
+        .await
+        .unwrap();
     store.compact().await.unwrap();
     assert!(start.elapsed() < Duration::from_secs(1));
     store.close().await;
@@ -175,7 +180,8 @@ async fn use_collections(
         {
             let collection = current.read().await;
             let group = random.below(GROUPS);
-            let key = format!("{{group{group}}}{}/{task}-{}", *collection, count % 7);
+            let name = format!("{}/{task}-{}", *collection, count % 7);
+            let key = in_group(format!("group{group}"), name);
             let size = [1, 100, 1000, 9000][random.below(4)];
             let bytes = random.bytes(size);
             loop {
@@ -191,7 +197,7 @@ async fn use_collections(
                 }
             }
             let table = stores.table();
-            let found = stores.stores[table[group]].get(key.as_bytes()).await;
+            let found = stores.stores[table[group]].get(&key).await;
             assert_eq!(here(found.unwrap()).unwrap().bytes[..], bytes[..]);
             if random.chance(30) {
                 let mut changes = Changes::new();

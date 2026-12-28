@@ -8,7 +8,7 @@ use crate::table::{Entry, Heads};
 use staticdb_files::fake::FakeDisk;
 use staticdb_files::testing::{self, SLOT, slots_for};
 use staticdb_files::{OwnerId, PAGES};
-use staticdb_types::testing::{ODD_GROUP, Random, joined, odd_key};
+use staticdb_types::testing::{ODD_GROUP, Random, in_group, odd_key};
 use staticdb_types::{DataType, HashRange, HashedKey, Key, KeyHash};
 
 const SMALL: Limits = Limits {
@@ -349,8 +349,8 @@ fn random_changes(random: &mut Random, keys: usize) -> Vec<(Key, Option<Vec<u8>>
     let mut change = || {
         let number = random.below(keys);
         let key = match number % 6 {
-            0 => joined(&[b"{group}", number.to_string().as_bytes()]),
-            1 => joined(&[ODD_GROUP, &odd_key(number)]),
+            0 => in_group("group", number.to_string()),
+            1 => in_group(ODD_GROUP, odd_key(number)),
             2 | 3 => odd_key(number),
             _ => Key::from(number.to_string().as_bytes()),
         };
@@ -473,8 +473,8 @@ fn deletes_free_space_by_themselves() {
 /// A large key group is split between tables, although all of its keys have the same hash.
 #[test]
 fn a_key_group_can_be_larger_than_a_table() {
-    let text = |number: usize| joined(&[b"{group}", number.to_string().as_bytes()]);
-    let odd = |number: usize| joined(&[ODD_GROUP, &odd_key(number)]);
+    let text = |number: usize| in_group("group", number.to_string());
+    let odd = |number: usize| in_group(ODD_GROUP, odd_key(number));
     for key in [text, odd] {
         let mut random = Random(1);
         let mut bench = Bench::new(SMALL);

@@ -8,7 +8,7 @@ use crate::database::Database;
 use crate::database::tests::{key_in, new_disks, open, set, some_cache, value};
 use crate::options::Options;
 use staticdb_files::fake::FakeDisk;
-use staticdb_types::testing::{ODD_GROUP, Random, joined, odd_key};
+use staticdb_types::testing::{ODD_GROUP, Random, in_group, odd_key};
 use staticdb_types::{DataType, Key};
 
 fn range(first: u64, last: u64) -> HashRange {
@@ -173,8 +173,8 @@ fn key(number: u64) -> Key {
     let odd = odd_key(number as usize);
     match number % 10 {
         // Two large groups that have to stay together.
-        0 => joined(&[b"{group}", number.to_string().as_bytes()]),
-        1 => joined(&[ODD_GROUP, &odd]),
+        0 => in_group("group", number.to_string()),
+        1 => in_group(ODD_GROUP, odd),
         2 | 3 => odd,
         _ => Key::from(format!("key{number}").as_bytes()),
     }

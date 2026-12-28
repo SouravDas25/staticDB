@@ -19,7 +19,7 @@ use staticdb_disk::testing::{
 use staticdb_disk::{OpenStore, Ticket, Transfer};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_joint::{JointHead, JointNo, Reply, Then, Wake};
-use staticdb_types::testing::{ODD_GROUP, Random, joined, odd_key};
+use staticdb_types::testing::{ODD_GROUP, Random, in_group, odd_key};
 use staticdb_types::{DataType, HashRange, Key, KeyHash};
 
 /// How many keys the commits share.
@@ -30,7 +30,7 @@ fn key(number: usize) -> Key {
     match number {
         0..40 => Key::from(format!("key{number}").as_bytes()),
         40..50 => odd_key(number - 40),
-        _ => joined(&[ODD_GROUP, &odd_key(number - 50)]),
+        _ => in_group(ODD_GROUP, odd_key(number - 50)),
     }
 }
 

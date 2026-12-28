@@ -40,7 +40,7 @@ use crate::wal::Recovery;
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::slots_in_use;
 use staticdb_files::{GROUP_HEAD, HEADER, PageFile, Place, Room, Writing, write_group};
-use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, joined, odd_key};
+use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, in_group, joined, odd_key};
 
 const FIRST_WAL: &str = "wal/000001.wal";
 /// Everything stays in one memory table.
@@ -117,9 +117,9 @@ fn set(key: impl AsRef<[u8]>, value: &[u8]) -> Changes {
 /// All keys that [`random_changes`] uses. Some are in groups, and some are not text.
 fn random_key(number: usize) -> Key {
     match number {
-        0..8 => Key::from(format!("{{group{}}}key{}", number / 4, number % 4).as_bytes()),
+        0..8 => in_group(format!("group{}", number / 4), format!("key{}", number % 4)),
         // Two of them are the start of the other two.
-        8..12 => joined(&[ODD_GROUP, &odd_key([0, 1, 6, 7][number - 8])]),
+        8..12 => in_group(ODD_GROUP, odd_key([0, 1, 6, 7][number - 8])),
         12..20 => odd_key(number - 12),
         _ => Key::from(format!("key{number}").as_bytes()),
     }
@@ -188,13 +188,12 @@ fn versions_after(objects: &Versioned, group: &[Changes], first: CommitNo) -> Ve
 /// Reads and compares every key that ever existed.
 fn check_reads(store: &Store, expected: &Versioned) {
     let missing = [
-        &b"{group1}key4"[..],
-        b"missing",
-        b"{\xFE\0}",
-        b"\0\xFF",
-        b"\xFF\xFF",
+        in_group("group1", "key4"),
+        in_group(ODD_GROUP, b""),
+        b"missing".into(),
+        b"\0\xFF".into(),
+        b"\xFF\xFF".into(),
     ];
-    let missing = missing.map(Key::from);
     let mut file = store.shared().open_file().unwrap();
     for key in (0..RANDOM_KEYS).map(random_key).chain(missing) {
         let found = read_key(store, &key, &mut file);
@@ -1506,7 +1505,8 @@ fn any_bytes_come_back(large: Settings, small: Settings) {
     // The group is in several tables, so the manifest has the keys that they start with.
     let tables = infos(&store);
     let starts = tables.iter().filter_map(|table| table.start.key.as_ref());
-    assert!(starts.filter(|key| key.starts_with(ODD_GROUP)).count() > 5);
+    let group = in_group(ODD_GROUP, b"");
+    assert!(starts.filter(|key| key.starts_with(&group)).count() > 5);
     let disk = disk.after_power_cut(1);
     let (mut store, _) = open(&disk, small).unwrap();
     assert_eq!(infos(&store), tables);

@@ -9,10 +9,10 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::clearing::IsNeeded;
 use staticdb_files::OwnerId;
-use staticdb_types::KeyId;
+use staticdb_types::{KeyId, split_key};
 
-/// Which collections are gone, and from which number on. What comes after the braces of a key, up to
-/// `/`, is its collection. Keys without one are always needed.
+/// Which collections are gone, and from which number on. What comes after the group of a key, up to
+/// `/`, is its collection. Keys without a group are always needed.
 ///
 /// It does what a database does: it deletes a collection, tells it to all stores, and forgets it once
 /// they all say that nothing of it is left.
@@ -26,8 +26,7 @@ pub(super) struct Gone {
 }
 
 pub(super) fn collection_of(key: &[u8]) -> Option<&[u8]> {
-    let start = key.iter().position(|byte| *byte == b'}')? + 1;
-    let rest = &key[start..];
+    let (_, rest) = split_key(key)?;
     rest.split(|byte| *byte == b'/').next()
 }
 

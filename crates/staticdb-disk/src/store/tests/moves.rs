@@ -50,13 +50,12 @@ static KEYS: LazyLock<Vec<[Key; KEYS_EACH]>> = LazyLock::new(|| {
     }
     let keys = names.into_iter().map(|names| {
         let [one, other, group] = [0, 1, 2].map(|at| &names[at]);
-        let keys = [
-            one.clone(),
-            other.clone(),
-            format!("{{{group}}}a"),
-            format!("{{{group}}}b"),
-        ];
-        keys.map(|key| Key::from(key.as_bytes()))
+        [
+            one.as_bytes().into(),
+            other.as_bytes().into(),
+            in_group(group, "a"),
+            in_group(group, "b"),
+        ]
     });
     keys.collect()
 });

@@ -60,7 +60,7 @@ async fn any_bytes_can_be_a_key() {
     let mut keys: Vec<_> = every_byte.iter().map(|&byte| vec![byte]).collect();
     keys.extend([every_byte, vec![0; 65_535], vec![0xFF; 65_535]]);
     // These are in one group, and each is the start of the next one.
-    keys.extend((0..100).map(|zeros| [&b"{\xFF\0}"[..], &vec![0; zeros]].concat()));
+    keys.extend((0..100).map(|zeros| [&b"\x02\0\xFF\0"[..], &vec![0; zeros]].concat()));
     let video = vec![5; 1 << 20];
 
     let mut database = Database::open(&folder).await.unwrap();

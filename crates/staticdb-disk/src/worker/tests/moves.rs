@@ -16,12 +16,12 @@ const SECRET: [u8; 16] = [9; 16];
 /// Each group is in a partition of its own, and has two keys that always change together.
 pub(super) const GROUPS: usize = 6;
 
-fn keys(group: usize) -> [String; 2] {
-    ["a", "b"].map(|half| format!("{{group{group}}}{half}"))
+fn keys(group: usize) -> [Key; 2] {
+    ["a", "b"].map(|half| in_group(format!("group{group}"), half))
 }
 
 fn partition_of(group: usize) -> Partition {
-    Partition::of(KeyHasher::new(SECRET).hash(keys(group)[0].as_bytes()))
+    Partition::of(KeyHasher::new(SECRET).hash(&keys(group)[0]))
 }
 
 /// Which store has each group.
@@ -110,7 +110,7 @@ impl Stores {
         let mut found = [None; 2];
         for (key, found) in keys(group).iter().zip(&mut found) {
             // Until nobody uses this table any more, the store has them.
-            let object = here(store.get_with_version(key.as_bytes()).await?);
+            let object = here(store.get_with_version(key).await?);
             *found = object.map(|(object, version)| (number_in(&object.bytes), version));
         }
         Ok(found)

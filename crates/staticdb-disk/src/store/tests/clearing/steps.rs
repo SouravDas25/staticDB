@@ -35,8 +35,8 @@ enum Work {
 }
 
 /// One of a few keys, all of which have the same length.
-fn key(collection: &str, number: usize) -> String {
-    format!("{{{number:03}}}{collection}")
+fn key(collection: &str, number: usize) -> Key {
+    in_group(format!("{number:03}"), collection)
 }
 
 /// A store, and what it has to have.
@@ -328,7 +328,7 @@ fn a_value_that_is_being_read_keeps_its_room() {
     });
     bench.put("red", 0..2, BIG);
     bench.save();
-    let name = Key::from(key("red", 1).as_bytes());
+    let name = key("red", 1);
     let found = bench.shared().get(&name).unwrap();
     let mut file = bench.shared().open_file().unwrap();
     let found = match found {
@@ -339,7 +339,7 @@ fn a_value_that_is_being_read_keeps_its_room() {
         panic!("it is large");
     };
     // This read begins before and ends after it.
-    let Answer::OnDisk(slow) = bench.shared().get(key("red", 0).as_bytes()).unwrap() else {
+    let Answer::OnDisk(slow) = bench.shared().get(&key("red", 0)).unwrap() else {
         panic!("it was never read");
     };
     let in_use = slots_in_use(&bench.shared().pages);
@@ -370,7 +370,7 @@ fn a_slow_read_finds_nothing_instead_of_damage() {
     bench.put("blue", 0..20, 500);
     bench.save();
     let name = key("red", 0);
-    let Answer::OnDisk(slow) = bench.shared().get(name.as_bytes()).unwrap() else {
+    let Answer::OnDisk(slow) = bench.shared().get(&name).unwrap() else {
         panic!("nothing is in the cache");
     };
     bench.clear("red");
@@ -694,7 +694,7 @@ fn a_panic_is_no_answer() {
         let function = gone.function();
         let bad = key("blue", 25);
         Arc::new(move |key| {
-            assert_ne!(key, bad.as_bytes(), "this is on purpose");
+            assert_ne!(key, bad, "this is on purpose");
             function(key)
         })
     };
@@ -918,14 +918,14 @@ fn clearing_has_its_turn_while_others_merge() {
         rounds += 1;
         assert!(rounds < 2000, "it never had its turn");
         while bench.layers().tables.new.len() < 3 {
-            let name = format!("{{{}}}new/{rounds}", rounds % 7);
+            let name = in_group((rounds % 7).to_string(), format!("new/{rounds}"));
             let mut changes = Changes::new();
-            if !given.contains(bench.store.hasher().hash(name.as_bytes())) {
+            if !given.contains(bench.store.hasher().hash(&name)) {
                 changes.set(name, vec![1; 10], DataType::Block).unwrap();
             }
             changes.delete("never there").unwrap();
             if given.contains(bench.store.hasher().hash(b"never there")) {
-                changes = set("{1}x", b"x");
+                changes = set(in_group("1", "x"), b"x");
             }
             commit(&mut bench.store, &[changes]).unwrap();
             bench.save();
