@@ -11,10 +11,10 @@ use crate::unfinished::{Todo, unfinished_moves};
 use staticdb_joint::settle;
 use staticdb_types::{HashRange, KeyHasher, MoveNo, Partition};
 
-const STORES: usize = 3;
+pub(super) const STORES: usize = 3;
 const SECRET: [u8; 16] = [9; 16];
 /// Each group is in a partition of its own, and has two keys that always change together.
-const GROUPS: usize = 6;
+pub(super) const GROUPS: usize = 6;
 
 fn keys(group: usize) -> [String; 2] {
     ["a", "b"].map(|half| format!("{{group{group}}}{half}"))
@@ -25,16 +25,16 @@ fn partition_of(group: usize) -> Partition {
 }
 
 /// Which store has each group.
-type Table = [usize; GROUPS];
+pub(super) type Table = [usize; GROUPS];
 
 /// Several stores, and a table that says who has what, as a database would have them.
-struct Stores {
-    stores: Vec<super::super::Store>,
+pub(super) struct Stores {
+    pub(super) stores: Vec<super::super::Store>,
     /// Whoever uses a store holds on to the table that it was found with.
     table: RwLock<Arc<Table>>,
 }
 
-fn create_all(seed: u64) -> Vec<FakeDisk> {
+pub(super) fn create_all(seed: u64) -> Vec<FakeDisk> {
     let disks = (0..STORES as u64).map(|at| FakeDisk::new(seed + at));
     let disks: Vec<_> = disks.collect();
     for (disk, number) in disks.iter().zip(1..) {
@@ -47,7 +47,16 @@ fn create_all(seed: u64) -> Vec<FakeDisk> {
 
 impl Stores {
     /// Opens all stores, and goes on with what was not finished.
-    async fn start(disks: &[FakeDisk], settings: Settings) -> Self {
+    pub(super) async fn start(disks: &[FakeDisk], settings: Settings) -> Self {
+        Self::start_with(disks, settings, |opening| opening).await
+    }
+
+    /// The same, but this changes something before each of them starts.
+    pub(super) async fn start_with(
+        disks: &[FakeDisk],
+        settings: Settings,
+        change: impl Fn(Opening) -> Opening,
+    ) -> Self {
         let mut stores = Vec::new();
         for (disk, number) in disks.iter().zip(1..) {
             let disk = Arc::new(disk.clone());
@@ -55,6 +64,7 @@ impl Stores {
             disk.flush_names("").unwrap();
             let limit = Some(1 << 40);
             let opening = Opening::read(disk, lock, number, SECRET, settings, limit).unwrap();
+            let opening = change(opening);
             let outcomes = settle(&[opening.standing()]).unwrap();
             let (store, recovery) = opening.finish(&outcomes).unwrap();
             store.start();
@@ -89,7 +99,7 @@ impl Stores {
         }
     }
 
-    fn table(&self) -> Arc<Table> {
+    pub(super) fn table(&self) -> Arc<Table> {
         Arc::clone(&self.table.read().unwrap())
     }
 
@@ -220,7 +230,7 @@ impl Stores {
     }
 
     /// Moves random groups until this many moves are done or one goes wrong. Gives how many worked.
-    async fn move_around(
+    pub(super) async fn move_around(
         self: &Arc<Self>,
         opening: u64,
         seed: u64,
@@ -255,7 +265,7 @@ impl Stores {
         moved
     }
 
-    async fn close(self) {
+    pub(super) async fn close(self) {
         for store in self.stores {
             let closed = store.close();
             drop(store);
@@ -277,7 +287,7 @@ impl Stores {
 }
 
 /// Memory tables are saved and merged all the time.
-fn busy(seed: u64) -> Settings {
+pub(super) fn busy(seed: u64) -> Settings {
     let settings = with_cache(crate::store::testing::SMALL, seed);
     Settings {
         memory_table: 5000,

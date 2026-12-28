@@ -1,9 +1,10 @@
 //! Partitions that move while objects in them are not needed any more. The last two keys of each
 //! partition are in the collections `a` and `b`.
 
+use super::crashes::{Base, Case};
 use super::*;
 use crate::clearing::Marks;
-use crate::store::tests::clearing::stopping;
+use crate::store::tests::clearing::{stopping, unneeded};
 
 /// What this store says now. It has to be true, and stay so.
 fn cleared(stores: &Stores, story: &Story, at: usize) -> u64 {
@@ -229,4 +230,168 @@ fn what_was_given_away_counts_until_it_is_gone() {
     merge_all(stores.at(0), true);
     assert_eq!(cleared(&stores, &story, 0), 1);
     assert_eq!(stores.said(0), 1);
+}
+
+/// Deletes two collections, one after the other, while both stores have other work. In some kinds,
+/// [`MOVED`] go to the other store at the same time. When something fails, it goes on as far as that is
+/// possible, but stops at once if a disk has no power any more.
+fn work(stores: &mut Stores, story: &mut Story, kind: usize) {
+    let mut trip = Trip::new(number(5), 0, 1, &MOVED);
+    let others = [Partition(1002), Partition(0)].map(|partition| keys_in(&[partition]));
+    for round in 0_usize.. {
+        let mut results = Vec::new();
+        if let Some(at) = [2, 7].iter().position(|when| *when == round) {
+            story.delete_all(stores, ["a", "b"][at]);
+            [0, 1].iter().for_each(|at| stores.tell(*at));
+        }
+        for store in stores.open.iter_mut().flatten() {
+            // Each kind does this in another order.
+            for step in 0..3 {
+                results.push(match (step + kind) % 3 {
+                    0 if store.shared().should_save_early() => store.save_early().is_ok(),
+                    0 => true,
+                    1 => store.shared().save_full_table().is_ok(),
+                    _ => merge(store, kind == 3 && round % 4 == 3).is_ok(),
+                });
+            }
+        }
+        if kind % 2 == 1 {
+            results.push(trip.go_on(stores).is_ok());
+        }
+        // Only what is still needed is changed. This is in both stores.
+        for keys in &others {
+            let value = vec![round as u8; if round % 3 == 0 { BIG } else { 100 }];
+            if round < 2 {
+                results.push(story.put(stores, &keys[2 + round], Some(&value)).is_ok());
+            }
+            results.push(story.put(stores, &keys[round % 2], Some(&value)).is_ok());
+        }
+        let has_power = !stores.disks.iter().any(FakeDisk::power_is_off);
+        assert!(has_power || results.contains(&false));
+        let is_idle = |store: &Store| store.is_stopped() || store.shared().is_idle();
+        let is_done = round > 12 && stores.open.iter().flatten().all(is_idle);
+        if !has_power || is_done || round == 40 {
+            break;
+        }
+        // No store says too much at any moment.
+        check(stores, &story.sure);
+        check_room(stores, std::slice::from_ref(&trip));
+    }
+}
+
+/// Goes on until both stores have cleared out everything.
+fn finish_all(stores: &mut Stores, story: &Story) {
+    let number = stores.gone.number;
+    for at in [0, 1] {
+        finish(stores.at_mut(at), false);
+        assert!(stores.at(at).shared().is_idle());
+        check(stores, &story.sure);
+        // Too little for writing a table again can still be there.
+        finish(stores.at_mut(at), true);
+    }
+    check_all(stores, &story.sure);
+    assert_eq!([0, 1].map(|at| ClearingNo(stores.said(at))), [number; 2]);
+    let left = [0, 1].map(|at| unneeded(stores.at(at), &stores.gone, number));
+    assert_eq!(left, [0; 2]);
+}
+
+/// Every step of the whole work on both disks, with each of these faults.
+fn cases(bases: &[Base], faults: &[fn(u64) -> Fault]) -> Vec<Case> {
+    let mut cases = Vec::new();
+    for kind in 0..4 {
+        let (mut stores, mut story) = bases[kind % bases.len()].start();
+        work(&mut stores, &mut story, kind);
+        cases.extend(Case::all(kind, &stores, faults));
+        finish_all(&mut stores, &story);
+    }
+    cases
+}
+
+/// After a crash, the stores are opened with the last number. What they said before is still true,
+/// nothing that is needed is missing, and a new pass finishes.
+fn check_after_crash(stores: &mut Stores, story: &mut Story, seed: u64) -> [usize; 2] {
+    stores.open_all().unwrap();
+    stores.go_on().unwrap();
+    story.settle(stores);
+    check_all(stores, &story.sure);
+    let is_done = [0, 1].map(|at| stores.at(at).shared().cleared() == stores.gone.number);
+    if seed.is_multiple_of(2) {
+        finish_all(stores, story);
+    } else {
+        // There is another crash in the middle of it.
+        for at in [0, 1] {
+            let store = stores.at_mut(at);
+            if store.shared().should_save_early() {
+                save_all(store).unwrap();
+            }
+            merge(store, false).unwrap();
+        }
+        check_all(stores, &story.sure);
+        stores.restart(|disk| disk.after_power_cut(seed));
+        stores.open_all().unwrap();
+        check_all(stores, &story.sure);
+        finish_all(stores, story);
+    }
+    [true, false].map(|is_it| is_done.iter().filter(|done| **done == is_it).count())
+}
+
+#[test]
+fn power_cut_at_every_step_of_clearing() {
+    let bases = [0, 1, 2].map(Base::new);
+    let cases = cases(&bases, &[Fault::PowerCut]);
+    let counts = on_threads(&cases, |case| {
+        let base = &bases[case.kind % 3];
+        let (mut stores, mut story) = base.start();
+        stores.disks[case.at].plan(case.fault);
+        work(&mut stores, &mut story, case.kind);
+        assert!(stores.disks[case.at].power_is_off());
+        let mut counts = [0; 2];
+        for seed in 0..6 {
+            let mut again = stores.after(|disk| disk.after_power_cut(seed));
+            let [done, open] = check_after_crash(&mut again, &mut story.clone(), seed);
+            counts[0] += done;
+            counts[1] += open;
+        }
+        counts
+    });
+    println!("had finished, went on: {counts:?}");
+    assert!(counts.iter().all(|&count| count > 100));
+}
+
+/// A disk fails at every step, in every way. If its store does not stop, it goes on by itself. If it
+/// does, it says nothing until it is opened again.
+#[test]
+fn every_failure_at_every_step_of_clearing() {
+    let bases = [0, 1, 2].map(Base::new);
+    let cases = cases(&bases, &[Fault::Fail, Fault::Forget, Fault::Broken]);
+    let counts = on_threads(&cases, |case| {
+        let base = &bases[case.kind % 3];
+        let (mut stores, mut story) = base.start();
+        stores.disks[case.at].plan(case.fault);
+        work(&mut stores, &mut story, case.kind);
+        check(&stores, &story.sure);
+        let mut counts = [0; 4];
+        for seed in 0..3 {
+            counts[1] += 1;
+            let mut again = stores.after(|disk| match seed {
+                0 => disk.after_kill(),
+                _ => disk.after_power_cut(seed),
+            });
+            let [done, open] = check_after_crash(&mut again, &mut story.clone(), seed);
+            counts[2] += done;
+            counts[3] += open;
+        }
+        if stores.at(case.at).is_stopped() {
+            assert_eq!(stores.at(case.at).shared().cleared(), ClearingNo(0));
+        } else {
+            counts[0] += 1;
+            stores.disks[case.at].plan(Fault::None);
+            // What could not be done before is done now, without opening it again.
+            stores.go_on().unwrap();
+            finish_all(&mut stores, &story);
+        }
+        counts
+    });
+    println!("went on without a restart, restarts, had finished, went on: {counts:?}");
+    assert!(counts.iter().all(|&count| count > 50));
 }

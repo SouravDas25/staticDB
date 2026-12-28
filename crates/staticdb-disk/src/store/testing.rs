@@ -9,15 +9,16 @@ use std::io;
 use std::sync::Arc;
 
 use crate::changes::Changes;
+use crate::clearing::Marks;
 use crate::compaction::Limits;
 use crate::levels::Part;
 use crate::space::Reserve;
 use crate::stored::Stored;
 use staticdb_files::testing::SLOT;
-use staticdb_files::{Disk, PageFile, Place};
-use staticdb_types::{CommitNo, Error, HashRange, Key, Object, Version};
+use staticdb_files::{Disk, OwnerId, PageFile, Place};
+use staticdb_types::{Bound, CommitNo, Error, HashRange, Key, Object, Version};
 
-use crate::table::Cursor;
+use crate::table::{Cursor, Table};
 use crate::wal::Recovery;
 use staticdb_files::{create_complete, random};
 use staticdb_joint::settle;
@@ -309,6 +310,45 @@ pub fn scan(
         }
     }
     all
+}
+
+/// Everything that a store has anywhere: in all tables, in the memory tables, and in copies that nobody
+/// uses. Gives the keys of all objects and deletes, and the large value if it says that there is one.
+/// What is in a damaged table is left out.
+pub fn everything(shared: &Shared) -> Vec<(Key, Option<OwnerId>)> {
+    let layers = shared.now().0;
+    let mut file = shared.open_file().unwrap();
+    let mut found = Vec::new();
+    let owner = |stored: Option<&Stored>| match stored {
+        Some(Stored::Large(pointer)) => Some(pointer.owner),
+        _ => None,
+    };
+    let copies = lock(&shared.copies);
+    let copies = copies.values().flat_map(|copy| &copy.table);
+    let copies: Vec<_> = copies.map(whole).collect();
+    let parts = layers.tables.all().chain(&copies);
+    for part in parts.filter(|part| !part.table.is_damaged()) {
+        let objects = scan(shared, part, &mut file).into_iter();
+        found.extend(objects.map(|(key, _, stored)| (key, owner(stored.as_ref()))));
+    }
+    let full = layers.full.iter().map(|full| &full.recent);
+    for recent in full.chain([&layers.recent]) {
+        let result: Result<(), ()> = recent.memory.each_newest(|key, _, stored| {
+            found.push((key.into(), owner(stored)));
+            Ok(())
+        });
+        result.unwrap();
+    }
+    found
+}
+
+fn whole(table: &Arc<Table>) -> Part {
+    Part {
+        table: Arc::clone(table),
+        start: Bound::START,
+        clean: CommitNo(0),
+        marks: Marks::default(),
+    }
 }
 
 /// Every slot is either free or belongs to exactly one table or large value.

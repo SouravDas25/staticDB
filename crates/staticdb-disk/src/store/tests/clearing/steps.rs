@@ -5,6 +5,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 
 use super::*;
+use crate::clearing::Marks;
+use crate::levels::Part;
 use crate::store::layers::Layers;
 use staticdb_files::PAGES;
 use staticdb_files::testing::{SLOT, SLOT_DATA, position};

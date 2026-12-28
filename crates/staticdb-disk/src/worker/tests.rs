@@ -1,4 +1,5 @@
 mod buffers;
+mod clearing;
 mod full;
 mod moves;
 mod space;

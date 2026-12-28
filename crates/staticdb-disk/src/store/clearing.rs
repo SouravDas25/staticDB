@@ -8,6 +8,8 @@
 //! 3. Each table that was not written since is read once. Dead large values are freed right away.
 //!    Only if a tenth of the table or more is not needed, it is written again.
 //!
+//! The cache is left alone. Nobody asks for what is not needed, so it goes when there is no more room.
+//!
 //! [`Shared::cleared`] goes by the marks of everything that can have objects. A mark is raised only in
 //! the same change of the manifest that makes it true.
 

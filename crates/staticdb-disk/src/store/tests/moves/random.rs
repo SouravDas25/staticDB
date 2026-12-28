@@ -1,5 +1,6 @@
 //! Several stores with commits, reads, saved and merged tables and moves in any order, while disks
-//! fail and the power goes off. Everything is compared with a simple model.
+//! fail and the power goes off. Now and then, a collection is deleted, and the stores are told about it
+//! one after the other. Everything is compared with a simple model.
 
 use super::*;
 
@@ -25,9 +26,15 @@ enum Count {
     Stopped,
     /// Restarts at which a store was missing.
     Missing,
+    /// Collections.
+    Deleted,
+    /// Before the end.
+    Forgotten,
+    /// Copies that were made before a collection was deleted.
+    TooOld,
 }
 
-const COUNTS: usize = Count::Missing as usize + 1;
+const COUNTS: usize = Count::TooOld as usize + 1;
 
 /// A read that takes long, with everything that its key had since it began.
 struct Slow {
@@ -47,6 +54,9 @@ struct Life {
     early: Vec<(usize, Partition, Early)>,
     /// None is ever used twice.
     next_number: MoveNo,
+    /// The collections that are in use, and the next one. Their numbers are never used twice either.
+    collections: [u64; 2],
+    next_collection: u64,
     counts: [usize; COUNTS],
 }
 
@@ -62,6 +72,8 @@ impl Life {
             slow: Vec::new(),
             early: Vec::new(),
             next_number: number(1),
+            collections: [0, 1],
+            next_collection: 2,
             counts: [0; COUNTS],
         }
     }
@@ -78,9 +90,20 @@ impl Life {
         PARTITIONS[self.random.below(PARTITIONS.len())]
     }
 
+    /// The keys in this partition that can be used now. Some are in no collection that is ever deleted.
+    fn keys(&self, partition: Partition) -> Vec<Key> {
+        let mut keys = keys_in(&[partition]);
+        let group = keys[2].strip_suffix(b"a").unwrap().to_vec();
+        for collection in self.collections {
+            let names = ["x", "y"].map(|name| format!("{collection}/{name}"));
+            keys.extend(names.map(|name| [&group, name.as_bytes()].concat()));
+        }
+        keys
+    }
+
     /// One to three changes in this partition, as a commit with one partition key has them.
     fn changes(&mut self, partition: Partition) -> Changes {
-        let keys = keys_in(&[partition]);
+        let keys = self.keys(partition);
         let mut changes = Changes::new();
         for _ in 0..=self.random.below(3) {
             let key = &keys[self.random.below(keys.len())];
@@ -99,7 +122,7 @@ impl Life {
     /// Mostly the right version of an object in this partition. If not, it is one that somebody
     /// has seen before, or none.
     fn wanted(&mut self, partition: Partition) -> Wanted {
-        let keys = keys_in(&[partition]);
+        let keys = self.keys(partition);
         let key = keys[self.random.below(keys.len())].clone();
         let version = match self.random.below(10) {
             0 => None,
@@ -185,9 +208,49 @@ impl Life {
         let store = self.stores.at_mut(at);
         match self.random.below(4) {
             0 if store.shared().has_full_table() => {}
+            _ if store.shared().should_save_early() => drop(store.save_early()),
             0 => drop(store.save_early()),
             1 => drop(store.shared().save_full_table()),
             _ => drop(merge(store, everything)),
+        }
+    }
+
+    /// Nobody needs one of the collections any more. Some stores are told right away. The others learn
+    /// it later, or when they are opened again.
+    fn delete_collection(&mut self) {
+        let at = self.random.below(self.collections.len());
+        let name = std::mem::replace(&mut self.collections[at], self.next_collection);
+        self.next_collection += 1;
+        self.count(Count::Deleted);
+        self.story.delete_all(&mut self.stores, &name.to_string());
+        let gone = &self.stores.gone;
+        self.early.retain(|(_, _, (_, wanted, _))| {
+            let mut keys = wanted.iter().map(|(key, _)| key);
+            keys.all(|key| gone.is_needed(key))
+        });
+        for slow in &mut self.slow {
+            // It can find what was there when it began, or nothing.
+            slow.seen
+                .push(self.story.sure.get(&slow.search.key).cloned());
+        }
+        for at in 0..self.stores.disks.len() {
+            if self.random.chance(50) {
+                self.stores.tell(at);
+            }
+        }
+    }
+
+    /// Once all stores say that they have nothing of a collection, nobody remembers it. Whatever turned
+    /// up after that would stay for ever.
+    fn forget(&mut self) {
+        let stores = self.stores.open.iter();
+        let cleared = stores.map(|store| match store {
+            Some(store) => store.shared().cleared(),
+            None => ClearingNo(0),
+        });
+        let cleared = cleared.min().expect("there are some");
+        for _ in 0..self.stores.gone.forget(cleared) {
+            self.count(Count::Forgotten);
         }
     }
 
@@ -248,6 +311,11 @@ impl Life {
             _ => {}
         }
         let trip = &mut self.trips[at];
+        if let State::Written(_, copy) = &trip.state
+            && copy.cleared < self.stores.at(trip.to).shared().clearing().number
+        {
+            self.counts[Count::TooOld as usize] += 1;
+        }
         let result = trip.go_on(&mut self.stores);
         if trip.has_ended() {
             let trip = self.trips.swap_remove(at);
@@ -272,7 +340,8 @@ impl Life {
         let Some(at) = owner(&self.stores, partition).or(given) else {
             return;
         };
-        let key = &keys_in(&[partition])[self.random.below(KEYS_EACH)];
+        let keys = self.keys(partition);
+        let key = &keys[self.random.below(keys.len())];
         let store = self.stores.at(at);
         if let Answer::OnDisk(search) = store.shared().get(key).unwrap() {
             self.slow.push(Slow {
@@ -313,7 +382,7 @@ impl Life {
                     continue;
                 }
                 let mut file = store.shared().open_file().unwrap();
-                has_all.push(keys_in(&[partition]).iter().all(|key| {
+                has_all.push(self.keys(partition).iter().all(|key| {
                     let found = read_key(store, key, &mut file);
                     let now = self.story.sure.get(key);
                     let version =
@@ -344,8 +413,13 @@ impl Life {
     fn run(&mut self) {
         let mut was_stopped = false;
         for _ in 0..self.random.below(120) {
-            match self.random.below(20) {
-                0..=6 => self.commit(),
+            match self.random.below(24) {
+                20 if self.random.chance(50) => self.delete_collection(),
+                20..=22 => {
+                    let at = self.store();
+                    self.stores.tell(at);
+                }
+                0..=6 | 23 => self.commit(),
                 7 => self.try_wrong_commit(),
                 8..=10 => self.work(),
                 11 if self.trips.len() < 3 => self.start_trip(),
@@ -362,6 +436,7 @@ impl Life {
                 break;
             }
             self.check();
+            self.forget();
             let is_stopped = self.stores.open.iter().flatten().any(Store::is_stopped);
             if is_stopped && !was_stopped {
                 self.count(Count::Stopped);
@@ -480,12 +555,19 @@ fn live(seed: u64) -> [usize; COUNTS] {
         life.restart();
     }
     // At the end, everything can be cleaned up.
-    for store in life.stores.open.iter_mut().flatten() {
+    for at in 0..life.stores.disks.len() {
+        life.stores.tell(at);
+        let store = life.stores.at_mut(at);
         save_all(store).unwrap();
         merge_all(store, false);
         assert_eq!(store.territory().given, []);
+        merge_all(store, true);
+        assert_eq!(store.shared().cleared(), life.stores.gone.number);
     }
+    let rest = life.stores.gone.forget(life.stores.gone.number);
     check_all(&life.stores, &life.story.sure);
+    let forgotten = life.counts[Count::Forgotten as usize];
+    assert_eq!(life.counts[Count::Deleted as usize], forgotten + rest);
     life.counts
 }
 
@@ -517,6 +599,9 @@ fn random_lives_with_moves() {
         Count::PowerCuts,
         Count::Stopped,
         Count::Missing,
+        Count::Deleted,
+        Count::Forgotten,
+        Count::TooOld,
     ];
     for name in names {
         println!("{name:?}: {}", counts[name as usize]);

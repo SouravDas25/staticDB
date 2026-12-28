@@ -171,14 +171,14 @@ fn check_after_crash(
 }
 
 /// The disks of a base, and a new run on copies of them.
-struct Base {
+pub(super) struct Base {
     disks: Vec<FakeDisk>,
-    settings: Settings,
+    pub(super) settings: Settings,
     story: Story,
 }
 
 impl Base {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         let settings = with_cache(SMALL, seed);
         let (mut stores, story) = two_stores(settings);
         // Some of it is in levels, some in new tables and some in the WAL.
@@ -192,7 +192,7 @@ impl Base {
         }
     }
 
-    fn start(&self) -> (Stores, Story) {
+    pub(super) fn start(&self) -> (Stores, Story) {
         let disks = self.disks.iter().map(FakeDisk::after_kill).collect();
         let mut stores = Stores::on(disks, self.settings);
         stores.open_all().unwrap();
@@ -205,10 +205,26 @@ impl Base {
 
 /// A fault on one of the two disks, while the stores do this kind of work between the steps.
 #[derive(Debug, Clone, Copy)]
-struct Case {
-    kind: usize,
-    at: usize,
-    fault: Fault,
+pub(super) struct Case {
+    pub(super) kind: usize,
+    pub(super) at: usize,
+    pub(super) fault: Fault,
+}
+
+impl Case {
+    /// Each of these faults at every step that a run takes on each disk.
+    pub(super) fn all(kind: usize, stores: &Stores, faults: &[fn(u64) -> Fault]) -> Vec<Self> {
+        let steps: Vec<_> = stores.disks.iter().map(FakeDisk::steps).collect();
+        println!("kind {kind}: {steps:?} steps");
+        assert!(steps.iter().all(|steps| *steps > 25));
+        let mut cases = Vec::new();
+        for (at, steps) in steps.into_iter().enumerate() {
+            let steps = 1..=steps;
+            let faults = steps.flat_map(|step| faults.iter().map(move |fault| fault(step)));
+            cases.extend(faults.map(|fault| Self { kind, at, fault }));
+        }
+        cases
+    }
 }
 
 /// Every step of the whole work on both disks, with each of these faults.
@@ -219,14 +235,7 @@ fn cases(bases: &[Base], faults: &[fn(u64) -> Fault]) -> Vec<Case> {
         let trip = work(&mut stores, &mut story, kind);
         assert!(matches!(trip.state, State::Released));
         check_all(&stores, &story.sure);
-        let steps: Vec<_> = stores.disks.iter().map(FakeDisk::steps).collect();
-        println!("kind {kind}: {steps:?} steps");
-        assert!(steps.iter().all(|steps| *steps > 25));
-        for (at, steps) in steps.into_iter().enumerate() {
-            let steps = 1..=steps;
-            let faults = steps.flat_map(|step| faults.iter().map(move |fault| fault(step)));
-            cases.extend(faults.map(|fault| Case { kind, at, fault }));
-        }
+        cases.extend(Case::all(kind, &stores, faults));
     }
     cases
 }
