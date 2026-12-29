@@ -15,7 +15,7 @@
 //! The disk hashes the first field. So all objects with the same partition key are together, in all
 //! collections, and a plain key counts as its own partition key.
 
-use crate::collections::{Entry, Keys};
+use crate::collections::{CollectionNo, Entry, Keys};
 use staticdb_types::{Error, Key, MAX_KEY, key_with_field};
 
 /// The most bytes that both parts of an address can have together. The length and the number have to
@@ -89,16 +89,14 @@ impl<'a> Address<'a> {
 }
 
 /// What the key of an object on a disk says: the collection and the two parts of the address.
-#[cfg(test)]
-pub(crate) fn read_back(key: &[u8]) -> Option<(crate::collections::CollectionNo, Address<'_>)> {
+pub(crate) fn read_back(key: &[u8]) -> Option<(CollectionNo, Address<'_>)> {
     let (first, rest) = staticdb_types::split_key(key)?;
     let (number, key) = rest.split_first_chunk()?;
     let address = Address {
         first,
         second: (!key.is_empty()).then_some(key),
     };
-    let number = crate::collections::CollectionNo(u32::from_le_bytes(*number));
-    Some((number, address))
+    Some((CollectionNo(u32::from_le_bytes(*number)), address))
 }
 
 #[cfg(test)]
@@ -106,16 +104,11 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::collections::CollectionNo;
     use staticdb_types::testing::{all_kinds_of_keys, odd_key};
     use staticdb_types::{KeyHasher, check_key};
 
     fn collection(number: u32, keys: Keys) -> Entry {
-        Entry {
-            number: CollectionNo(number),
-            keys,
-            name: "name".into(),
-        }
+        Entry::new(CollectionNo(number), keys, "name")
     }
 
     #[test]

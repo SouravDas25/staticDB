@@ -1,4 +1,4 @@
-//! Creating collections, with crashes and broken disks at every step.
+//! The list of collections, with crashes and broken disks at every step of creating one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::task::{Context, Poll, Wake, Waker};
@@ -17,7 +17,7 @@ use staticdb_types::testing::Random;
 const STORE: &str = "STORE";
 
 /// What the list on this disk says, whoever has it open.
-fn file_of(disk: &FakeDisk) -> StoreFile {
+pub(super) fn file_of(disk: &FakeDisk) -> StoreFile {
     StoreFile::read(&disk.after_kill().read(STORE)).unwrap().1
 }
 
@@ -70,27 +70,94 @@ impl Quiet {
         self.usable.set(self.list.collections());
         Ok(self.usable.find(name).unwrap())
     }
+
+    fn delete(&mut self, name: &str) -> Result<bool, Error> {
+        let result = self.list.delete(name);
+        if self.list.find(name).is_none() {
+            self.usable.remove(name);
+        }
+        if result.is_ok() {
+            self.usable.set(self.list.collections());
+        }
+        result
+    }
 }
 
-/// What a program knows about the collections that it has created.
-#[derive(Debug, Clone, Default)]
+/// What one list says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Names {
+    /// The number of the next collection.
+    next: u32,
+    all: BTreeMap<String, Known>,
+}
+
+/// The keys and the number of a collection, and whether it is closing.
+type Known = (Keys, u32, bool);
+
+fn known(entries: &[Entry]) -> BTreeMap<String, Known> {
+    let known = |one: &Entry| (one.keys, one.number.0, one.is_closing);
+    let entries = entries.iter();
+    entries
+        .map(|one| (one.name.to_string(), known(one)))
+        .collect()
+}
+
+impl Names {
+    /// Nobody can tell whether these are deleted as long as a disk is missing. Otherwise, they are not.
+    fn all_in_use(mut self) -> Self {
+        for (_, _, is_closing) in self.all.values_mut() {
+            *is_closing = false;
+        }
+        self
+    }
+}
+
+/// What the lists can say after all that a program has done and was told.
+#[derive(Debug, Clone)]
 pub(super) struct Story {
-    /// It was told that these are there.
-    sure: BTreeMap<String, (Keys, u32)>,
-    /// These can be there or not.
-    maybe: BTreeMap<String, Keys>,
+    /// The lists that the disks can have, from the oldest to the newest. If a change was confirmed, no
+    /// older one is possible.
+    possible: Vec<Names>,
+    /// The list of the open database, with all that was not finished.
+    now: Names,
+    /// What can be used in it.
+    usable: BTreeMap<String, Known>,
+    /// Nothing has failed since it was opened or has saved its list.
+    is_saved: bool,
+}
+
+impl Default for Story {
+    fn default() -> Self {
+        let new = Names {
+            next: 1,
+            all: BTreeMap::new(),
+        };
+        Self {
+            possible: vec![new.clone()],
+            now: new,
+            usable: BTreeMap::new(),
+            is_saved: true,
+        }
+    }
 }
 
 impl Story {
-    /// Creates a collection, and notes what the answer says.
+    /// Creates a collection, and compares the answer and all collections with what they should be.
     fn create(&mut self, database: &mut Quiet, name: &str, keys: Keys) -> Result<(), Error> {
         let result = database.create(name, keys);
-        self.note(name, keys, &result);
+        self.created(name, keys, &result);
         self.check(&database.collections());
         result.map(drop)
     }
 
-    /// The same with the real thing. Only what was confirmed can be used.
+    fn delete(&mut self, database: &mut Quiet, name: &str) -> Result<bool, Error> {
+        let result = database.delete(name);
+        self.deleted(name, &result);
+        self.check(&database.collections());
+        result
+    }
+
+    /// The same with the real thing.
     pub(super) async fn create_in(
         &mut self,
         database: &Database,
@@ -99,62 +166,115 @@ impl Story {
     ) -> Result<(), Error> {
         let result = database.create_collection(name, keys).await;
         let result = result.map(|collection| collection.entry().clone());
-        self.note(name, keys, &result);
+        self.created(name, keys, &result);
         self.check(&database.router.collections().all());
         result.map(drop)
     }
 
-    fn note(&mut self, name: &str, keys: Keys, result: &Result<Entry, Error>) {
-        let known = self.sure.get(name).copied();
+    pub(super) async fn delete_in(
+        &mut self,
+        database: &Database,
+        name: &str,
+    ) -> Result<bool, Error> {
+        let result = database.delete_collection(name).await;
+        self.deleted(name, &result);
+        self.check(&database.router.collections().all());
+        result
+    }
+
+    fn created(&mut self, name: &str, keys: Keys, result: &Result<Entry, Error>) {
+        if matches!(result, Err(Error::Unavailable | Error::Missing(_))) {
+            return assert!(!self.usable.contains_key(name));
+        }
+        if let Some((known, number, _)) = self.now.all.get(name) {
+            // It can be there without being finished.
+            if *known != keys {
+                return assert!(matches!(result, Err(Error::Invalid(_))));
+            }
+            if self.usable.contains_key(name) {
+                return assert_eq!(result.as_ref().unwrap().number.0, *number);
+            }
+        } else {
+            let new = (keys, self.now.next, false);
+            self.now.all.insert(name.to_owned(), new);
+            self.now.next += 1;
+        }
+        self.saved(result);
+        if let Ok(entry) = result {
+            assert_eq!(known(std::slice::from_ref(entry))[name], self.usable[name]);
+        }
+    }
+
+    fn deleted(&mut self, name: &str, result: &Result<bool, Error>) {
+        if matches!(result, Err(Error::Unavailable | Error::Missing(_))) {
+            return;
+        }
+        let mut closing = self.now.clone();
+        let was_there = match closing.all.get_mut(name) {
+            Some((_, _, is_closing)) => {
+                *is_closing = true;
+                if matches!(result, Err(Error::NotSaved(_))) {
+                    self.is_saved = false;
+                    return self.possible.push(closing);
+                }
+                // The first round is over, so all disks have at least this.
+                self.possible = vec![closing];
+                self.now.all.remove(name);
+                self.usable.remove(name);
+                true
+            }
+            None if self.is_saved => return assert!(matches!(result, Ok(false))),
+            None => false,
+        };
+        self.saved(result);
+        assert!(result.as_ref().is_ok_and(|result| *result == was_there) || result.is_err());
+    }
+
+    /// The database has written its list.
+    fn saved<T>(&mut self, result: &Result<T, Error>) {
+        self.is_saved = result.is_ok();
         match result {
-            Ok(entry) => {
-                assert_eq!((&*entry.name, entry.keys), (name, keys));
-                self.found(entry);
+            Ok(_) => {
+                self.possible = vec![self.now.clone()];
+                self.usable = self.now.all.clone();
             }
-            Err(Error::Invalid(_)) => {
-                let known = known.map(|(known, _)| known);
-                let maybe = self.maybe.get(name).copied();
-                assert!(known.or(maybe).is_some_and(|known| known != keys));
-            }
-            Err(Error::ResultUnknown(_)) => {
-                assert!(known.is_none());
-                let before = self.maybe.insert(name.to_owned(), keys);
-                assert!(before.is_none_or(|before| before == keys));
-            }
-            Err(Error::Unavailable | Error::Missing(_)) => assert!(known.is_none()),
+            Err(Error::ResultUnknown(_)) => self.possible.push(self.now.clone()),
             Err(error) => panic!("{error}"),
         }
     }
 
-    /// Whatever is there was wanted, and never changes.
-    fn found(&mut self, entry: &Entry) {
-        let (name, now) = (entry.name.to_string(), (entry.keys, entry.number.0));
-        let maybe = self.maybe.remove(&name);
-        let known = self.sure.entry(name).or_insert_with(|| {
-            assert!(maybe.is_none_or(|maybe| maybe == now.0));
-            now
-        });
-        assert_eq!(*known, now);
-    }
-
-    /// These can be used now: all that were confirmed, and maybe some that nobody was sure about.
-    fn check(&mut self, collections: &[Entry]) {
-        for entry in collections {
-            let name = &*entry.name;
-            let is_wanted = self.sure.contains_key(name) || self.maybe.contains_key(name);
-            assert!(is_wanted, "nobody has created {name}: {self:?}");
-            self.found(entry);
-        }
-        assert_eq!(collections.len(), self.sure.len(), "{self:?}");
-        // Not even one that is gone had the number of another.
-        let numbers: BTreeSet<_> = self.sure.values().map(|(_, number)| number).collect();
-        assert_eq!(numbers.len(), self.sure.len());
+    fn check(&self, collections: &[Entry]) {
+        assert_eq!(known(collections), self.usable, "{self:?}");
     }
 
     /// The database was opened again with all of its disks.
     pub(super) fn after_opening(&mut self, collections: &[Entry]) {
-        self.check(collections);
-        self.maybe.clear();
+        let found = known(collections);
+        self.possible
+            .retain(|list| list.clone().all_in_use().all == found);
+        let newest = self.possible.last();
+        let newest = newest.unwrap_or_else(|| panic!("nobody has made {found:?}"));
+        self.now = newest.clone().all_in_use();
+        self.usable = found;
+        self.is_saved = true;
+    }
+
+    /// It was opened without some of them. They can have a newer list, but not an older one that counts.
+    pub(super) fn after_opening_some(&mut self, collections: &[Entry]) {
+        let found = known(collections);
+        let at = self.possible.iter().position(|list| list.all == found);
+        let at = at.unwrap_or_else(|| panic!("nobody has made {found:?}: {self:?}"));
+        self.possible.drain(..at);
+        self.usable = found;
+    }
+
+    pub(super) fn is_usable(&self, name: &str) -> bool {
+        self.usable.contains_key(name)
+    }
+
+    /// Whether creating it was not finished.
+    fn is_unknown(&self, name: &str) -> bool {
+        self.now.all.contains_key(name) && !self.is_usable(name)
     }
 }
 
@@ -168,17 +288,25 @@ fn reopen(disks: &[FakeDisk], story: &mut Story, left_out: Option<usize>) -> Qui
         let mut some = disks.to_vec();
         some.remove(left_out);
         let mut database = Quiet::open(&some, true).unwrap();
-        // One that nobody was sure about may only be on the missing disk. But if it was seen, it
-        // stays.
-        story.check(&database.collections());
+        // What nobody was sure about may only be on the missing disk. But if it was seen, it stays.
+        story.after_opening_some(&database.collections());
         let result = story.create(&mut database, "too early", Keys::Plain);
         assert!(matches!(result, Err(Error::Missing(_))), "{result:?}");
+        for name in ["first", "never there"] {
+            let result = story.delete(&mut database, name);
+            assert!(matches!(result, Err(Error::Missing(_))), "{result:?}");
+        }
     }
     let database = Quiet::open(disks, false).unwrap();
     story.after_opening(&database.collections());
     let all: Vec<_> = disks.iter().map(file_of).collect();
     assert!(all.iter().all(|file| *file == all[0]), "{all:?}");
-    assert_eq!(all[0].collections, database.list.collections());
+    let on_disk = Names {
+        next: all[0].next_collection.0,
+        all: known(&all[0].collections),
+    };
+    assert!(story.possible.contains(&on_disk), "{story:?}");
+    assert_eq!(on_disk.all_in_use(), story.now);
     database
 }
 
@@ -300,7 +428,7 @@ fn fail_once(count: u64, bad: usize, fault: Fault, seed: u64, seen: &mut [usize;
         Err(Error::ResultUnknown(_)) => seen[1] += 1,
         Err(error) => panic!("{error}"),
     }
-    let is_unknown = story.maybe.contains_key("second");
+    let is_unknown = story.is_unknown("second");
     // The program can stop, try again, or want something else.
     let next = match seed % 4 {
         1 => Some(("second", Keys::WithPartition)),
@@ -313,7 +441,7 @@ fn fail_once(count: u64, bad: usize, fault: Fault, seed: u64, seen: &mut [usize;
         if matches!(fault, Fault::Fail(_)) && disks[bad].steps() > 0 && is_unknown {
             // It only failed once. This also finishes what was not finished before.
             assert_eq!(result.is_ok(), seed % 4 != 2, "{result:?}");
-            assert_eq!(story.sure.contains_key("second"), seed % 4 != 2);
+            assert_eq!(story.is_usable("second"), seed % 4 != 2);
         }
         let _ = story.create(&mut database, "fourth", Keys::Plain);
     }
@@ -330,11 +458,11 @@ fn fail_once(count: u64, bad: usize, fault: Fault, seed: u64, seen: &mut [usize;
         false => disk.after_kill(),
     };
     let disks: Vec<_> = disks.iter().map(end).collect();
-    let is_unknown = story.maybe.contains_key("second");
+    let is_unknown = story.is_unknown("second");
     let left_out = (count > 1 && seed % 5 < 3).then_some(seed as usize % count as usize);
     let mut database = reopen(&disks, &mut story, left_out);
     if is_unknown {
-        seen[2 + usize::from(story.sure.contains_key("second"))] += 1;
+        seen[2 + usize::from(story.is_usable("second"))] += 1;
     }
     // Creating it again gives the one that is there.
     let result = story.create(&mut database, "second", Keys::WithPartition);
@@ -345,14 +473,14 @@ fn fail_once(count: u64, bad: usize, fault: Fault, seed: u64, seen: &mut [usize;
     was_hit
 }
 
-/// Lives of a database that end in a crash each time. Collections are created while disks fail and are
-/// left out. `COLLECTION_LIVES` says how many of them, if not as many as usual.
+/// Lives of a database that end in a crash each time. Collections are created and deleted while disks
+/// fail and are left out. `COLLECTION_LIVES` says how many of them, if not as many as usual.
 #[test]
 fn random_lives_with_collections() {
     let lives = std::env::var("COLLECTION_LIVES");
     let lives: u64 = lives.map_or(800, |lives| lives.parse().unwrap());
     let run = |thread: u64| {
-        let mut seen = [0; 4];
+        let mut seen = [0; 6];
         for seed in (0..lives / 16).map(|seed| seed * 16 + thread) {
             let Ok(new) = std::panic::catch_unwind(|| random_lives(seed)) else {
                 panic!("seed {seed} failed, see above");
@@ -364,14 +492,14 @@ fn random_lives_with_collections() {
     let seen = thread::scope(|scope| {
         let threads: Vec<_> = (0..16).map(|at| scope.spawn(move || run(at))).collect();
         let seen = threads.into_iter().map(|thread| thread.join().unwrap());
-        seen.fold([0; 4], |a, b| std::array::from_fn(|at| a[at] + b[at]))
+        seen.fold([0; 6], |a, b| std::array::from_fn(|at| a[at] + b[at]))
     });
     println!("{seen:?}");
     assert!(seen.iter().all(|&count| count > 100), "{seen:?}");
 }
 
-fn random_lives(seed: u64) -> [usize; 4] {
-    let mut seen = [0; 4];
+fn random_lives(seed: u64) -> [usize; 6] {
+    let mut seen = [0; 6];
     let mut random = Random(seed);
     let count = 1 + random.below(3) as u64;
     let disks = (0..count).map(|at| FakeDisk::new(seed * 8 + at));
@@ -393,6 +521,13 @@ fn random_lives(seed: u64) -> [usize; 4] {
                 fail_some(&mut random, &disks, 12);
                 for _ in 0..random.below(8) {
                     let name = format!("name{}", random.below(12));
+                    if random.chance(40) {
+                        match story.delete(&mut database, &name) {
+                            Ok(was_there) => seen[4] += usize::from(was_there),
+                            Err(_) => seen[5] += 1,
+                        }
+                        continue;
+                    }
                     let keys = [Keys::Plain, Keys::WithPartition][random.below(2)];
                     match story.create(&mut database, &name, keys) {
                         Ok(()) => seen[0] += 1,
@@ -486,7 +621,7 @@ async fn a_failed_creation_can_be_tried_again() {
 
 /// While a store has stopped or a disk is missing, its list could not be changed.
 #[tokio::test]
-async fn every_store_is_needed_to_create_something() {
+async fn every_store_is_needed_to_change_the_list() {
     let disks = new_disks(2);
     let database = open(&disks, Options::default()).await.unwrap();
     let mut story = Story::default();
@@ -502,6 +637,10 @@ async fn every_store_is_needed_to_create_something() {
     assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
     let result = story.create_in(&database, "second", Keys::Plain).await;
     assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
+    for name in ["first", "second"] {
+        let result = story.delete_in(&database, name).await;
+        assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
+    }
     story
         .create_in(&database, "first", Keys::Plain)
         .await
@@ -665,11 +804,7 @@ async fn there_can_be_ten_thousand_collections() {
     let name = |number: u32| format!("collection {number}");
     let mut file = file_of(&disks[0]);
     file.next_collection = CollectionNo(COUNT);
-    let entry = |number| Entry {
-        number: CollectionNo(number),
-        keys: Keys::WithPartition,
-        name: name(number).into(),
-    };
+    let entry = |number| Entry::new(CollectionNo(number), Keys::WithPartition, &name(number));
     file.collections = (1..COUNT).map(entry).collect();
     file.version += 1;
     write(&disks[0], 1, &file).unwrap();
@@ -691,6 +826,13 @@ async fn there_can_be_ten_thousand_collections() {
         let found = database.collection(&name(number)).unwrap();
         assert_eq!(found.entry().number.0, number);
     }
+    // There is room for one more after one was deleted.
+    let was_there = database.delete_collection(&name(5000)).await;
+    assert!(was_there.unwrap());
+    let last = database.create_collection("too many", Keys::Plain).await;
+    assert_eq!(last.unwrap().entry().number.0, COUNT + 1);
+    let result = database.create_collection(&name(5000), Keys::Plain).await;
+    assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
     database.close().await;
 }
 
@@ -701,6 +843,7 @@ fn numbers_can_run_out() {
     drop(Quiet::open(&disks, false).unwrap());
     let mut file = file_of(&disks[0]);
     file.next_collection = CollectionNo(u32::MAX - 1);
+    file.deleted = u64::from(u32::MAX) - 2;
     write(&disks[0], 1, &file).unwrap();
     let mut database = Quiet::open(&disks, false).unwrap();
     let last = database.create("last", Keys::Plain).unwrap();
@@ -708,6 +851,58 @@ fn numbers_can_run_out() {
     let result = database.create("one too many", Keys::Plain);
     assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
     assert_eq!(database.create("last", Keys::Plain).unwrap(), last);
+    // Deleting one gives no number back.
+    assert!(database.delete("last").unwrap());
+    let result = database.create("last", Keys::Plain);
+    assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
+}
+
+/// The disks ask for every key that they have. In doubt, it stays.
+#[test]
+fn only_what_was_deleted_is_not_needed() {
+    let mut database = Quiet::open(&new_disks(1), false).unwrap();
+    let key = |entry: &Entry| {
+        let address = match entry.keys {
+            Keys::Plain => "user".into(),
+            Keys::WithPartition => ("user", "one").into(),
+        };
+        Address::key_in(address, entry).unwrap()
+    };
+    let create = |database: &mut Quiet, name: &str, keys| database.create(name, keys).unwrap();
+    let orders = create(&mut database, "orders", Keys::WithPartition);
+    let notes = create(&mut database, "notes", Keys::WithPartition);
+    let users = create(&mut database, "users", Keys::Plain);
+    let (number, is_needed) = database.list.needed();
+    assert_eq!(number.0, 0);
+    assert!(
+        [&orders, &notes, &users]
+            .iter()
+            .all(|one| is_needed(&key(one)))
+    );
+    for (count, name) in [(1, "notes"), (2, "users")] {
+        assert!(database.delete(name).unwrap());
+        let (number, is_needed) = database.list.needed();
+        assert_eq!(number.0, count);
+        // It is asked for this one too, although it was created later.
+        let later = create(&mut database, name, Keys::Plain);
+        for (entry, expected) in [
+            (&orders, true),
+            (&notes, false),
+            (&users, count == 1),
+            (&later, true),
+        ] {
+            assert_eq!(is_needed(&key(entry)), expected, "{entry:?}");
+        }
+        // Whatever these are, nobody has deleted them.
+        for odd in [
+            &b""[..],
+            b"user",
+            b"\x04\0user\x02\0\0",
+            b"\0\0user\x02\0\0\0",
+        ] {
+            assert!(is_needed(odd));
+        }
+    }
 }
 
 /// Runs something without any async runtime.

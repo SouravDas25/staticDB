@@ -71,11 +71,13 @@ pub(crate) fn open_stores(
     let smallest_limit = settings.reserve.smallest_limit;
     let found = members::find(places, placement, smallest_limit, without_missing)?;
     let secret = found.hash_secret;
+    let (number, is_needed) = found.list.needed();
     let stores = for_each(found.stores, |(store_no, place)| {
         let Place {
             disk, lock, limit, ..
         } = place;
         let opening = Opening::read(disk, lock, store_no, secret, settings, limit);
+        let opening = opening.map(|one| one.clearing(number, Arc::clone(&is_needed)));
         let opened = opening.and_then(Opening::finish);
         opened.map_err(|error| in_store(error, store_no))
     })?;

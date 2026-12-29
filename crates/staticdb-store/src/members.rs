@@ -147,6 +147,7 @@ fn make(
         },
         version: 0,
         next_collection: CollectionNo(1),
+        deleted: 0,
         collections: Vec::new(),
     };
     // If this was interrupted before, it starts over.

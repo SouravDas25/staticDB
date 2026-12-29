@@ -4,6 +4,7 @@
 //! `members`). A collection can be used once every disk has it.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use staticdb_types::{Error, Problem};
@@ -28,9 +29,57 @@ pub(crate) struct Entry {
     pub number: CollectionNo,
     pub keys: Keys,
     pub name: Arc<str>,
+    /// The list says that it may be deleted by now. Whoever has a [`Collection`](crate::Collection)
+    /// only sees this if a folder is missing, see `members::List`.
+    pub is_closing: bool,
+    is_deleted: IsDeleted,
 }
 
+/// All copies of an entry have the same one. It is not in the file, so it makes no difference when two
+/// entries are compared.
+#[derive(Debug, Clone, Default)]
+struct IsDeleted(Arc<AtomicBool>);
+
+impl PartialEq for IsDeleted {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for IsDeleted {}
+
 impl Entry {
+    pub fn new(number: CollectionNo, keys: Keys, name: &str) -> Self {
+        Self {
+            number,
+            keys,
+            name: name.into(),
+            is_closing: false,
+            is_deleted: IsDeleted::default(),
+        }
+    }
+
+    /// From now on, nobody can use it any more, whoever still has it.
+    pub fn set_deleted(&self) {
+        self.is_deleted.0.store(true, Ordering::Release);
+    }
+
+    pub fn check_exists(&self) -> Result<(), Error> {
+        match self.is_deleted.0.load(Ordering::Acquire) {
+            true => Err(Error::Invalid("the collection was deleted")),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether a commit can change something in it.
+    pub fn check_changes(&self) -> Result<(), Error> {
+        self.check_exists()?;
+        match self.is_closing {
+            true => Err(Error::Unavailable),
+            false => Ok(()),
+        }
+    }
+
     /// Whoever creates a collection that is there already has to want the same kind of keys.
     pub fn check_keys(&self, keys: Keys) -> Result<(), Error> {
         let problem = "there is a collection with this name and another kind of keys";
@@ -57,12 +106,18 @@ pub(crate) fn check_name(name: &str) -> Result<(), Problem> {
 pub(crate) struct Collections(RwLock<BTreeMap<Arc<str>, Entry>>);
 
 impl Collections {
-    /// Every disk has these now. None of those from before may be missing.
+    /// Every disk has these now.
     pub fn set(&self, entries: &[Entry]) {
         let entries = entries.iter().cloned();
         let by_name = entries.map(|entry| (Arc::clone(&entry.name), entry));
         let by_name = by_name.collect();
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = by_name;
+    }
+
+    /// Whoever looks for it does not find it any more.
+    pub fn remove(&self, name: &str) {
+        let mut by_name = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        by_name.remove(name);
     }
 
     fn by_name(&self) -> RwLockReadGuard<'_, BTreeMap<Arc<str>, Entry>> {

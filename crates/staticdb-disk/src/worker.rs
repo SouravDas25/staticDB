@@ -310,7 +310,7 @@ impl Store {
     ///
     /// Whoever calls this promises for each key that is not needed:
     ///
-    /// - It is never needed again, not even with a higher number. See [`Store::cleared`].
+    /// - It is never needed again, not even with a higher number.
     /// - No commit that is sent after this call changes it, and nobody asks for it any more.
     /// - Every later opening is told the same number or a higher one. See [`Opening::clearing`]. So
     ///   the number has to be safely on a disk before this call.
@@ -329,6 +329,7 @@ impl Store {
     ///
     /// In doubt, it is a lower number, so the same store can also say a lower one later. It is 0 after
     /// a failed flush, until the store is opened again.
+    #[cfg(any(test, feature = "testing"))]
     pub fn cleared(&self) -> ClearingNo {
         self.shared.cleared()
     }

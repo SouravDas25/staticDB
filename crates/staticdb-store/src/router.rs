@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crate::problems::{VALUE_TOO_LARGE, no_answer};
-use tokio::sync::{self, oneshot};
+use tokio::sync::{self, oneshot, watch};
 
-use crate::collections::{Collections, Entry, Keys, check_name};
+use crate::changes::Common;
+use crate::collections::{CollectionNo, Collections, Entry, Keys, check_name};
 use crate::members::List;
 use crate::opening::Opened;
 use crate::partitions::Table;
@@ -34,6 +35,8 @@ pub(crate) struct Router {
     list: Arc<sync::Mutex<List>>,
     /// The collections that can be used.
     collections: Collections,
+    /// The one that is being deleted right now. Commits to it wait until that is decided.
+    closing: watch::Sender<Option<CollectionNo>>,
 }
 
 impl Router {
@@ -52,6 +55,7 @@ impl Router {
             largest_value,
             buffers,
             collections,
+            closing: watch::Sender::default(),
             list: Arc::new(sync::Mutex::new(opened.list)),
         })
     }
@@ -72,8 +76,32 @@ impl Router {
         &self.collections
     }
 
-    /// Creates a collection, or finds the one that is there. It has a thread of its own for that,
-    /// because it waits for the disks. So it is finished even if the caller stops waiting.
+    /// Changes the list of collections. It has a thread of its own for that, because it waits for the
+    /// disks. So it is finished even if the caller stops waiting.
+    async fn change_list<T: Send + 'static>(
+        self: &Arc<Self>,
+        change: impl FnOnce(&Self, &mut List) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let mut list = Arc::clone(&self.list).lock_owned().await;
+        let router = Arc::clone(self);
+        let (reply, result) = oneshot::channel();
+        let work = move || {
+            let result = match router.stores.iter().any(|store| store.is_stopped()) {
+                true => Err(Error::Unavailable),
+                false => change(&router, &mut list),
+            };
+            // Whoever gets the answer can close the database right after it.
+            drop((list, router));
+            // The caller may have stopped waiting.
+            let _ = reply.send(result);
+        };
+        let thread = thread::Builder::new().name("staticdb-collections".to_owned());
+        let started = thread.spawn(work);
+        started.map_err(|error| Error::NotSaved(Arc::new(error)))?;
+        result.await.map_err(|_| no_answer())?
+    }
+
+    /// Creates a collection, or finds the one that is there.
     pub async fn create_collection(
         self: &Arc<Self>,
         name: &str,
@@ -83,20 +111,9 @@ impl Router {
         if let Some(entry) = self.collections.find(name) {
             return entry.check_keys(keys).map(|()| entry);
         }
-        let mut list = Arc::clone(&self.list).lock_owned().await;
-        let (router, name) = (Arc::clone(self), name.to_owned());
-        let (reply, result) = oneshot::channel();
-        let create = move || {
-            let result = router.create_now(&mut list, &name, keys);
-            // Whoever gets the answer can close the database right after it.
-            drop((list, router));
-            // The caller may have stopped waiting.
-            let _ = reply.send(result);
-        };
-        let thread = thread::Builder::new().name("staticdb-collections".to_owned());
-        let started = thread.spawn(create);
-        started.map_err(|error| Error::NotSaved(Arc::new(error)))?;
-        result.await.map_err(|_| no_answer())?
+        let name = name.to_owned();
+        self.change_list(move |router, list| router.create_now(list, &name, keys))
+            .await
     }
 
     fn create_now(&self, list: &mut List, name: &str, keys: Keys) -> Result<Entry, Error> {
@@ -104,16 +121,49 @@ impl Router {
         if let Some(entry) = self.collections.find(name) {
             return entry.check_keys(keys).map(|()| entry);
         }
-        if self.stores.iter().any(|store| store.is_stopped()) {
-            return Err(Error::Unavailable);
-        }
         list.create(name, keys)?;
-        self.collections.set(list.collections());
+        self.use_list(list);
         Ok(self.collections.find(name).expect("it is in the list"))
     }
 
-    /// Waits until no collection is being created any more.
-    pub async fn finish_creating(&self) {
+    /// Deletes a collection. Gives `false` if there is none.
+    pub async fn delete_collection(self: &Arc<Self>, name: &str) -> Result<bool, Error> {
+        let name = name.to_owned();
+        self.change_list(move |router, list| router.delete_now(list, &name))
+            .await
+    }
+
+    fn delete_now(&self, list: &mut List, name: &str) -> Result<bool, Error> {
+        let entry = list.find(name).cloned();
+        // From here on, commits to it wait. All that came before are in the queues of the stores.
+        let number = entry.as_ref().map(|entry| entry.number);
+        self.closing.send_replace(number);
+        let result = list.delete(name);
+        if let Some(entry) = entry
+            && list.find(name).is_none()
+        {
+            // Even if that failed, it can be gone after the next opening.
+            entry.set_deleted();
+            self.collections.remove(name);
+        }
+        self.closing.send_replace(None);
+        if result.is_ok() {
+            self.use_list(list);
+        }
+        result
+    }
+
+    /// Every disk has this list now.
+    fn use_list(&self, list: &List) {
+        self.collections.set(list.collections());
+        let (number, is_needed) = list.needed();
+        for store in &self.stores {
+            store.clear_out(number, Arc::clone(&is_needed));
+        }
+    }
+
+    /// Waits until no collection is being created or deleted any more.
+    pub async fn finish_list(&self) {
         drop(self.list.lock().await);
     }
 
@@ -145,18 +195,37 @@ impl Router {
         self.table.partition(partition_key)
     }
 
-    /// Saves a commit in the store that has this partition key. Once it is in the queue there, it is
+    /// Saves a commit in the store that has its partition key. Once it is in the queue there, it is
     /// saved even if the caller stops waiting.
-    pub async fn commit(&self, partition_key: &[u8], mut changes: Changes) -> Result<(), Error> {
+    pub async fn commit(&self, common: Common, mut changes: Changes) -> Result<(), Error> {
         if changes.largest() > self.largest_value {
             return Err(VALUE_TOO_LARGE);
         }
-        let store = self.store_for(partition_key)?;
+        let store = self.store_for(&common.partition_key)?;
         store
             .prepare(&mut changes, &self.stores, &self.buffers)
             .await?;
-        let place = store.place().await?;
-        let result = store.send(changes, place);
+        let result = loop {
+            let place = store.place().await?;
+            let number = {
+                // As long as this is held, nobody can begin to delete something. There is no `await` in
+                // here, because the program may never go on with this commit.
+                let closing = self.closing.borrow();
+                match *closing {
+                    Some(number) if common.collections.contains_key(&number) => number,
+                    _ => {
+                        let mut collections = common.collections.values();
+                        collections.try_for_each(Entry::check_changes)?;
+                        break store.send(changes, place);
+                    }
+                }
+            };
+            // Others can have the place meanwhile.
+            drop(place);
+            let mut closing = self.closing.subscribe();
+            // The other end belongs to the router, so there is always an answer.
+            let _ = closing.wait_for(|now| *now != Some(number)).await;
+        };
         result.await.map_err(|_| no_answer())?
     }
 

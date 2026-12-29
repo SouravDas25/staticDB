@@ -9,7 +9,7 @@
 //!
 //! The cache is left alone. Nobody asks for what is not needed, so it goes when there is no more room.
 //!
-//! [`Shared::cleared`] goes by the marks of everything that can have objects. A mark is raised only in
+//! The marks of everything that can have objects say what is certain to be gone. A mark is raised only in
 //! the same change of the manifest that makes it true.
 
 use std::io;
@@ -61,6 +61,7 @@ impl Shared {
 
     /// See [`crate::Store::cleared`]. Something can hold it back for long: a table with too little to
     /// write it again, or a damaged one.
+    #[cfg(any(test, feature = "testing"))]
     pub fn cleared(&self) -> ClearingNo {
         // A failed flush can have saved more than anybody knows here.
         if self.is_stopped() {
