@@ -106,12 +106,14 @@ async fn closing_ends_a_pass_and_opening_goes_on() {
             collection_of(key) >= 1
         }
     };
-    // One table alone would take more than two seconds.
+    // One table alone would take this long at least, and more on a slow computer.
+    let whole = Duration::from_millis(20) * count;
+    assert!(whole > Duration::from_secs(2));
     store.store.clear_out(ClearingNo(1), Arc::new(slow));
     wait_for("a few questions", || asked.load(Ordering::Relaxed) > 5).await;
     let start = Instant::now();
     store.close().await;
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < whole / 2);
     assert!(asked.load(Ordering::Relaxed) < u64::from(count) / 2);
 
     let opening = Arc::new(disk.after_kill());
@@ -148,16 +150,18 @@ async fn a_rest_ends_when_there_is_something_to_do() {
             true
         }
     };
+    let start = Instant::now();
     store.store.clear_out(ClearingNo(1), Arc::new(slow));
     wait_for("the last question", || asked.load(Ordering::Relaxed) == 50).await;
     wait_for("the mark", || store.store.cleared() == ClearingNo(1)).await;
+    let rest = start.elapsed();
     let start = Instant::now();
     store
         .commit(set(&in_group("1", "1/x"), vec![2; 100]))
         .await
         .unwrap();
     store.compact().await.unwrap();
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < rest / 2);
     store.close().await;
 }
 

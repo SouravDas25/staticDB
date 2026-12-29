@@ -105,6 +105,8 @@ jobs:
       UV_PYTHON: ${{ matrix.python }}
     defaults:
       run:
+        # This replaces all of the defaults from above.
+        shell: bash
         working-directory: crates/staticdb-python
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
