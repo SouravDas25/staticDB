@@ -2386,11 +2386,16 @@ These need nothing above them:
 - **Structs.** All kinds of fields there and back, empty ones and ones over 256 KiB. Fields that are added, gone
   or have another type. Structs that do not fit their collection, or whose keys are empty. The saved bytes are
   compared with fixed ones. Wrong structs do not compile, and the message says why.
-- **Python.** Objects with all kinds of fields, wrong types, versions, streams, errors, many threads, and closing
-  while others save. The example in the README is run as it is. A real program is killed, or ends without
-  closing, while eight threads save. Then everything it had confirmed is there. All of it runs with
-  Python 3.10, 3.12 and 3.14. Twenty-five rules about the package and about closing were broken, one at a
-  time. The tests noticed twenty-four at once, and the last one after its test was made stricter.
+- **The same objects at once.** Many tasks in Rust and many threads in Python insert, update, replace and delete the same
+  few objects, alone and in transactions over two collections. All that was confirmed is there exactly once in the end:
+  numbers add up, and each object was inserted as often as it was deleted, or once more.
+- **Python.** Objects with all kinds of fields, all types of keys, wrong types and names, versions, lists, transactions,
+  streams, errors, and closing while others save. The example in the README is run as it is. A real program is
+  killed, or ends without closing, while eight threads save. Then everything it had confirmed is there. All of
+  it runs with Python 3.10 and 3.14. Twenty-five rules about the package and about closing were broken, one at a
+  time. The tests noticed twenty-four at once, and the last one after its test was made stricter. Of thirty-five
+  rules about the functions of today, in the store, in Rust and in Python, the tests noticed all at once. Two of
+  the breaks made a test run for ever, and one of these tests ends by itself now.
 - **Command line.** The real program is run with commands, with a file of commands, and with wrong words, objects and
   files. What it saves is read by a program with a struct, and the other way round. By hand, it was used in a
   real terminal and in PowerShell.
