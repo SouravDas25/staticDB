@@ -477,6 +477,39 @@ async fn a_collection_that_was_not_finished_can_be_deleted() {
     }
 }
 
+/// A commit gets to its disk before the disk is told that the collection is not needed any more, or not
+/// at all. What comes later would stay in memory for long, because the disk does not look for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_commit_comes_too_late() {
+    let database = Arc::new(open(&new_disks(1), Options::default()).await.unwrap());
+    let mut seen = [0; 2];
+    for round in 0..80 {
+        let made = database.create_collection("one", Keys::Plain).await;
+        let changes = set(&made.unwrap(), "key", *b"value");
+        let other = Arc::clone(&database);
+        let commit = tokio::spawn(async move {
+            // Deleting takes about as long as the longest of these.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(round * 5) {
+                std::hint::spin_loop();
+            }
+            other.commit(changes).await
+        });
+        assert!(database.delete_collection("one").await.unwrap());
+        let result = commit.await.unwrap();
+        seen[usize::from(result.is_ok())] += 1;
+        if result.is_err() {
+            assert_deleted(result);
+        }
+        let start = Instant::now();
+        while !everything(&database.shared(1)).is_empty() {
+            assert!(start.elapsed() < LIMIT, "it came too late in round {round}");
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+    println!("refused and saved: {seen:?}");
+}
+
 /// Many tasks commit to a few collections, and others delete these all the time. Every commit also
 /// changes something in a collection that stays, so it is easy to see whether it was saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -587,7 +620,7 @@ async fn commits_and_deletes_at_the_same_time() {
     let count = saved.len();
     println!("saved {count}, refused {refused}, deleted {deleted}");
     assert!(count > 100 && refused > 0 && deleted > 1);
-    // No commit came to a disk after it was told that the collection is not needed.
+    // The others have nothing of what was deleted.
     database.compact().await.unwrap();
     let there = database.collections();
     let numbers: Vec<_> = there.iter().map(|one| one.entry().number).collect();
