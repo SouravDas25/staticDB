@@ -32,7 +32,8 @@ insert photos user = user1, name = beach.jpg from C:/beach.jpg     copies a file
 get photos where user = user1, name = beach.jpg to C:/copy.jpg     copies it out
 begin, commit, rollback                                            many changes, all or nothing
 drop orders forever                                                deletes a collection
-show collections, show status, compact, help, quit
+compact                                                            frees old space right away
+show collections, show status, help, quit
 
 Text with spaces, commas or = needs quotes: name = "Anna B"
 What is in quotes is always text: zip = "01234"
