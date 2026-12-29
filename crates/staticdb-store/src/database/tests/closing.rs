@@ -57,7 +57,7 @@ async fn every_commit_is_saved_or_refused() {
                     if (number + task) % 5 == 0 {
                         bytes.resize(BIG, 7);
                     }
-                    let mut changes = set(&plain, &key, bytes);
+                    let mut changes = Changes::new();
                     if number % 3 == 1 {
                         match plain.get_with_version(&key).await {
                             Ok(found) => {
@@ -70,6 +70,7 @@ async fn every_commit_is_saved_or_refused() {
                             }
                         }
                     }
+                    changes.set(&plain, &key, bytes).unwrap();
                     let result = plain.commit(changes).await;
                     if result.is_err() {
                         assert_unavailable(result);

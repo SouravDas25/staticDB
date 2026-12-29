@@ -342,6 +342,10 @@ impl World {
             return self.delete_one(collection, &first).await;
         }
         let mut changes = Changes::new();
+        let check = match self.random.chance(40) {
+            true => self.check(&all, &first, &mut changes).await,
+            false => None,
+        };
         let mut changed = Changed::new();
         let mut copied = BTreeSet::new();
         for _ in 0..=self.random.below(6) {
@@ -396,10 +400,6 @@ impl World {
         if changed.is_empty() {
             return;
         }
-        let check = match self.random.chance(40) {
-            true => self.check(&all, &first, &mut changes).await,
-            false => None,
-        };
         let holds = check.as_ref().is_none_or(|(_, holds)| *holds);
         let mut unclear = all.iter().filter(|one| one.entry().is_closing);
         let is_unclear = unclear.any(|one| {
