@@ -181,8 +181,10 @@ sys.stdin.read()
 
 def test_nothing_is_lost_when_a_program_ends(tmp_path: Path) -> None:
     """It is killed, or it ends without closing the database, while its threads save."""
-    command = [sys.executable, "-c", PROGRAM, str(tmp_path / "db")]
-    environment = {**os.environ, "PYTHONPATH": str(Path(__file__).parent)}
+    # On Windows, `sys.executable` can be a program that only starts the real one. Killing it would end that one
+    # a moment later.
+    command = [sys._base_executable, "-c", PROGRAM, str(tmp_path / "db")]
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent), *sys.path])}
     saved: dict[str, int] = {}
     for round in range(8):
         pipe = subprocess.PIPE

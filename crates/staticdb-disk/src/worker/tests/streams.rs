@@ -6,6 +6,7 @@ use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 use super::*;
+use staticdb_files::fake::Work;
 
 /// How much is read or written at once.
 pub(super) const PART: usize = SMALL.most_small;
@@ -587,10 +588,16 @@ async fn closing_waits_for_nobody() {
     client.write_all(&bytes[..2 * PART]).await.unwrap();
     // A commit that is in the queue is still saved.
     let place = store.place().await.unwrap();
+    let gate = disk.hold_only(&[Work::Flush]);
     let result = store.send(set("key", vec![7; 100]), Looked::default(), place);
     store.close();
-    // One stops waiting at once, and two wait at the same time.
-    let _ = tokio::time::timeout(Duration::ZERO, store.closed()).await;
+    // Some stop waiting before it is done, and then two wait at the same time.
+    for _ in 0..2 {
+        let short = Duration::from_millis(50);
+        let closed = tokio::time::timeout(short, store.closed()).await;
+        assert!(closed.is_err());
+    }
+    drop(gate);
     let both = async { tokio::join!(store.closed(), store.closed()) };
     let limit = Duration::from_secs(10);
     tokio::time::timeout(limit, both).await.unwrap();

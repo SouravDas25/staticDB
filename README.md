@@ -107,8 +107,9 @@ with staticdb.open("my-data") as db:
         start = photo.read(1000)
 ```
 
-`help(staticdb)` says more. Several threads can use everything at once. To test the package, run
-`uv run pytest` in `crates/staticdb-python`.
+For several SSDs, give one folder on each: `staticdb.open("D:/data", "E:/data")`. Several threads can use
+everything at once, and `help(staticdb)` says more. To test the package, run `uv run pytest` in
+`crates/staticdb-python`.
 
 ## Folders
 
