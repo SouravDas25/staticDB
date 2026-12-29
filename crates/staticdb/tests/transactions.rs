@@ -306,7 +306,7 @@ async fn two_folders(name: &str) -> (Arc<Database>, [String; 2]) {
         users[usize::from(!is_first)].get_or_insert(user);
         if let [Some(first), Some(second)] = &users {
             let users = [first.clone(), second.clone()];
-            assert!(database.drop("probes").await.unwrap());
+            assert!(database.drop_collection("probes").await.unwrap());
             return (Arc::new(database), users);
         }
     }

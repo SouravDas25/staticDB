@@ -481,8 +481,8 @@ async fn the_struct_says_which_keys_there_are() {
     let mut all = orders.list("user1").unwrap();
     let mut all_photos = photos.list_all().unwrap();
     for name in ["orders", "photos"] {
-        assert!(database.drop(name).await.unwrap());
-        assert!(!database.drop(name).await.unwrap());
+        assert!(database.drop_collection(name).await.unwrap());
+        assert!(!database.drop_collection(name).await.unwrap());
     }
     assert!(database.names().is_empty());
     assert!(is_invalid(&all.next().await));
@@ -497,7 +497,7 @@ async fn the_struct_says_which_keys_there_are() {
     assert_eq!(counters.get("user1").await.unwrap(), None);
     assert_eq!(counters.list_all().unwrap().next().await.unwrap(), None);
     assert!(is_invalid(&orders.get(("user1", 17)).await));
-    database.drop("orders").await.unwrap();
+    database.drop_collection("orders").await.unwrap();
     let orders = database.collection::<Order>("orders").await.unwrap();
     let photos = database.files("photos", ("user", "name")).await.unwrap();
     orders.insert(&one).await.unwrap();
@@ -510,7 +510,7 @@ async fn the_struct_says_which_keys_there_are() {
     for result in [
         database.collection::<Order>("orders").await.map(drop),
         database.files("photos", ("user", "name")).await.map(drop),
-        database.drop("orders").await.map(drop),
+        database.drop_collection("orders").await.map(drop),
     ] {
         assert!(result.is_err_and(|error| is_closed(&error)));
     }

@@ -103,9 +103,6 @@ impl Database {
     /// Deletes the collection with this name and all that is in it, whether it has structs or files.
     /// Gives `false` if there is none.
     ///
-    /// If the database is in an [`Arc`](std::sync::Arc), this has to be written as
-    /// `Database::drop(&database, "orders")`, because the `Arc` has a `drop` of its own.
-    ///
     /// Once this returns `Ok`, it is gone for ever, however much was in it. The space is freed in the
     /// background. A new collection with the same name is empty. Whoever still has the deleted one gets
     /// [`Error::Invalid`], and so do commits that have not begun yet. Those that have are finished. If
@@ -120,7 +117,7 @@ impl Database {
     /// * [`Error::Missing`]: this is not possible while a store is missing.
     /// * [`Error::Unavailable`]: nothing has changed. A flush has failed before, so the database
     ///   has to be opened again.
-    pub async fn drop(&self, name: &str) -> Result<bool, Error> {
+    pub async fn drop_collection(&self, name: &str) -> Result<bool, Error> {
         self.0.delete_collection(name).await
     }
 

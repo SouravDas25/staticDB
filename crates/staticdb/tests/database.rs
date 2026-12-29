@@ -87,8 +87,8 @@ async fn a_dropped_collection_stays_away() {
         put(&files, &name, &vec![1; 300_000]).await;
         put(&notes, &name, b"note").await;
     }
-    assert!(database.drop("files").await.unwrap());
-    assert!(!database.drop("files").await.unwrap());
+    assert!(database.drop_collection("files").await.unwrap());
+    assert!(!database.drop_collection("files").await.unwrap());
     assert!(is_invalid(&files.get("name1").await));
     database.close().await;
 

@@ -736,7 +736,7 @@ A review on 2026-12-27 left these to be decided:
 ## Planned: simpler commands and API
 
 Decided on 2026-12-29. The [disk and the store](#who-does-what) can do their part by now: names and types of keys, numbers, and
-[lists](#listing). The functions for Rust are built too, but not the commands. The first command line and API worked, but were
+[lists](#listing). The functions for Rust and Python are built too, but not the commands. The first command line and API worked, but were
 confusing: keys had to be written twice, nobody could see which value was what, and nothing could be listed. Until the rest is
 built, the sections [Structs](#structs), [Python package](#python-package), [Library API](#library-api) and [Command line](#command-line) describe what
 there is.
@@ -894,6 +894,8 @@ t.insert(&orders, &order)?;
 t.delete(&orders, ("user1", 16))?;
 t.insert_file(&photos, ("user1", "cat.jpg"), file, size).await?;
 t.commit().await?;
+
+db.drop_collection("orders").await?;                         // only `drop` has another meaning in Rust
 ```
 
 Rust has no arguments with names. So the struct marks its keys, the partition key comes first, and the compiler checks their
@@ -1010,15 +1012,14 @@ before keys had types.
 |---|---|
 | `staticdb-disk` | `list`. Done |
 | `staticdb-store` | Collections with the names and types of their keys, numbers in keys, lists over all disks. Done |
-| `staticdb`, `staticdb-derive` | The new functions, and `#[id]` |
-| `staticdb-python` | Arguments with names, normal classes |
+| `staticdb`, `staticdb-derive` | The new functions, and `#[id]`. Done |
+| `staticdb-python` | Arguments with names, normal classes. Done |
 | `staticdb-cli` | Reads the sentences, shows tables |
 
 **The files.** Only the list of collections in [`STORE`](#store-file) changes. For each collection, it has the number, whether it holds
 objects or files, whether it is being deleted, and for its one or two keys the name and the type: text, number or bytes. Files have
-format version 10, and databases made before cannot be opened. Until step 14, `staticdb` and the Python package call all keys
-`partition_key` and `key`, with the type bytes, and say that every collection holds objects. They let programs open structs
-as files and the other way round, so the store must not tell them apart yet.
+format version 10, and databases made before cannot be opened. Rust and Python can open the same collections. Only what the command
+line creates still has the keys `partition_key` and `key`, until step 15.
 
 **The HTTP server** can use the same names later: `GET /orders?user=user1&order_id=17`.
 
@@ -1029,7 +1030,7 @@ From the bottom up, each with its own tests and pull request:
 12. **Listing in a disk.** Done. A list agrees with a simple model, while others save, tables are merged and the disk fails.
 13. **The store.** Done. Names and types of keys, numbers, and lists over all disks. Files have format version 10. The tests with
     random databases use collections of all kinds, and compare their lists with a simple model.
-14. **Rust and Python.** The new functions. Done when many threads insert and update the same objects, and no change gets lost.
+14. **Rust and Python.** Done. The new functions. Many threads insert, update and delete the same objects, and no change gets lost.
 15. **The command line.** The sentences and tables, and the new README. Done when every sentence in this section is a test, the ones
     that are refused included.
 
@@ -1798,7 +1799,7 @@ t.commit().await?;                                     // `Changed` or `Exists` 
 | `open(folder)`, `open_with(folders, options)` | Opens the database, creating it if needed. Each folder has a size limit |
 | `collection`, `files`, `transaction` | See above |
 | `names()` | The names of all collections |
-| `drop(name)` | Deletes a collection with everything in it, and gives whether there was one |
+| `drop_collection(name)` | Deletes a collection with everything in it, and gives whether there was one |
 | `compact()` | Forces a full compaction, and waits for it |
 | `stores()` | Each store's limit, used and free space, and state |
 | `set_limit(store, size)` | Changes a store's size limit |
@@ -1898,15 +1899,15 @@ A Rust workspace under `crates/`:
 | `staticdb-files` | Everything that touches files: the disk, the page file with its places, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
 | `staticdb-disk` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores, collections and partition keys | Step 6 |
 | `staticdb-store` | The whole database: collections and addresses, and which store has what | What is inside a store | Step 6 |
-| `staticdb` | The API for programs: turns structs into bytes and back. Later listing | Where data is | Step 1 |
+| `staticdb` | The API for programs: turns structs into bytes and back | Where data is | Step 1 |
 | `staticdb-derive` | The macro that says by which fields a struct is found | Everything else | Step 6 |
 | `staticdb-cli` | The program for the command line, see [Command line](#command-line) | Where data is | Step 1 |
 | `staticdb-server` | HTTP server, later replication and cluster | | Step 9 |
 | `staticdb-python` | The Python package, using PyO3. Turns the objects of dataclasses into bytes and back | Where data is | Step 6 |
 
 ```
-staticdb, staticdb-python ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-bitmap
-                                    └── opens the disks, and has the list of collections
+staticdb, staticdb-python, staticdb-cli ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-bitmap
+                                                  └── opens the disks, and has the list of collections
 
 All but staticdb-bitmap also use staticdb-types.
 ```
@@ -1940,9 +1941,9 @@ Roughly from the top layer down:
 
 | Crate | Module | Job |
 |---|---|---|
-| `staticdb` | `database`, `collection`, `files`, `changes` | What programs use |
+| `staticdb` | `database`, `collection`, `files`, `transaction` | What programs use |
 | | `record` | Structs and their bytes |
-| | `keys` | Keys and addresses as programs write them, until step 14 |
+| | `key` | Which types a partition key or an ID can have |
 | `staticdb-store` | `database`, `collection`, `changes` | The same for bytes |
 | | `address` | Where an object is, and the key that the disk gets for it |
 | | `listing` | Lists over all disks |
@@ -2119,6 +2120,8 @@ There is one error type. The server turns it into HTTP codes:
 | `ResultUnknown` | 500 | The change may or may not have been saved, or the collection created |
 | `NotSaved` | 503 | Writing failed and nothing changed. It is safe to try again |
 | `Changed` | 412 | The commit is based on an older version of an object. Nothing changed |
+| `Exists` | 409 | There is an object with these keys already, so it cannot be inserted. Nothing changed |
+| `NotFound` | 404 | There is no object with these keys, so it cannot be updated |
 | `Struct` | 422 | A struct and its bytes do not fit together. The disk is not damaged |
 | `Unavailable` | 503 | The SSD is missing, its store has stopped accepting writes, or the database is closed |
 | `StoreFull` | 507 | The store is full. From step 6 on, the error names it |

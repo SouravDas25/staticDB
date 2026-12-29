@@ -60,12 +60,12 @@ use staticdb_store::{Address, Changes, Error, Version};
 ///
 /// Cloning it is cheap, and it can be kept for as long as the program likes. It does not keep the
 /// database open. After [`Database::close`], everything gives [`Error::Unavailable`]. Once the
-/// collection is [dropped][`Database::drop`], everything gives [`Error::Invalid`], also if there is a new one
+/// collection is [dropped][`Database::drop_collection`], everything gives [`Error::Invalid`], also if there is a new one
 /// with the same name.
 ///
 /// [`Database::collection`]: crate::Database::collection
 /// [`Database::close`]: crate::Database::close
-/// [`Database::drop`]: crate::Database::drop
+/// [`Database::drop_collection`]: crate::Database::drop_collection
 pub struct Collection<T> {
     pub(crate) store: staticdb_store::Collection,
     record: PhantomData<fn() -> T>,
