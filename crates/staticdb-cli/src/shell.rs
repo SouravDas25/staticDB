@@ -43,7 +43,7 @@ staticdb my-data new                                               makes a datab
 staticdb my-data                                                   asks for sentences
 staticdb my-data "get users where name = 'Anna B'"                 does what it says
 staticdb my-data --json "get orders"                               shows each object as JSON
-For several SSDs, always name a folder on each: staticdb D:/data E:/data new"#;
+For several SSDs, always name a folder on each, or a config file: staticdb shop.toml new"#;
 
 /// How many rows a table has.
 const PAGE: u64 = 100;
@@ -524,7 +524,7 @@ impl Shell<'_> {
             let size = |bytes: u64| -> Value {
                 match self.is_json {
                     true => bytes.into(),
-                    false => format!("{:.1} GiB", bytes as f64 / f64::from(1 << 30)).into(),
+                    false => format!("{:.1} GB", bytes as f64 / f64::from(1 << 30)).into(),
                 }
             };
             let row = vec![

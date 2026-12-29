@@ -149,6 +149,48 @@ fn a_database_is_only_made_if_somebody_says_so() {
 }
 
 #[test]
+fn a_config_file_has_the_folders_and_their_limits() {
+    let folder = folder("config");
+    let config = "folders = [\n{ path = \"one\", limit = \"5 GB\" },\n{ path = \"two\", limit = \"6 GB\" },\n]";
+    fs::write(folder.join("shop.toml"), config).unwrap();
+    let run = |sentence| start(&folder, &["shop.toml", sentence], b"");
+    let said = run("show status").problem.unwrap();
+    let expected = "There is no database in one. To make it: staticdb shop.toml new";
+    assert_eq!(said, expected);
+    assert_eq!(run("new").answers, "made a new database\n");
+    let said = run("new").problem.unwrap();
+    assert_eq!(said, "There is a database in one already.");
+    let status = run("show status").answers;
+    let limits = status
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().nth(3).unwrap());
+    assert_eq!(limits.collect::<Vec<_>>(), ["5.0", "6.0"]);
+
+    let said = start(&folder, &["shop.toml", "three", "new"], b"");
+    assert!(
+        said.problem
+            .unwrap()
+            .starts_with("a config file is opened alone")
+    );
+    let said = start(&folder, &["shpo.toml", "new"], b"").problem.unwrap();
+    assert!(said.starts_with("shpo.toml could not be read: "), "{said}");
+    fs::write(folder.join("shop.toml"), config.replace("6 GB", "6")).unwrap();
+    let said = run("show status").problem.unwrap();
+    assert!(said.starts_with("shop.toml, line 3: "), "{said}");
+    // Nothing else was made.
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+
+    let one = "folders = [{ path = \"one\" }]";
+    fs::write(folder.join("shop.toml"), one).unwrap();
+    assert_eq!(run("show status").problem.unwrap(), "store 2 is missing");
+    let one = format!("without_missing = true\n{one}");
+    fs::write(folder.join("shop.toml"), one).unwrap();
+    // The names of the columns, and the store that is left.
+    assert_eq!(run("show status").answers.lines().count(), 2);
+}
+
+#[test]
 fn sentences_come_from_the_command_line_or_from_a_file() {
     let folder = new("sentences");
     // PowerShell writes a mark at the beginning, and Windows ends lines in its own way.
@@ -571,9 +613,9 @@ fn programs_and_sentences_use_the_same_objects() {
         .collect();
     assert_eq!(lines[0], ["store", "used", "limit", "free", "state"]);
     for (at, line) in lines[1..].iter().enumerate() {
-        assert_eq!(line[..3], [&*(at + 1).to_string(), "0.0", "GiB"]);
+        assert_eq!(line[..3], [&*(at + 1).to_string(), "0.0", "GB"]);
         assert!(
-            line[4] == "GiB" && line[6] == "GiB" && line.len() >= 8,
+            line[4] == "GB" && line[6] == "GB" && line.len() >= 8,
             "{line:?}"
         );
     }
