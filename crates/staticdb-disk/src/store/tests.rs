@@ -1383,6 +1383,7 @@ fn check_whole_commits(settings: Settings) {
                         assert_eq!(u64::from(first) + 1, limit.0);
                         assert!(keys.iter().all(|key| read(key) == first));
                         checked.fetch_add(1, Ordering::Relaxed);
+                        step_aside();
                     }
                 })
             })
@@ -1471,7 +1472,12 @@ fn check_layers_and_commits(settings: Settings) {
             let (shared, done) = (&shared, &done);
             scope.spawn(move || {
                 let mut file = shared.open_file().unwrap();
+                let mut turn = 0;
                 while !done.load(Ordering::Relaxed) {
+                    turn += 1;
+                    if turn % 16 == 0 {
+                        step_aside();
+                    }
                     let view = shared.view();
                     let limit = view.limit;
                     let mut read = |key: &str| {
