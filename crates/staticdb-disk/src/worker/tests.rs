@@ -166,13 +166,9 @@ impl Store {
     }
 
     async fn close_with_streams(self) -> Arc<BufferPool> {
-        let closed = self.store.close();
-        let buffers = Arc::clone(&self.buffers);
-        drop(self);
-        if let Some(closed) = closed {
-            let _ = closed.await;
-        }
-        buffers
+        self.store.close();
+        self.store.closed().await;
+        self.buffers
     }
 }
 

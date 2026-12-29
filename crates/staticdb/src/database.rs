@@ -200,12 +200,13 @@ impl Database {
 
     /// Saves the commits that are waiting and unlocks the folders. A [`Collection`] or [`Files`] that
     /// somebody still has does not keep them locked. It gives [`Error::Unavailable`] from now on, and
-    /// so do reads and uploads that have begun, if they still need the disk.
+    /// so do reads and uploads that have begun, if they still need the disk. The database itself can only
+    /// tell what is in memory from then on. Its memory is free once it is dropped as well.
     ///
     /// Dropping the database does the same in the background, but then reads and uploads that have
     /// begun keep the folders locked until they end. No confirmed commit is lost either way, but
     /// only after `close` is it certain that the folders can be opened again.
-    pub async fn close(self) {
+    pub async fn close(&self) {
         self.0.close().await;
     }
 }

@@ -448,7 +448,7 @@ async fn a_save_with_checks_fails_like_any_other() {
     store.close().await;
 
     let store = start(&FakeDisk::new(2), SMALL).await.unwrap();
-    let _closed = store.store.close();
+    store.store.close();
     // The writer takes a moment to end.
     while store.store.place().await.is_ok() {
         tokio::time::sleep(Duration::from_millis(1)).await;

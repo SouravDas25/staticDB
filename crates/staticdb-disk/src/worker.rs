@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncRead;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{self, Semaphore, mpsc, oneshot};
 
 use crate::buffers::{BufferPool, read_full};
 use crate::changes::{Changes, Upload, Uploaded};
@@ -112,7 +112,7 @@ pub struct Store {
     counters: Arc<Counters>,
     recovery: Recovery,
     /// Ends when all threads have finished and the folder is unlocked.
-    closed: Mutex<Option<oneshot::Receiver<()>>>,
+    closed: sync::Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 /// They keep the threads that use the page file running.
@@ -174,7 +174,7 @@ impl Store {
             shared,
             counters,
             recovery,
-            closed: Mutex::new(Some(closed)),
+            closed: sync::Mutex::new(Some(closed)),
         })
     }
 
@@ -542,12 +542,19 @@ impl Store {
     /// Lets the threads end, whoever still has this. All commits that are in the queue are saved
     /// before. Nobody may send another one after this. Reads and uploads that have begun give
     /// [`Error::Unavailable`] if they still need the disk.
-    ///
-    /// The first one who calls this gets a channel that ends once the folder is unlocked.
-    pub fn close(&self) -> Option<oneshot::Receiver<()>> {
+    pub fn close(&self) {
         self.jobs.close();
         drop(lock(&self.senders).take());
-        lock(&self.closed).take()
+    }
+
+    /// Waits until the folder is unlocked, after [`Store::close`]. Several callers can wait for it.
+    pub async fn closed(&self) {
+        let mut closed = self.closed.lock().await;
+        if let Some(end) = closed.as_mut() {
+            // It fails only if the thread panicked, and then it is gone as well.
+            let _ = end.await;
+            *closed = None;
+        }
     }
 }
 

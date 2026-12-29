@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::options::{Folder, Options, Settings};
-use crate::problems::no_answer;
 use tokio::sync::oneshot;
 
 use crate::changes::Changes;
@@ -170,7 +169,7 @@ impl Database {
         let results: Vec<_> = stores.map(|store| store.compact()).collect();
         let mut all = Ok(());
         for result in results {
-            all = all.and(result.await.map_err(|_| no_answer())?);
+            all = all.and(result.await.map_err(|_| Error::Unavailable)?);
         }
         all
     }
@@ -213,20 +212,20 @@ impl Database {
     /// Saves the commits that are waiting and unlocks the folders. A [`Collection`] that somebody
     /// still has does not keep them locked. It gives [`Error::Unavailable`] from now on, and so do
     /// reads and uploads that have begun, if they still need the disk. Commits that are not in the
-    /// queue yet give it too, and have changed nothing.
+    /// queue yet give it too, and have changed nothing. The database itself can only tell what is in
+    /// memory from then on. Its memory is free once it is dropped as well.
     ///
     /// Dropping the database does the same in the background, but then reads, uploads and commits
     /// that have begun keep the folders locked until they end. No confirmed commit is lost either
     /// way, but only after `close` is it certain that the folders can be opened again.
-    pub async fn close(self) {
-        self.router.finish_list().await;
-        self.router.end();
-        let stores = self.router.stores().iter();
-        let closed: Vec<_> = stores.filter_map(|store| store.close()).collect();
-        drop(self);
-        for closed in closed {
-            // It fails only if the thread panicked, and then it is gone as well.
-            let _ = closed.await;
+    pub async fn close(&self) {
+        self.router.finish().await;
+        // All of them end at the same time.
+        for store in self.router.stores() {
+            store.close();
+        }
+        for store in self.router.stores() {
+            store.closed().await;
         }
     }
 }

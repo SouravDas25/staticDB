@@ -6,6 +6,7 @@ use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 use super::*;
+use staticdb_files::fake::Work;
 
 /// How much is read or written at once.
 pub(super) const PART: usize = SMALL.most_small;
@@ -561,9 +562,8 @@ async fn a_value_can_be_uploaded_to_another_store() {
     assert!(first.get_with_version(b"key").await.unwrap().is_none());
     for store in stores {
         assert_eq!(store.shared().unknown_slots(), 0);
-        let closed = store.close().unwrap();
-        drop(store);
-        let _ = closed.await;
+        store.close();
+        store.closed().await;
     }
     let store = start(&disks[1].after_power_cut(1), SMALL).await.unwrap();
     assert!(store.get("key").await.unwrap().unwrap()[..] == bytes);
@@ -588,12 +588,22 @@ async fn closing_waits_for_nobody() {
     client.write_all(&bytes[..2 * PART]).await.unwrap();
     // A commit that is in the queue is still saved.
     let place = store.place().await.unwrap();
+    let gate = disk.hold_only(&[Work::Flush]);
     let result = store.send(set("key", vec![7; 100]), Looked::default(), place);
-    let closed = store.close().expect("nobody has closed it before");
+    store.close();
+    // Some stop waiting before it is done, and then two wait at the same time.
+    for _ in 0..2 {
+        let short = Duration::from_millis(50);
+        let closed = tokio::time::timeout(short, store.closed()).await;
+        assert!(closed.is_err());
+    }
+    drop(gate);
+    let both = async { tokio::join!(store.closed(), store.closed()) };
     let limit = Duration::from_secs(10);
-    tokio::time::timeout(limit, closed).await.unwrap().unwrap();
+    tokio::time::timeout(limit, both).await.unwrap();
     result.await.unwrap().unwrap();
-    assert!(store.close().is_none());
+    store.close();
+    store.closed().await;
 
     let steps = disk.steps();
     // The upload may have noticed it already.
