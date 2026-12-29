@@ -1,6 +1,7 @@
 //! Deleting collections: what is gone, what stays, and what happens if it fails.
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Waker};
 use std::time::Instant;
@@ -25,6 +26,19 @@ fn assert_deleted<T: std::fmt::Debug>(result: Result<T, Error>) {
         matches!(result, Err(Error::Invalid(problem)) if problem == expected),
         "{result:?}"
     );
+}
+
+/// Goes on with this until it waits for the disk.
+async fn go_on_until_held<T: std::fmt::Debug>(
+    mut work: Pin<&mut impl Future<Output = T>>,
+    disk: &FakeDisk,
+) {
+    let start = Instant::now();
+    while disk.waiting() == 0 {
+        assert!(start.elapsed() < LIMIT);
+        let result = timeout(Duration::from_millis(1), work.as_mut()).await;
+        assert!(result.is_err(), "{result:?}");
+    }
 }
 
 /// Whether a disk still has something of this collection anywhere.
@@ -202,9 +216,9 @@ async fn commits_wait_until_it_is_decided() {
         let mut both = set(&notes, (&user, "both"), *b"new");
         let result = both.set(&orders, (&user, "one"), *b"new", DataType::Block);
         result.unwrap();
+        go_on_until_held(delete.as_mut(), &disks[1]).await;
         let mut commit = pin!(database.commit(both));
         let short = Duration::from_millis(50);
-        assert!(timeout(short, delete.as_mut()).await.is_err());
         assert!(timeout(short, commit.as_mut()).await.is_err());
         assert_eq!(value(&orders, (&user, "one")).await.unwrap(), b"old");
         assert!(database.collection("orders").is_some());
@@ -249,8 +263,7 @@ async fn nobody_waits_for_a_commit_that_stands_still() {
     disks[0].plan(Fault::Fail(2));
     let gate = disks[0].hold_only(&[Work::Write]);
     let mut delete = pin!(database.delete_collection("orders"));
-    let short = Duration::from_millis(50);
-    assert!(timeout(short, delete.as_mut()).await.is_err());
+    go_on_until_held(delete.as_mut(), &disks[0]).await;
     drop(places);
     let mut second = pin!(database.commit(changes));
     assert!(second.as_mut().poll(&mut context).is_pending());
