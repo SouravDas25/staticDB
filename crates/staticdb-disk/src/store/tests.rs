@@ -1349,7 +1349,7 @@ fn check_whole_commits(settings: Settings) {
             changes.set(key, number.to_le_bytes()).unwrap();
         }
         while store.must_wait() {
-            std::thread::yield_now();
+            step_aside();
         }
         store.commit(&[changes]).unwrap();
     };
@@ -1383,6 +1383,7 @@ fn check_whole_commits(settings: Settings) {
                         assert_eq!(u64::from(first) + 1, limit.0);
                         assert!(keys.iter().all(|key| read(key) == first));
                         checked.fetch_add(1, Ordering::Relaxed);
+                        step_aside();
                     }
                 })
             })
@@ -1416,10 +1417,16 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
+/// Lets other threads go on. `yield_now` is not enough: on Windows Server, whoever has nothing to do can
+/// still keep a processor for a fifth of a second each time.
+pub fn step_aside() {
+    std::thread::sleep(std::time::Duration::from_micros(50));
+}
+
 fn save_tables_until(done: &AtomicBool, shared: &Shared) {
     while !done.load(Ordering::Relaxed) {
         shared.save_full_table().unwrap();
-        std::thread::yield_now();
+        step_aside();
     }
 }
 
@@ -1427,7 +1434,7 @@ fn merge_tables_until(done: &AtomicBool, shared: &Shared) {
     let mut files = [(); 3].map(|()| shared.open_file().unwrap());
     while !done.load(Ordering::Relaxed) {
         if shared.merge_tables(&mut files, None).unwrap() == Done::Nothing {
-            std::thread::yield_now();
+            step_aside();
         }
     }
 }
@@ -1465,7 +1472,12 @@ fn check_layers_and_commits(settings: Settings) {
             let (shared, done) = (&shared, &done);
             scope.spawn(move || {
                 let mut file = shared.open_file().unwrap();
+                let mut turn = 0;
                 while !done.load(Ordering::Relaxed) {
+                    turn += 1;
+                    if turn % 16 == 0 {
+                        step_aside();
+                    }
                     let view = shared.view();
                     let limit = view.limit;
                     let mut read = |key: &str| {
@@ -1485,7 +1497,7 @@ fn check_layers_and_commits(settings: Settings) {
         }
         for number in 2..=2000 {
             while store.must_wait() {
-                std::thread::yield_now();
+                step_aside();
             }
             commit(&mut store, number);
         }
