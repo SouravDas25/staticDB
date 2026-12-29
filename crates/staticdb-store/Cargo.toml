@@ -1,6 +1,6 @@
 [package]
 name = "staticdb-store"
-description = "Spreads a StaticDB database over several disks, and moves data between them"
+description = "Spreads a StaticDB database over several disks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,6 @@ workspace = true
 crc32fast.workspace = true
 staticdb-disk.workspace = true
 staticdb-files.workspace = true
-staticdb-joint.workspace = true
 staticdb-types.workspace = true
 tokio.workspace = true
 

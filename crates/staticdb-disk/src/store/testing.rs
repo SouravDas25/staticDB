@@ -9,19 +9,17 @@ use std::io;
 use std::sync::Arc;
 
 use crate::changes::Changes;
-use crate::clearing::Marks;
 use crate::compaction::Limits;
 use crate::levels::Part;
 use crate::space::Reserve;
 use crate::stored::Stored;
 use staticdb_files::testing::SLOT;
 use staticdb_files::{Disk, OwnerId, PageFile, Place};
-use staticdb_types::{Bound, CommitNo, Error, HashRange, Key, Object, Version};
+use staticdb_types::{CommitNo, Error, Key, Object, Version};
 
-use crate::table::{Cursor, Table};
+use crate::table::Cursor;
 use crate::wal::Recovery;
 use staticdb_files::{create_complete, random};
-use staticdb_joint::settle;
 
 /// More than any test writes.
 pub const NO_LIMIT: Option<u64> = Some(1 << 40);
@@ -101,17 +99,13 @@ impl Store {
                 .try_into()
                 .expect("it is only written here"),
             Err(_) => {
-                create(&*disk, 1, [HashRange::ALL].into_iter().collect())?;
+                create(&*disk, 1)?;
                 let secret = random(&*disk)?;
                 create_complete(&*disk, STORE, &secret).map_err(io::Error::from)?;
                 secret
             }
         };
-        let opening = change(Opening::read(disk, lock, 1, secret, settings, limit)?);
-        let outcomes = settle(&[opening.standing()]).expect("nobody else can know more");
-        let (store, recovery) = opening.finish(&outcomes)?;
-        store.start();
-        Ok((store, recovery))
+        change(Opening::read(disk, lock, 1, secret, settings, limit)?).finish()
     }
 
     /// Saves these commits together and gives the number of the first one.
@@ -130,12 +124,12 @@ impl Store {
         for mut result in results {
             result.try_recv().expect("nothing has to be waited for")?;
         }
-        Ok(CommitNo(self.last_commit.0 + 1 - count))
+        Ok(CommitNo(self.last_saved().0 + 1 - count))
     }
 }
 
 /// Every key and its object, read from everywhere. It also checks that everything is where
-/// it belongs. What is left of keys that were given away or that are not needed does not count.
+/// it belongs. What is not needed does not count.
 pub fn objects(store: &Store) -> Objects {
     let all = versioned_objects(store).into_iter();
     all.map(|(key, (object, _))| (key, object)).collect()
@@ -148,9 +142,6 @@ pub fn versioned_objects(store: &Store) -> Versioned {
     let mut file = shared.open_file().unwrap();
     let mut newest = Newest::new();
     let add = |newest: &mut Newest, key: Key, commit_no: CommitNo, stored: Option<Stored>| {
-        if !layers.territory.own.contains(shared.hasher.hash(&key)) {
-            return;
-        }
         if let Some((older, _)) = newest.insert(key, (commit_no, stored)) {
             assert!(older < commit_no, "an older change is above a newer one");
         }
@@ -171,7 +162,7 @@ pub fn versioned_objects(store: &Store) -> Versioned {
             }
         }
     }
-    for part in layers.tables.taken.iter().chain(&layers.tables.new) {
+    for part in &layers.tables.new {
         for (key, commit_no, stored) in scan(shared, part, &mut file) {
             add(&mut newest, key, commit_no, stored);
         }
@@ -190,13 +181,11 @@ pub fn versioned_objects(store: &Store) -> Versioned {
     let mut objects = Versioned::new();
     let clearing = shared.clearing();
     for (key, (commit_no, stored)) in newest {
-        if !layers.territory.own.contains(shared.hasher.hash(&key)) {
-            continue;
-        }
         if !clearing.is_needed(&key) {
             // Its large value is gone already, or it still knows it.
             if let Some(Stored::Large(pointer)) = &stored {
-                let value = shared.large_value(shared.hasher.id(&key), pointer.owner);
+                let values = shared.large.read().unwrap();
+                let value = values.get(shared.hasher.id(&key), pointer.owner);
                 large_values += usize::from(value.is_some());
             }
             continue;
@@ -230,14 +219,6 @@ fn check_cache(shared: &Shared, layers: &Layers, saved: &Newest) {
         result.unwrap();
     }
     for (key, commit_no, stored) in shared.cache.objects() {
-        let hash = shared.hasher.hash(&key);
-        if !layers.territory.own.contains(hash) {
-            // It must be gone before the range can come back.
-            let mut given = layers.territory.given.iter();
-            let is_listed = given.any(|(range, _)| range.contains(hash));
-            assert!(is_listed, "{} is still in the cache", key.escape_ascii());
-            continue;
-        }
         if !shared.clearing().is_needed(&key) {
             // Nobody asks for it, and it goes when there is no more room.
             continue;
@@ -249,8 +230,7 @@ fn check_cache(shared: &Shared, layers: &Layers, saved: &Newest) {
     }
 }
 
-/// Readers find the same as what is in the layers, whether it is in the cache or not. Nothing may
-/// wait to be shown to them.
+/// Readers find the same as what is in the layers, whether it is in the cache or not.
 pub fn check_readers(store: &Store, keys: impl IntoIterator<Item = Key>) {
     let shared = store.shared();
     let expected = versioned_objects(store);
@@ -262,11 +242,7 @@ pub fn check_readers(store: &Store, keys: impl IntoIterator<Item = Key>) {
                 Answer::Known(found) => found,
                 Answer::OnDisk(search) => shared.search(&search, &mut file).unwrap(),
             };
-            let Found::Here(value) = found else {
-                assert!(!expected.contains_key(&key));
-                continue;
-            };
-            let found = value.map(|(value, version)| (read(value, &mut file), version));
+            let found = found.map(|(value, version)| (read(value, &mut file), version));
             assert_eq!(found.as_ref(), expected.get(&key), "{}", key.escape_ascii());
         }
     }
@@ -312,9 +288,9 @@ pub fn scan(
     all
 }
 
-/// Everything that a store has anywhere: in all tables, in the memory tables, and in copies that nobody
-/// uses. Gives the keys of all objects and deletes, and the large value if it says that there is one.
-/// What is in a damaged table is left out.
+/// Everything that a store has anywhere: in all tables and in the memory tables. Gives the keys of all
+/// objects and deletes, and the large value if it says that there is one. What is in a damaged table
+/// is left out.
 pub fn everything(shared: &Shared) -> Vec<(Key, Option<OwnerId>)> {
     let layers = shared.now().0;
     let mut file = shared.open_file().unwrap();
@@ -323,10 +299,7 @@ pub fn everything(shared: &Shared) -> Vec<(Key, Option<OwnerId>)> {
         Some(Stored::Large(pointer)) => Some(pointer.owner),
         _ => None,
     };
-    let copies = lock(&shared.copies);
-    let copies = copies.values().flat_map(|copy| &copy.table);
-    let copies: Vec<_> = copies.map(whole).collect();
-    let parts = layers.tables.all().chain(&copies);
+    let parts = layers.tables.all();
     for part in parts.filter(|part| !part.table.is_damaged()) {
         let objects = scan(shared, part, &mut file).into_iter();
         found.extend(objects.map(|(key, _, stored)| (key, owner(stored.as_ref()))));
@@ -340,15 +313,6 @@ pub fn everything(shared: &Shared) -> Vec<(Key, Option<OwnerId>)> {
         result.unwrap();
     }
     found
-}
-
-fn whole(table: &Arc<Table>) -> Part {
-    Part {
-        table: Arc::clone(table),
-        start: Bound::START,
-        clean: CommitNo(0),
-        marks: Marks::default(),
-    }
 }
 
 /// Every slot is either free or belongs to exactly one table or large value.

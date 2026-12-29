@@ -3,10 +3,27 @@ A key-value store for any kind of data.
 
 **StaticDB is being rewritten in Rust.** The engine works: commits survive crashes, data can be
 larger than memory, large values are streamed in and out, space from replaced and deleted data is
-reused, and a size limit is never passed. A database can be spread over several SSDs. Commits are
-all or nothing on all of them, and data moves to where there is more room. That newest part still
-needs more testing. There is no shell or server yet.
+reused, and a size limit is never passed. Objects are in collections, which are like tables. A
+database can be spread over several SSDs. Which one has what is decided when the database is made, so
+none can be added later. There is no shell or server yet.
 See the [design and plan](./docs/rust-engine-design.md).
+
+```rust
+use staticdb::{Changes, DataType, Database, Keys};
+
+let db = Database::open("my-data").await?;
+let orders = db.create_collection("orders", Keys::WithPartition).await?;
+let photos = db.create_collection("photos", Keys::Plain).await?;
+
+// All changes of a commit have the same partition key, so they are on one SSD.
+let mut changes = Changes::new();
+changes.set(&orders, ("user1", "order-17"), *b"2 lamps", DataType::Block)?;
+changes.delete(&orders, ("user1", "order-16"))?;
+db.commit(changes).await?;
+
+let order = orders.get(("user1", "order-17")).await?;
+let photo = photos.get_stream("beach.jpg").await?;
+```
 
 - `crates/`: the new Rust workspace.
 - `legacy/`: the original C++ version, described below.

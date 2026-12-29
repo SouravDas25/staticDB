@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use staticdb_types::testing::Random;
@@ -62,7 +63,7 @@ struct State {
     capacity: usize,
     steps: u64,
     flushes: u64,
-    power_off: bool,
+    power_off: Arc<AtomicBool>,
     random: Random,
 }
 
@@ -169,7 +170,7 @@ impl FakeDisk {
             capacity: usize::MAX / 2,
             steps: 0,
             flushes: 0,
-            power_off: false,
+            power_off: Arc::default(),
             random: Random(seed),
         })
     }
@@ -249,14 +250,22 @@ impl FakeDisk {
     }
 
     pub fn power_is_off(&self) -> bool {
-        self.state().power_off
+        self.state().power_is_off()
+    }
+
+    /// From now on, the power goes off for all of these disks at once.
+    pub fn share_power(disks: &[Self]) {
+        let power_off = Arc::<AtomicBool>::default();
+        for disk in disks {
+            disk.state().power_off = Arc::clone(&power_off);
+        }
     }
 
     /// The disk as another program would find it after this one was killed. The
     /// operating system still has everything, but unflushed data is still at risk.
     pub fn after_kill(&self) -> Self {
         let state = self.state();
-        assert!(!state.power_off);
+        assert!(!state.power_is_off());
         Self::from_state(State {
             names: state.names.clone(),
             saved_names: state.saved_names.clone(),
@@ -269,7 +278,7 @@ impl FakeDisk {
             capacity: state.capacity,
             steps: 0,
             flushes: 0,
-            power_off: false,
+            power_off: Arc::default(),
             random: state.random.clone(),
         })
     }
@@ -312,7 +321,7 @@ impl FakeDisk {
             capacity: state.capacity,
             steps: 0,
             flushes: 0,
-            power_off: false,
+            power_off: Arc::default(),
             // Never the same numbers again, even if the seed is.
             random: Random(random.next() ^ state.random.clone().next()),
         })
@@ -344,6 +353,10 @@ impl FakeDisk {
 }
 
 impl State {
+    fn power_is_off(&self) -> bool {
+        self.power_off.load(Ordering::Relaxed)
+    }
+
     fn used(&self) -> usize {
         self.names
             .values()
@@ -361,13 +374,13 @@ impl State {
     }
 
     fn step(&mut self) -> Step {
-        if self.power_off {
+        if self.power_is_off() {
             return Step::Fail;
         }
         self.steps += 1;
         match self.fault {
             Fault::PowerCut(step) if step == self.steps => {
-                self.power_off = true;
+                self.power_off.store(true, Ordering::Relaxed);
                 Step::Interrupt
             }
             Fault::Fail(step) | Fault::Forget(step) if step == self.steps => Step::Fail,
@@ -574,7 +587,7 @@ impl DiskFile for FakeFile {
         let end = usize::try_from(position).unwrap() + bytes.len();
         state.check_room(self.file, end)?;
         let step = state.step();
-        if state.power_off && matches!(step, Step::Fail) {
+        if state.power_is_off() && matches!(step, Step::Fail) {
             return Err(io::Error::other("the test disk has no power"));
         }
         let count = match step {

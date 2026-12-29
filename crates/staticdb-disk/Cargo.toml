@@ -16,7 +16,6 @@ testing = ["staticdb-files/testing", "staticdb-types/testing"]
 
 [dependencies]
 staticdb-files.workspace = true
-staticdb-joint.workspace = true
 staticdb-types.workspace = true
 tokio.workspace = true
 

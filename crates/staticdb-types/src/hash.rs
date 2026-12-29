@@ -1,4 +1,5 @@
-//! The hash of a key. It decides which shard the key belongs to, and where it is sorted.
+//! What is hashed in a key. The hash decides which partition the key belongs to, and where it is
+//! sorted.
 
 use std::hash::Hasher;
 
@@ -8,7 +9,7 @@ use siphasher::sip128;
 use crate::bytes::{Input, Problem};
 use crate::object::Key;
 
-/// The hash of a key. Shards are ranges of these.
+/// The hash of a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KeyHash(pub u64);
 
@@ -17,7 +18,7 @@ pub struct KeyHash(pub u64);
 pub struct KeyId(pub u128);
 
 /// Hashes keys with the database's own secret, so that nobody can choose keys that
-/// all land on one shard.
+/// all land in one partition.
 #[derive(Debug, Clone)]
 pub struct KeyHasher {
     secret: [u8; 16],
@@ -30,6 +31,11 @@ impl KeyHasher {
 
     pub fn hash(&self, key: &[u8]) -> KeyHash {
         KeyHash(self.hash_bytes(hashed_part(key)))
+    }
+
+    /// The hash of every key that starts with this field, which is not empty.
+    pub fn hash_field(&self, field: &[u8]) -> KeyHash {
+        KeyHash(self.hash_bytes(field))
     }
 
     pub fn with_hashes<'a>(&self, key: &'a [u8]) -> HashedKey<'a> {
@@ -63,8 +69,8 @@ impl KeyHasher {
 #[derive(Debug, Clone, Copy)]
 pub struct HashedKey<'a> {
     pub key: &'a [u8],
-    /// Decides the shard and the place in the sort order. It is the same for all keys of
-    /// a group.
+    /// Decides the partition and the place in the sort order. It is the same for all keys of
+    /// a group, which are those with the same first field.
     pub hash: KeyHash,
     /// The hash of the whole key, for filters.
     pub whole: u64,
@@ -112,41 +118,103 @@ pub fn read_bound(input: &mut Input<'_>) -> Result<Bound, Problem> {
     })
 }
 
-/// The part of a key that decides its shard: the bytes in the first pair of braces,
-/// or the whole key if there is none or it is empty.
+/// Makes a key that starts with this field, which can have 1 to 65,535 bytes. Everything else comes
+/// after it. Only the field is hashed, so all keys that start with it are together.
+///
+/// In front is the length of the field, in 2 bytes. Nobody else has to know that: [`split_key`]
+/// takes the key apart again.
+pub fn key_with_field(field: &[u8], rest: &[&[u8]]) -> Key {
+    let length = u16::try_from(field.len()).expect("whoever makes a key checks its length");
+    let length = length.to_le_bytes();
+    let rest_length: usize = rest.iter().map(|part| part.len()).sum();
+    let mut key = Key::with_capacity(length.len() + field.len() + rest_length);
+    key.extend_from_slice(&length);
+    key.extend_from_slice(field);
+    for part in rest {
+        key.extend_from_slice(part);
+    }
+    key
+}
+
+/// The first field of a key and what comes after it. A key does not have to start with a field. If
+/// the length is 0 or does not fit, this gives `None`.
+pub fn split_key(key: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = key.split_first_chunk()?;
+    let parts = rest.split_at_checked(u16::from_le_bytes(*length).into())?;
+    (!parts.0.is_empty()).then_some(parts)
+}
+
+/// The part of a key that is hashed: its first field, or the whole key if it has none. There is an
+/// answer for any bytes, because keys also come from damaged files.
 fn hashed_part(key: &[u8]) -> &[u8] {
-    let find = |bytes: &[u8], brace| bytes.iter().position(|&byte| byte == brace);
-    let after = find(key, b'{').map(|open| &key[open + 1..]);
-    after
-        .and_then(|after| Some(&after[..find(after, b'}')?]))
-        .filter(|group| !group.is_empty())
-        .unwrap_or(key)
+    split_key(key).map_or(key, |(field, _)| field)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::all_kinds_of_keys;
+    use crate::object::MAX_KEY;
+    use crate::testing::{ODD_GROUP, all_kinds_of_keys, in_group, odd_key};
 
     #[test]
-    fn braces_pick_the_group() {
+    fn the_first_field_is_hashed() {
         for (key, part) in [
-            (&b"user1"[..], &b"user1"[..]),
-            (b"{user1}profile", b"user1"),
-            (b"a{user1}b{user2}", b"user1"),
-            (b"{}user1", b"{}user1"),
-            (b"{user1", b"{user1"),
-            (b"}{user1}", b"user1"),
-            (b"}user1{", b"}user1{"),
-            (b"{{user1}}", b"{user1"),
-            // They do not have to be text.
-            (b"\xFF{\0\xFF}\xC3", b"\0\xFF"),
-            (b"{\0}", b"\0"),
-            (b"\xFF{}\0", b"\xFF{}\0"),
-            (b"\xC3{\xFF", b"\xC3{\xFF"),
+            (&b"\x05\0user1profile"[..], &b"user1"[..]),
+            (b"\x05\0user1", b"user1"),
+            // The length does not fit, is 0, or is cut off.
+            (b"\x05\0user", b"\x05\0user"),
+            (b"\0\0user1", b"\0\0user1"),
+            (b"\x05\x01user1", b"\x05\x01user1"),
+            (b"user1", b"user1"),
+            (b"\x01\0", b"\x01\0"),
+            (b"\x01", b"\x01"),
             (b"", b""),
+            // The field does not have to be text.
+            (b"\x02\0\0\xFF\xC3", b"\0\xFF"),
+            (b"\x01\0\0", b"\0"),
         ] {
             assert_eq!(hashed_part(key), part, "{}", key.escape_ascii());
+        }
+    }
+
+    /// Any field can be followed by anything. It always comes back, and only the field is hashed.
+    #[test]
+    fn a_key_is_made_and_taken_apart() {
+        let hasher = KeyHasher::new([7; 16]);
+        let long = [MAX_KEY - 3, MAX_KEY - 2].map(|length| vec![0xFE; length]);
+        let fields = (0..300).map(odd_key).chain(long);
+        for field in fields.chain([ODD_GROUP.to_vec()]) {
+            for rest in [&b""[..], b"\0", b"a", b"\x01\0a"] {
+                let key = key_with_field(&field, &[rest]);
+                assert_eq!(key.len(), 2 + field.len() + rest.len());
+                assert_eq!(key.capacity(), key.len());
+                assert_eq!(split_key(&key), Some((&field[..], rest)));
+                assert_eq!(hasher.hash(&key), hasher.hash_field(&field));
+                let hashed = hasher.with_hashes(&key);
+                assert_eq!(hashed.hash, hasher.hash_field(&field));
+                assert_ne!(hashed.whole, hashed.hash.0);
+                assert_eq!(key_with_field(&field, &[&rest[..0], rest, b""]), key);
+            }
+        }
+    }
+
+    /// Damaged bytes can say anything. Cutting a key off anywhere gives an answer too.
+    #[test]
+    fn there_is_a_hash_for_any_bytes() {
+        let key = in_group(ODD_GROUP, b"abc");
+        for cut in 0..=key.len() {
+            let part = hashed_part(&key[..cut]);
+            let is_complete = cut >= 2 + ODD_GROUP.len();
+            assert_eq!(part, if is_complete { ODD_GROUP } else { &key[..cut] });
+        }
+        for length in 0..=u16::MAX {
+            let bytes = [&length.to_le_bytes()[..], &[7; 300]].concat();
+            let part = hashed_part(&bytes);
+            let expected = match length {
+                1..=300 => usize::from(length),
+                _ => bytes.len(),
+            };
+            assert_eq!(part.len(), expected);
         }
     }
 
@@ -211,9 +279,10 @@ mod tests {
         assert_eq!(hasher.hash(&input), KeyHash(0xa129_ca61_49be_45e5));
         assert_eq!(hasher.hash(b""), KeyHash(0x726f_db47_dd0e_0e31));
 
-        let key = hasher.with_hashes(b"{user1}a");
+        let keys = [b"a", b"b"].map(|rest| in_group("user1", rest));
+        let key = hasher.with_hashes(&keys[0]);
         assert_eq!(key.hash, hasher.hash(b"user1"));
-        assert_ne!(key.whole, hasher.with_hashes(b"{user1}b").whole);
+        assert_ne!(key.whole, hasher.with_hashes(&keys[1]).whole);
         let key = hasher.with_hashes(b"user1");
         assert_eq!(key.hash, KeyHash(key.whole));
 
@@ -223,7 +292,7 @@ mod tests {
             0x02, 0x93,
         ];
         assert_eq!(hasher.id(b"").0.to_le_bytes(), expected);
-        assert_ne!(hasher.id(b"{user1}a"), hasher.id(b"{user1}b"));
+        assert_ne!(hasher.id(&keys[0]), hasher.id(&keys[1]));
     }
 
     /// Keys that are not text are hashed as they are, so no two of them are ever mixed up.

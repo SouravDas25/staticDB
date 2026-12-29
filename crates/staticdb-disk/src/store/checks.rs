@@ -6,10 +6,10 @@
 //! 1. The caller looks up which versions there are, which may need the disk. It also notes the
 //!    last commit that counted for this.
 //! 2. When it is the commit's turn, the writer looks for a newer change to its keys: among the
-//!    commits before it that are not in a memory table yet, and in the memory tables. If there is
-//!    none, what was looked up is still true, as long as no commit from after the lookup is in a
-//!    sorted table by now. Otherwise nobody can tell, and the caller has to look again. That is
-//!    rare, because a whole memory table has to be saved in between.
+//!    commits before it in the same group, and in the memory tables. If there is none, what was
+//!    looked up is still true, as long as no commit from after the lookup is in a sorted table by
+//!    now. Otherwise nobody can tell, and the caller has to look again. That is rare, because a
+//!    whole memory table has to be saved in between.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,13 +18,11 @@ use tokio::sync::oneshot;
 
 use crate::changes::{Change, Changes};
 use staticdb_files::PageFile;
-use staticdb_joint::Verdict;
 use staticdb_types::{CommitNo, Error, Key, KeyHasher, Version, check_key};
 
 use super::commits::{Store, Ticket, Waiting};
 use super::layers::Layers;
-use super::planned::ELSEWHERE;
-use super::shared::{Answer, Found, Search, Shared};
+use super::shared::{Answer, Search, Shared};
 
 /// The most that the checks of one commit can take. That is enough for 17,000 keys of 20 bytes, and
 /// the writer needs a few milliseconds for them.
@@ -38,8 +36,7 @@ type Check = (Key, Option<Version>);
 /// Which versions of some objects a commit is based on. It is only saved if they are the current
 /// ones.
 ///
-/// They are not a part of [`Changes`], because programs make those, and cannot use checks yet. When
-/// a range moves to another store today, its objects get other versions there.
+/// They are not a part of [`Changes`], because programs make those, and cannot use checks yet.
 #[derive(Debug, Clone, Default)]
 pub struct Checks {
     all: Vec<Check>,
@@ -114,8 +111,7 @@ impl Shared {
         let mut searches = Vec::new();
         for (at, key) in checks.keys().enumerate() {
             found.push(match self.look(key, view.clone())? {
-                Answer::Known(Found::Here(found)) => found.map(|(_, version)| version),
-                Answer::Known(Found::Elsewhere) => return Err(ELSEWHERE),
+                Answer::Known(found) => found.map(|(_, version)| version),
                 Answer::OnDisk(search) => {
                     searches.push((at, search));
                     None
@@ -175,20 +171,14 @@ pub(super) enum Verified {
 
 /// What the writer knows about the keys that the commits of one group have checks for.
 pub(super) struct Newest {
-    /// The last change to each of these keys that is not in a memory table yet, if there is one.
-    waiting: HashMap<Key, Option<Last>>,
+    /// The last change to each of these keys in the group so far, if there is one.
+    group: HashMap<Key, Option<Last>>,
     layers: Arc<Layers>,
-    /// The last commit in the sorted tables of these layers.
-    last_sorted: CommitNo,
 }
 
-/// What the last change to a key leaves there.
+/// The version that a key has after the last change to it, or `None` if that was a delete.
 #[derive(Debug, Clone, Copy)]
-enum Last {
-    Version(Option<Version>),
-    /// It is a joint commit, and nobody knows yet whether it counts.
-    Undecided,
-}
+struct Last(Option<Version>);
 
 impl Newest {
     /// Gives `None` if no commit in this group has checks. Then there is nothing to know.
@@ -203,41 +193,22 @@ impl Newest {
         if count == 0 {
             return None;
         }
-        let mut waiting = HashMap::with_capacity(count);
-        waiting.extend(keys().flatten().map(|key| (key.into(), None)));
-        // Both have to be from the same moment. If a memory table left the layers in between, its
-        // commits would be in neither.
-        let (layers, borders) = store.shared.listed_now();
-        let mut newest = Self {
-            waiting,
-            layers,
-            last_sorted: borders.last_commit,
-        };
-        for pending in &store.pending {
-            if let Some(number) = pending.number {
-                newest.add(&pending.changes, &pending.ticket, number);
-            }
-        }
-        Some(newest)
+        let mut none_yet = HashMap::with_capacity(count);
+        none_yet.extend(keys().flatten().map(|key| (key.into(), None)));
+        Some(Self {
+            group: none_yet,
+            layers: store.shared.now().0,
+        })
     }
 
     /// Adds a commit that comes after all others so far.
-    pub(super) fn add(&mut self, changes: &Changes, ticket: &Ticket, number: CommitNo) {
-        let counts = match ticket {
-            Ticket::Own(_) | Ticket::Checked(_) | Ticket::Close(_) | Ticket::Open(_) => true,
-            Ticket::Part(part) => match part.verdict() {
-                Verdict::Counts => true,
-                Verdict::GivenUp => return,
-                Verdict::Open | Verdict::InDoubt => false,
-            },
-        };
+    pub(super) fn add(&mut self, changes: &Changes, number: CommitNo) {
         for (key, change) in changes.iter() {
-            if let Some(last) = self.waiting.get_mut(key) {
-                *last = Some(match change {
-                    _ if !counts => Last::Undecided,
-                    Change::Delete => Last::Version(None),
-                    Change::Set(_) | Change::SetLarge(..) => Last::Version(Some(Version(number))),
-                });
+            if let Some(last) = self.group.get_mut(key) {
+                *last = Some(Last(match change {
+                    Change::Delete => None,
+                    Change::Set(_) | Change::SetLarge(..) => Some(Version(number)),
+                }));
             }
         }
     }
@@ -246,12 +217,10 @@ impl Newest {
     pub(super) fn verify(&self, looked: &Looked, hasher: &KeyHasher) -> Verified {
         let mut result = Verified::Yes;
         for ((key, expected), found) in looked.checks.all.iter().zip(&looked.found) {
-            let last = self.waiting[key].or_else(|| self.in_memory(key, hasher));
+            let last = self.group[key].or_else(|| self.in_memory(key, hasher));
             let now = match last {
-                // If it counts, the check fails. If not, it does no harm to read the object again.
-                Some(Last::Undecided) => return Verified::No,
-                Some(Last::Version(version)) => version,
-                None if self.last_sorted <= looked.since => *found,
+                Some(Last(version)) => version,
+                None if self.layers.last_sorted <= looked.since => *found,
                 None => {
                     result = Verified::Unknown;
                     continue;
@@ -264,10 +233,10 @@ impl Newest {
         result
     }
 
-    /// The last change to this key in the memory tables, whether readers can see it or not.
+    /// The last change to this key in the memory tables.
     fn in_memory(&self, key: &[u8], hasher: &KeyHasher) -> Option<Last> {
         let last = CommitNo(u64::MAX);
         let stored = self.layers.in_memory(hasher.hash(key), key, last)?;
-        Some(Last::Version(stored.map(|(_, version)| version)))
+        Some(Last(stored.map(|(_, version)| version)))
     }
 }

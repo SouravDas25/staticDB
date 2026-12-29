@@ -1,9 +1,9 @@
 //! Leaves out the objects that the layer above no longer needs.
 //!
 //! The disk does not know why they are not needed. It only gets a function that says it for the
-//! bytes of a key, and a number that goes up each time that the answers change. Whoever merges,
-//! saves or copies objects asks the function and leaves out what is not needed. Tables that are not
-//! merged anyway are read once for each number.
+//! bytes of a key, and a number that goes up each time that the answers change. Whoever saves
+//! or merges objects asks the function and leaves out what is not needed. Tables that are not merged
+//! anyway are read once for each number.
 //!
 //! [`Marks`] say for each table what is certain about it. The rule for them is simple: a table is
 //! cleared up to a number only if the function of that number was asked for all of its keys.

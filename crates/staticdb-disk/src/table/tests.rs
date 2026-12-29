@@ -7,8 +7,8 @@ use crate::manifest::{Change, Manifest};
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::{self, SLOT, slots_for, slots_in_use};
 use staticdb_files::{Disk, PAGES, Pages, SaveError, WriteError};
-use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, joined, odd_key};
-use staticdb_types::{Key, KeyHash, KeyHasher, Ranges};
+use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, in_group, joined, odd_key};
+use staticdb_types::{Key, KeyHash, KeyHasher};
 
 const FIRST: CommitNo = CommitNo(1000);
 const NO_LIMIT: usize = usize::MAX;
@@ -83,8 +83,8 @@ fn random_objects(random: &mut Random, count: usize, sizes: Sizes) -> Objects {
         let (text, odd) = (number.to_string().into_bytes(), odd_key(number));
         let key = match random.below(5) {
             // Two large groups, in which all keys have the same hash.
-            0 => joined(&[b"{group}", &text, &b"k".repeat(key)]),
-            1 => joined(&[ODD_GROUP, &odd, &b"\xFE".repeat(key)]),
+            0 => in_group("group", joined(&[&text, &b"k".repeat(key)])),
+            1 => in_group(ODD_GROUP, joined(&[&odd, &b"\xFE".repeat(key)])),
             2 => joined(&[&odd, &b"\xFE".repeat(key)]),
             _ => joined(&[&text, &b"k".repeat(key)]),
         };
@@ -120,7 +120,7 @@ fn check_lookups(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
         let found = table.get(&hasher.with_hashes(key), &heads, &mut file);
         assert_eq!(found.unwrap().as_ref(), Some(expected));
         // Keys that are not there, close to one that is.
-        for missing in [joined(&[key, b"x"]), joined(&[b"{group}", key])] {
+        for missing in [joined(&[key, b"x"]), in_group("group", key)] {
             if !objects.contains_key(&(hasher.hash(&missing), missing.clone())) {
                 let key = hasher.with_hashes(&missing);
                 assert_eq!(table.get(&key, &heads, &mut file).unwrap(), None);
@@ -463,7 +463,7 @@ fn use_slots(seed: u64) -> [u64; 5] {
     let mut random = Random(seed);
     let mut disk = FakeDisk::new(seed);
     Pages::create(&disk, 1).unwrap();
-    Manifest::create(&disk, 1, Ranges::default()).unwrap();
+    Manifest::create(&disk, 1).unwrap();
     // The contents of every table that was ever made.
     let mut contents = HashMap::new();
     // The tables that have to be there, and those that may be there instead.

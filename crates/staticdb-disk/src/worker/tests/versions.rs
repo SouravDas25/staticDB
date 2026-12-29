@@ -12,11 +12,13 @@ use staticdb_types::Version;
 /// The object of this key and its version. A stream has to say the same.
 async fn read(store: &Store, key: &str) -> Option<(Vec<u8>, Version)> {
     let found = store.store.get_with_version(key.as_bytes()).await;
-    let found = here(found.unwrap()).map(|(object, version)| (object.bytes.to_vec(), version));
+    let found = found
+        .unwrap()
+        .map(|(object, version)| (object.bytes.to_vec(), version));
     let stream = store
         .store
         .get_stream_with_version(key.as_bytes(), &store.buffers);
-    let stream = match here(stream.await.unwrap()) {
+    let stream = match stream.await.unwrap() {
         Some((stream, version)) => Some((read_all(stream).await.unwrap(), version)),
         None => None,
     };
@@ -83,7 +85,7 @@ async fn a_stream_that_waited_gives_the_new_version() {
     assert!(waits.is_err(), "it has no buffers");
     store.commit(set("key", new.clone())).await.unwrap();
     drop(taken);
-    let (stream, version) = here(stream.await.unwrap()).unwrap();
+    let (stream, version) = stream.await.unwrap().unwrap();
     assert!(read_all(stream).await.unwrap() == new);
     assert_eq!(version, Version(CommitNo(2)));
     store.close().await;
@@ -105,7 +107,7 @@ async fn raise(store: &Store, pair: usize, random: &mut Random) -> (u64, Result<
         let mut versions = [None; 2];
         for ((key, number), version) in keys.iter().zip(&mut numbers).zip(&mut versions) {
             let found = match store.store.get_with_version(key.as_bytes()).await {
-                Ok(found) => here(found),
+                Ok(found) => found,
                 Err(error) => return (0, Err(error)),
             };
             if let Some((object, found)) = found {
@@ -324,7 +326,8 @@ async fn a_slow_lookup_is_done_again() {
         wait_for("the lookup", || disk.waiting() == 1).await;
         let key = if is_changed { "key" } else { "other" };
         store.commit(set(key, vec![2])).await.unwrap();
-        store.store.save_memory();
+        // This saves what is in memory. Nobody waits until it is merged.
+        drop(store.store.compact());
         wait_for("a second table", || store.shared.new_tables() == 1).await;
         drop(held);
         let result = save.await.unwrap();
@@ -363,7 +366,8 @@ fn saves_with_checks_share_one_flush() {
             reply,
         };
         let ticket = Ticket::Checked(Box::new(attempt));
-        jobs.push(Job::Commit(waiting(set(&key, vec![1; 100]), ticket), None));
+        let waiting = Waiting::new(set(&key, vec![1; 100]), ticket);
+        jobs.push(Job::Commit(waiting, a_place()));
         results.push(result);
     }
     drop(store);

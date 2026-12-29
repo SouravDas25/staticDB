@@ -168,7 +168,6 @@ impl Table {
             objects: self.objects,
             deletes: self.deletes,
             first_commit: self.first_commit,
-            clean: CommitNo(0),
             marks: Marks::default(),
             level,
             start,
@@ -186,6 +185,7 @@ impl Table {
         u32::try_from(blocks).expect("a place has fewer blocks")
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub const fn place(&self) -> &Place {
         &self.place
     }

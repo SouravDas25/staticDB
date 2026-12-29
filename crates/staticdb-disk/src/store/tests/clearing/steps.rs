@@ -10,7 +10,7 @@ use crate::levels::Part;
 use crate::store::layers::Layers;
 use staticdb_files::PAGES;
 use staticdb_files::testing::{SLOT, SLOT_DATA, position};
-use staticdb_types::{Bound, Partition};
+use staticdb_types::Bound;
 
 /// Larger than what sorted tables have.
 const BIG: usize = SMALL.most_small + 1000;
@@ -35,8 +35,8 @@ enum Work {
 }
 
 /// One of a few keys, all of which have the same length.
-fn key(collection: &str, number: usize) -> String {
-    format!("{{{number:03}}}{collection}")
+fn key(collection: &str, number: usize) -> Key {
+    in_group(format!("{number:03}"), collection)
 }
 
 /// A store, and what it has to have.
@@ -328,18 +328,18 @@ fn a_value_that_is_being_read_keeps_its_room() {
     });
     bench.put("red", 0..2, BIG);
     bench.save();
-    let name = Key::from(key("red", 1).as_bytes());
+    let name = key("red", 1);
     let found = bench.shared().get(&name).unwrap();
     let mut file = bench.shared().open_file().unwrap();
     let found = match found {
         Answer::Known(found) => found,
         Answer::OnDisk(search) => bench.shared().search(&search, &mut file).unwrap(),
     };
-    let Some(Value::Large(_, value)) = here(found) else {
+    let Some((Value::Large(_, value), _)) = found else {
         panic!("it is large");
     };
     // This read begins before and ends after it.
-    let Answer::OnDisk(slow) = bench.shared().get(key("red", 0).as_bytes()).unwrap() else {
+    let Answer::OnDisk(slow) = bench.shared().get(&key("red", 0)).unwrap() else {
         panic!("it was never read");
     };
     let in_use = slots_in_use(&bench.shared().pages);
@@ -350,10 +350,7 @@ fn a_value_that_is_being_read_keeps_its_room() {
     assert_eq!(slots_in_use(&bench.shared().pages), in_use - 1 + 5);
     assert_eq!(read_large(&value, &mut file), [1; BIG]);
     let found = bench.shared().search(&slow, &mut file).unwrap();
-    assert!(
-        here(found).is_none(),
-        "its value is gone, but that is no damage"
-    );
+    assert!(found.is_none(), "its value is gone, but that is no damage");
     drop((value, slow));
     check_slots(&bench.store);
 }
@@ -370,13 +367,14 @@ fn a_slow_read_finds_nothing_instead_of_damage() {
     bench.put("blue", 0..20, 500);
     bench.save();
     let name = key("red", 0);
-    let Answer::OnDisk(slow) = bench.shared().get(name.as_bytes()).unwrap() else {
+    let Answer::OnDisk(slow) = bench.shared().get(&name).unwrap() else {
         panic!("nothing is in the cache");
     };
     bench.clear("red");
     assert_eq!((bench.finish(), bench.shared().large_values()), (0, 0));
     let mut file = bench.shared().open_file().unwrap();
-    assert!(here(bench.shared().search(&slow, &mut file).unwrap()).is_none());
+    let found = bench.shared().search(&slow, &mut file).unwrap();
+    assert!(found.is_none());
     drop(slow);
     bench.check();
 }
@@ -694,7 +692,7 @@ fn a_panic_is_no_answer() {
         let function = gone.function();
         let bad = key("blue", 25);
         Arc::new(move |key| {
-            assert_ne!(key, bad.as_bytes(), "this is on purpose");
+            assert_ne!(key, bad, "this is on purpose");
             function(key)
         })
     };
@@ -721,13 +719,6 @@ fn a_panic_is_no_answer() {
     bench.put("blue", 20..30, 50);
     bench.save();
     assert_eq!(bench.marks(), [[0, 0]; 2]);
-    // Nobody copies something that is not certain.
-    let new = Bench::new(UNMERGED);
-    let transfer = Transfer::new(bench.store.shared(), new.store.shared()).unwrap();
-    let result = transfer.copy(HashRange::ALL);
-    assert!(matches!(result, Err(Error::Invalid(_))));
-    drop(result);
-    check_slots(&new.store);
 
     // With the next number, or after the next opening, it is tried again.
     for is_restart in [false, true] {
@@ -756,7 +747,7 @@ fn damage(disk: &FakeDisk, part: &Part) {
 fn a_damaged_table_stays() {
     let mut bench = Bench::new(LARGE);
     // In the order of their hashes, these are blue, red and blue again.
-    let hasher = bench.store.hasher().clone();
+    let hasher = bench.shared().hasher.clone();
     let mut numbers: Vec<_> = (0..300).collect();
     numbers.sort_by_key(|number| hasher.hash(format!("{number:03}").as_bytes()));
     for (at, number) in numbers.iter().enumerate() {
@@ -852,9 +843,12 @@ fn others_make_room_for_a_table() {
 /// It is the turn of a table for which there is no room. Merging goes on all the same, and makes some.
 #[test]
 fn a_table_without_room_does_not_stop_merging() {
+    // There is only one level.
     let mut bench = Bench::new(Settings {
         growth: SLOT,
         merging: Limits {
+            new_tables: 1,
+            smallest_level: 1 << 20,
             table: 8,
             ..SMALL.merging
         },
@@ -864,15 +858,16 @@ fn a_table_without_room_does_not_stop_merging() {
     bench.put("blue", 0..100, 1000);
     bench.save();
     merge_all(&bench.store, true);
-    // The last tables have nothing else than this, so they can go without reading them.
-    let given = HashRange {
-        first: KeyHash(u64::MAX / 4 * 3),
-        last: KeyHash(u64::MAX),
-    };
-    hand_over(&mut bench.store, Handover::Give(given)).unwrap();
-    let hasher = bench.store.hasher().clone();
-    let is_given = |key: &Key| given.contains(hasher.hash(key));
-    bench.expected.retain(|key, _| !is_given(key));
+    // Everything in the last tables is deleted. So nothing has to be written to merge that.
+    let mut changes = Changes::new();
+    let mut file = bench.shared().open_file().unwrap();
+    for part in bench.parts().iter().rev().take(3) {
+        for (key, ..) in scan(bench.shared(), part, &mut file) {
+            changes.delete(key).unwrap();
+        }
+    }
+    bench.expected = after(&bench.expected, std::slice::from_ref(&changes));
+    commit(&mut bench.store, &[changes]).unwrap();
     bench.save();
     let other = take_all_room(&bench);
     bench.clear("red");
@@ -889,8 +884,7 @@ fn a_table_without_room_does_not_stop_merging() {
     assert_eq!(bench.finish(), 1);
 }
 
-/// There is always something to merge. Reading tables, and writing those again that have something
-/// that was given away, still have their turn.
+/// There is always something to merge. Reading tables still has its turn.
 #[test]
 fn clearing_has_its_turn_while_others_merge() {
     let mut bench = Bench::new(LARGE);
@@ -898,35 +892,21 @@ fn clearing_has_its_turn_while_others_merge() {
     bench.put("blue", 100..200, 1000);
     bench.save();
     merge_all(&bench.store, true);
-    let given = Partition(100).range();
-    let given = HashRange {
-        first: given.first,
-        last: KeyHash(given.first.0 + (1 << 60)),
-    };
-    let store = &mut bench.store;
-    hand_over(store, Handover::Give(given)).unwrap();
     bench.clear("red");
     let mut rounds = 0;
     let is_done = |bench: &Bench| {
         let layers = bench.layers();
         let mut old = layers.tables.levels[0].iter();
-        let is_read = old.all(|part| part.marks.read == ClearingNo(1));
-        is_read && bench.shared().listed_now().1.territory.given.is_empty()
+        old.all(|part| part.marks.read == ClearingNo(1))
     };
     // Each time, there are enough new tables for the next step.
     while !is_done(&bench) {
         rounds += 1;
         assert!(rounds < 2000, "it never had its turn");
         while bench.layers().tables.new.len() < 3 {
-            let name = format!("{{{}}}new/{rounds}", rounds % 7);
-            let mut changes = Changes::new();
-            if !given.contains(bench.store.hasher().hash(name.as_bytes())) {
-                changes.set(name, vec![1; 10], DataType::Block).unwrap();
-            }
+            let name = in_group((rounds % 7).to_string(), format!("new/{rounds}"));
+            let mut changes = set(name, &[1; 10]);
             changes.delete("never there").unwrap();
-            if given.contains(bench.store.hasher().hash(b"never there")) {
-                changes = set("{1}x", b"x");
-            }
             commit(&mut bench.store, &[changes]).unwrap();
             bench.save();
         }

@@ -13,8 +13,6 @@ pub struct TableInfo {
     pub deletes: u32,
     /// The lowest commit number in the table.
     pub first_commit: CommitNo,
-    /// It has nothing from ranges that were given away with this commit or before.
-    pub clean: CommitNo,
     /// What is known about objects that are not needed.
     pub marks: Marks,
     /// 1 is the deepest level. 0 is for new tables, which are not in a level yet.
@@ -30,13 +28,12 @@ impl TableInfo {
     }
 }
 
-/// Everything about it, for the manifest or a handover.
+/// Everything about it, for the manifest.
 pub fn write_table(out: &mut Vec<u8>, table: &TableInfo) {
     for number in [table.objects, table.deletes] {
         out.extend_from_slice(&number.to_le_bytes());
     }
     out.extend_from_slice(&table.first_commit.0.to_le_bytes());
-    out.extend_from_slice(&table.clean.0.to_le_bytes());
     table.marks.write(out);
     out.extend_from_slice(&[table.level, 0]);
     write_bound(out, &table.start);
@@ -49,7 +46,6 @@ pub fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
     let objects = input.u32().ok_or(SHORT)?;
     let deletes = input.u32().ok_or(SHORT)?;
     let first_commit = CommitNo(input.u64().ok_or(SHORT)?);
-    let clean = CommitNo(input.u64().ok_or(SHORT)?);
     let marks = Marks::from_input(input)?;
     let [level, reserved] = input.array().ok_or(SHORT)?;
     let start = read_bound(input)?;
@@ -64,7 +60,6 @@ pub fn read_table(input: &mut Input<'_>) -> Result<TableInfo, Problem> {
         objects,
         deletes,
         first_commit,
-        clean,
         marks,
         level,
         start,

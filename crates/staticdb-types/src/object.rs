@@ -75,8 +75,7 @@ pub struct Object {
     pub bytes: Arc<[u8]>,
 }
 
-/// The number of a commit. The first one is 1, and each one is 1 higher. Only a store that takes
-/// over partitions can leave some out, so that it goes on above the store that had them before.
+/// The number of a commit. In each store, the first one is 1, and each one is 1 higher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitNo(pub u64);
 
@@ -84,11 +83,6 @@ pub struct CommitNo(pub u64);
 /// of them are not needed any more, and means the same on all disks. With 0, everything is needed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClearingNo(pub u64);
-
-impl ClearingNo {
-    /// For something without any objects.
-    pub const MAX: Self = Self(u64::MAX);
-}
 
 /// Which version of an object this is: the number of the commit that saved it last. So no two
 /// versions of the same key are ever equal.

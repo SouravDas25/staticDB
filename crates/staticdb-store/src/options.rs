@@ -1,9 +1,10 @@
 //! How a database is opened.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
-/// A folder for a part of the database. Several of them are only useful on different SSDs.
+use crate::placement::{ByRoom, Placement};
+
+/// A folder for a part of the database. Several of them are only useful on different volumes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Folder {
@@ -12,6 +13,9 @@ pub struct Folder {
     /// How many bytes the store in it may take, at least 4 GiB. It covers everything that the
     /// store writes. Without a limit, it is 80% of the disk. New values are refused some
     /// way before the limit is reached, usually at 90% of it.
+    ///
+    /// When the database is made, each folder gets a share of the data that fits its limit. That
+    /// share stays the same, also if the limit is another one later.
     pub limit: Option<u64>,
 }
 
@@ -61,7 +65,8 @@ pub struct Options {
     /// up to about 256 MiB more for each folder.
     pub cache_memory: usize,
     /// Open the database although some of its folders are missing. Everything that only they
-    /// could tell gives [`Error::Unavailable`](crate::Error::Unavailable).
+    /// could tell gives [`Error::Unavailable`](crate::Error::Unavailable). Until all of them are
+    /// back, no collection can be created.
     pub without_missing: bool,
 }
 
@@ -81,32 +86,12 @@ impl Default for Options {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Settings {
     pub disk: staticdb_disk::Settings,
-    pub moving: Pace,
+    pub placement: &'static dyn Placement,
 }
 
 impl Settings {
     pub const NORMAL: Self = Self {
         disk: staticdb_disk::Settings::NORMAL,
-        moving: Pace::NORMAL,
-    };
-}
-
-/// How data moves between stores.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Pace {
-    /// About how many bytes one step moves, without large values. Meanwhile, commits to these
-    /// keys wait.
-    pub step: u64,
-    /// One step takes no more large values once it has this many bytes of them.
-    pub large_step: u64,
-    /// How often the mover looks whether something has to move.
-    pub check: Duration,
-}
-
-impl Pace {
-    pub const NORMAL: Self = Self {
-        step: 64 << 20,
-        large_step: 1 << 30,
-        check: Duration::from_secs(5),
+        placement: &ByRoom,
     };
 }

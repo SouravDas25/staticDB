@@ -2,8 +2,7 @@
 //!
 //! Three things work together:
 //!
-//! 1. Whoever writes a table leaves out what is not needed: saving a memory table, merging, and
-//!    copying partitions.
+//! 1. Whoever writes a table leaves out what is not needed: saving a memory table, and merging.
 //! 2. If something unneeded can be in memory, the memory table is saved early.
 //! 3. Each table that was not written since is read once. Dead large values are freed right away.
 //!    Only if a tenth of the table or more is not needed, it is written again.
@@ -20,7 +19,7 @@ use super::commits::Store;
 use super::layers::Layers;
 use super::shared::{Shared, lock};
 use crate::clearing::{Clearing, IsNeeded, Marks, look_through, write_again};
-use crate::compaction::{Borders, Failure};
+use crate::compaction::Failure;
 use crate::large::LargeId;
 use crate::levels::{Part, Tables};
 use crate::manifest::Change;
@@ -61,7 +60,7 @@ impl Shared {
     }
 
     /// See [`crate::Store::cleared`]. Something can hold it back for long: a table with too little to
-    /// write it again, a damaged one, or a copy from another store that nobody uses yet.
+    /// write it again, or a damaged one.
     pub fn cleared(&self) -> ClearingNo {
         // A failed flush can have saved more than anybody knows here.
         if self.is_stopped() {
@@ -70,22 +69,16 @@ impl Shared {
         let number = self.clearing().number;
         // While this is locked, nothing goes from one place to another.
         let layers = self.layers.read().unwrap_or_else(PoisonError::into_inner);
-        let copies = lock(&self.copies);
         let tables = layers.tables.all().map(|part| part.marks.cleared);
         let memory = layers.full.iter().map(|full| &full.recent);
         let memory = memory.chain([&layers.recent]);
-        let copies = copies.values().map(|copy| copy.cleared);
         let all = tables.chain(memory.map(|recent| recent.cleared()));
-        all.chain(copies).fold(number, ClearingNo::min)
+        all.fold(number, ClearingNo::min)
     }
 
     /// Whether the newest memory table has to be saved, so that what is not needed can go.
     pub(super) fn has_unneeded_in_memory(&self, layers: &Layers) -> bool {
-        let number = self.clearing().number;
-        // Before its commit is saved, a table from another store is not in the manifest, and nobody
-        // can write it again.
-        let mut taken = layers.tables.taken.iter();
-        layers.recent.cleared() < number || taken.any(|part| part.marks.read < number)
+        layers.recent.cleared() < self.clearing().number
     }
 
     /// Reads the next table to find out what is not needed in it, and writes it again if that is
@@ -93,11 +86,10 @@ impl Shared {
     pub(super) fn clear_next(
         &self,
         tables: &Tables,
-        borders: &Borders,
+        clearing: &Clearing,
         everything: bool,
         file: &mut PageFile,
     ) -> io::Result<bool> {
-        let clearing = &*borders.clearing;
         let Some(next) = next_to_clear(tables, clearing, everything) else {
             return Ok(false);
         };
@@ -195,7 +187,7 @@ impl Shared {
         replaced: Option<(&Part, Option<Part>)>,
     ) -> io::Result<()> {
         let mut freed = Vec::with_capacity(unneeded.len());
-        self.record(changes, |layers, _| {
+        self.record(changes, |layers| {
             self.take_large(unneeded, &mut freed);
             if let Some((before, after)) = replaced {
                 layers.tables.replace(before, after);

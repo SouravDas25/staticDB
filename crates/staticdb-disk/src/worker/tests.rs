@@ -1,7 +1,6 @@
 mod buffers;
 mod clearing;
 mod full;
-mod moves;
 mod space;
 mod streams;
 mod versions;
@@ -16,14 +15,14 @@ use super::*;
 use crate::changes::Upload;
 use crate::compaction::Limits;
 use crate::space::Reserve;
-use crate::store::testing::{waiting, with_cache};
+use crate::store::testing::with_cache;
 use crate::store::{Settings, Value};
 use crate::stream::ValueStream;
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::SLOT;
 use staticdb_files::{Disk, RealDisk};
-use staticdb_types::testing::Random;
-use staticdb_types::{DataType, Object};
+use staticdb_types::testing::{Random, in_group};
+use staticdb_types::{DataType, Key, Object};
 
 /// Memory tables are full after a few commits, and not all heads fit in memory.
 const SMALL: Settings = Settings {
@@ -101,8 +100,7 @@ impl Store {
         let result = async {
             self.store.prepare(&mut changes, &[], &self.buffers).await?;
             let place = self.store.place().await?;
-            let (reply, result) = oneshot::channel();
-            self.store.send(changes, Ticket::Own(reply), Some(place));
+            let result = self.store.send(changes, place);
             result.await.expect("the writer answers")
         };
         self.count_refused(result.await)
@@ -129,13 +127,15 @@ impl Store {
         result
     }
 
-    async fn get(&self, key: &str) -> Result<Option<Object>, Error> {
-        self.store.get(key.as_bytes()).await.map(here)
+    async fn get(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> Result<Option<Object>, Error> {
+        self.store.get(key.as_ref()).await
     }
 
-    async fn get_stream(&self, key: &str) -> Result<Option<ValueStream>, Error> {
-        let stream = self.store.get_stream(key.as_bytes(), &self.buffers);
-        stream.await.map(here)
+    async fn get_stream(
+        &self,
+        key: &(impl AsRef<[u8]> + ?Sized),
+    ) -> Result<Option<ValueStream>, Error> {
+        self.store.get_stream(key.as_ref(), &self.buffers).await
     }
 
     async fn compact(&self) -> Result<(), Error> {
@@ -170,33 +170,31 @@ impl Store {
     }
 }
 
-fn here<T>(found: Found<T>) -> Option<T> {
-    match found {
-        Found::Here(value) => value,
-        Found::Elsewhere => panic!("it has all keys"),
-    }
-}
-
 fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<(), Error>>) {
     commit_job(set(key, value))
 }
 
 fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<(), Error>>) {
     let (reply, result) = oneshot::channel();
-    let ticket = Ticket::Own(reply);
-    let place = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    (Job::Commit(waiting(changes, ticket), Some(place)), result)
+    let waiting = Waiting::new(changes, Ticket::Own(reply));
+    (Job::Commit(waiting, a_place()), result)
+}
+
+/// A place in no queue at all.
+fn a_place() -> QueuePlace {
+    let places = Arc::new(Semaphore::new(1));
+    places.try_acquire_owned().unwrap()
 }
 
 /// One check. `None` means that there has to be no object.
-fn check(key: &str, version: Option<Version>) -> Checks {
+fn check(key: &(impl AsRef<[u8]> + ?Sized), version: Option<Version>) -> Checks {
     let mut checks = Checks::new();
     checks.add(key, version).unwrap();
     checks
 }
 
 /// Only the changes of a job.
-fn set(key: &str, value: Vec<u8>) -> Changes {
+fn set(key: &(impl AsRef<[u8]> + ?Sized), value: Vec<u8>) -> Changes {
     let mut changes = Changes::new();
     changes.set(key, value, DataType::Block).unwrap();
     changes
@@ -278,7 +276,7 @@ fn waiting_commits_share_one_flush() {
         let key = format!("key{i}");
         assert!(matches!(
             store.shared().get(key.as_bytes()),
-            Ok(Answer::Known(Found::Here(Some(_))))
+            Ok(Answer::Known(Some(_)))
         ));
     }
 }
@@ -356,7 +354,7 @@ async fn a_stopped_store_can_still_be_read() {
 }
 
 /// The values of all keys after some random commits from many tasks at once.
-async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(String, Vec<u8>)> {
+async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(Key, Vec<u8>)> {
     let tasks: Vec<_> = (0..200)
         .map(|task| {
             let store = Arc::clone(store);
@@ -369,7 +367,8 @@ async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(String, 
                     last = (0..count)
                         .map(|number| {
                             let size = random.below(3000);
-                            (format!("{{{task}}}{number}"), random.bytes(size))
+                            let key = in_group(task.to_string(), number.to_string());
+                            (key, random.bytes(size))
                         })
                         .collect();
                     for (key, value) in &last {
@@ -379,8 +378,8 @@ async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(String, 
                         store.commit(changes).await.unwrap();
                     } else {
                         let key = &last[0].0;
-                        let found = store.store.get_with_version(key.as_bytes()).await;
-                        let version = here(found.unwrap()).map(|(_, version)| version);
+                        let found = store.store.get_with_version(key).await;
+                        let version = found.unwrap().map(|(_, version)| version);
                         let saved = store.save_if(changes, check(key, version)).await;
                         assert_ne!(Some(saved.unwrap()), version);
                     }
@@ -507,6 +506,11 @@ async fn a_broken_disk_refuses_commits() {
     }
 }
 
+/// Two keys of one group. Every commit of [`endless_writer`] sets both.
+fn pair() -> [Key; 2] {
+    ["a", "b"].map(|half| in_group("pair", half))
+}
+
 /// Not a test of its own. `kill_while_writing` starts it as another program, which
 /// commits without end and prints the number of each confirmed commit.
 #[tokio::test]
@@ -518,14 +522,15 @@ async fn endless_writer() {
     let store = open_folder(folder).await.unwrap();
     let mut out = std::io::stdout().lock();
     writeln!(out, "\nready").unwrap();
+    let pair = pair();
     let read_version = async || {
-        let found = store.store.get_with_version(b"{pair}a").await.unwrap();
-        here(found).map(|(_, version)| version)
+        let found = store.store.get_with_version(&pair[0]).await.unwrap();
+        found.map(|(_, version)| version)
     };
     let mut version = read_version().await;
     for round in 0..=u64::MAX {
         let mut changes = Changes::new();
-        for key in ["{pair}a", "{pair}b"] {
+        for key in &pair {
             changes
                 .set(key, round.to_le_bytes(), DataType::Block)
                 .unwrap();
@@ -543,7 +548,7 @@ async fn endless_writer() {
             store.commit(changes).await.unwrap();
             version = read_version().await;
         } else {
-            let saved = store.save_if(changes, check("{pair}a", version)).await;
+            let saved = store.save_if(changes, check(&pair[0], version)).await;
             version = Some(saved.unwrap());
         }
         writeln!(out, "saved {round}").unwrap();
@@ -589,7 +594,7 @@ async fn kill_while_writing() {
 
         let store = open_folder(&folder).await.unwrap();
         let mut rounds = Vec::new();
-        for key in ["{pair}a", "{pair}b"] {
+        for key in &pair() {
             let object = store.get(key).await.unwrap().unwrap();
             rounds.push(u64::from_le_bytes(object.bytes[..].try_into().unwrap()));
         }
