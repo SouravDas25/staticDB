@@ -1,25 +1,16 @@
-//! Where an object is, as Python gives it.
+//! Keys, as Python gives them.
 
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
-use pyo3::types::{PyBytes, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyString};
 
-/// A key, or a tuple of a partition key and a key.
-pub struct Address(Part, Option<Part>);
+/// A partition key, if the collection has them, and an ID. The Python half has checked their types.
+pub type Address = (Option<Part>, Part);
 
-enum Part {
+pub enum Part {
     Text(PyBackedStr),
+    Number(i64),
     Bytes(PyBackedBytes),
-}
-
-impl AsRef<[u8]> for Part {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Text(text) => text.as_bytes(),
-            Self::Bytes(bytes) => bytes,
-        }
-    }
 }
 
 impl FromPyObject<'_, '_> for Part {
@@ -31,31 +22,25 @@ impl FromPyObject<'_, '_> for Part {
         } else if object.is_instance_of::<PyBytes>() {
             Ok(Self::Bytes(object.extract()?))
         } else {
-            let name = object.get_type().name()?;
-            let problem = format!("a key has to be str or bytes, not {name}");
-            Err(PyTypeError::new_err(problem))
+            object.extract().map(Self::Number)
         }
     }
 }
 
-impl FromPyObject<'_, '_> for Address {
-    type Error = PyErr;
-
-    fn extract(object: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
-        if object.is_instance_of::<PyTuple>() {
-            let (partition_key, key) = object.extract()?;
-            return Ok(Self(partition_key, Some(key)));
+impl<'a> From<&'a Part> for staticdb_store::Part<'a> {
+    fn from(part: &'a Part) -> Self {
+        match part {
+            Part::Text(text) => Self::Text(text),
+            Part::Number(number) => Self::Number(*number),
+            Part::Bytes(bytes) => Self::Bytes(bytes),
         }
-        Ok(Self(object.extract()?, None))
     }
 }
 
-impl<'a> From<&'a Address> for staticdb_store::Address<'a> {
-    fn from(Address(first, second): &'a Address) -> Self {
-        let part = |part: &'a Part| staticdb_store::Part::Bytes(part.as_ref());
-        match second {
-            Some(second) => (part(first), part(second)).into(),
-            None => part(first).into(),
-        }
+pub fn for_store((partition_key, id): &Address) -> staticdb_store::Address<'_> {
+    let id = staticdb_store::Part::from(id);
+    match partition_key {
+        Some(partition_key) => (partition_key, id).into(),
+        None => id.into(),
     }
 }

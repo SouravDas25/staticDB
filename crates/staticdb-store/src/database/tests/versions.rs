@@ -195,9 +195,12 @@ async fn an_object_is_added_only_once() {
         .enumerate()
     {
         let add = |orders: &Collection, value: &[u8]| {
-            let mut changes = set(orders, (user, "one"), value);
-            changes.set(orders, (user, "two"), value).unwrap();
+            let mut changes = set(orders, (user, "two"), value);
             changes.check_new(orders, (user, "one")).unwrap();
+            changes.set(orders, (user, "one"), value).unwrap();
+            // After the change, a check is too late. It is refused and leaves nothing behind.
+            let late = changes.check_new(orders, (user, "two"));
+            assert!(matches!(late, Err(Error::Invalid(_))));
             changes
         };
         assert!(!orders.exists((user, "one")).await.unwrap());
@@ -223,9 +226,10 @@ async fn an_object_is_added_only_once() {
     // Without a check that holds, it is a version that has changed.
     let old = version(&orders, (user, "two")).await;
     assert!(orders.delete((user, "two")).await.unwrap());
-    let mut changes = set(&orders, (user, "one"), *b"value");
+    let mut changes = Changes::new();
     changes.check(&orders, (user, "two"), old).unwrap();
     changes.check_new(&orders, (user, "one")).unwrap();
+    changes.set(&orders, (user, "one"), *b"value").unwrap();
     assert_changed(orders.commit(changes).await);
     assert!(!orders.exists((user, "one")).await.unwrap());
     database.close().await;
@@ -259,14 +263,16 @@ async fn every_delete_is_told_the_truth() {
                     // This does not add one, but the version changes.
                     1..5 => {
                         if let Some((_, version)) = plain.get_with_version(key).await.unwrap() {
-                            let mut changes = set(&plain, key, vec![9; 300]);
+                            let mut changes = Changes::new();
                             changes.check(&plain, key, version).unwrap();
+                            changes.set(&plain, key, vec![9; 300]).unwrap();
                             let _ = plain.commit(changes).await;
                         }
                     }
                     5..12 => {
-                        let mut changes = set(&plain, key, vec![task as u8; 300]);
+                        let mut changes = Changes::new();
                         changes.check_new(&plain, key).unwrap();
+                        changes.set(&plain, key, vec![task as u8; 300]).unwrap();
                         match plain.commit(changes).await {
                             Ok(()) => balance[at] += 1,
                             result => assert!(matches!(result, Err(Error::Exists))),
@@ -365,9 +371,10 @@ async fn a_slow_lookup_is_done_again() {
         let plain = plain(&database).await;
         database.commit(set(&plain, "key", *b"old")).await.unwrap();
         database.compact().await.unwrap();
-        let mut changes = set(&plain, "key", *b"new");
+        let mut changes = Changes::new();
         let old = version(&plain, "key").await;
         changes.check(&plain, "key", old).unwrap();
+        changes.set(&plain, "key", *b"new").unwrap();
 
         let gate = disks[0].hold_only(&[Work::Read]);
         let mut commit = pin!(plain.commit(changes));

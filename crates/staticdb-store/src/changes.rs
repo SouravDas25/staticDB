@@ -17,7 +17,7 @@ use staticdb_types::{Error, Key, Version};
 /// itself counts as one.
 ///
 /// Each object can be changed only once. The second change would be based on what is saved, and not on
-/// the first one, so one of them would get lost.
+/// the first one, so one of them would get lost. A check comes before the change.
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
     /// What all of them have in common. There is nothing yet as long as there are no changes.
@@ -55,8 +55,8 @@ impl Changes {
         value: impl Into<Arc<[u8]>>,
     ) -> Result<(), Error> {
         let value = value.into();
-        self.change_once(collection, address.into(), |changes, key| {
-            changes.set(key, value)
+        self.change(collection, address.into(), |all, key| {
+            all.changes.set(key, value)
         })
     }
 
@@ -67,8 +67,8 @@ impl Changes {
         address: impl Into<Address<'a>>,
         value: Upload,
     ) -> Result<(), Error> {
-        self.change_once(collection, address.into(), |changes, key| {
-            changes.set_uploaded(key, value)
+        self.change(collection, address.into(), |all, key| {
+            all.changes.set_uploaded(key, value)
         })
     }
 
@@ -78,8 +78,8 @@ impl Changes {
         collection: &Collection,
         address: impl Into<Address<'a>>,
     ) -> Result<(), Error> {
-        self.change_once(collection, address.into(), |changes, key| {
-            changes.delete(key)
+        self.change(collection, address.into(), |all, key| {
+            all.changes.delete(key)
         })
     }
 
@@ -120,18 +120,6 @@ impl Changes {
         self.common.is_none()
     }
 
-    fn change_once(
-        &mut self,
-        collection: &Collection,
-        address: Address<'_>,
-        change: impl FnOnce(&mut staticdb_disk::Changes, &Key) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        self.change(collection, address, |all, key| match all.changes.has(key) {
-            true => Err(Error::Invalid("one commit can change an object only once")),
-            false => change(&mut all.changes, key),
-        })
-    }
-
     fn change(
         &mut self,
         collection: &Collection,
@@ -142,6 +130,10 @@ impl Changes {
         let key = address.key_in(entry)?;
         entry.check_exists()?;
         let partition_key = partition_key(&key);
+        if self.changes.has(&key) {
+            let problem = "one commit can change an object only once";
+            return Err(Error::Invalid(problem));
+        }
         // The hashes alone could be the same by chance.
         let is_other = |common: &Common| common.partition_key != partition_key;
         if self.common.as_ref().is_some_and(is_other) {

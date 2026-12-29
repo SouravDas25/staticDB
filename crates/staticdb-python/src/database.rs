@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use pyo3::prelude::*;
-use staticdb_store::{Error, Fill, Folder, Holds, KeyField, KeyType, Kind, Options};
+use staticdb_store::{Error, Fill, Folder, Holds, Kind, Options};
 
 use crate::changes::Changes;
-use crate::collection::Collection;
+use crate::collection::{Collection, Key, key_field};
 use crate::errors::to_python;
 use crate::wait::wait;
 
@@ -59,17 +59,17 @@ impl Database {
         &self,
         py: Python<'_>,
         name: &str,
-        has_partition_key: bool,
+        holds_files: bool,
+        partition_key: Option<Key<'_>>,
+        id: Key<'_>,
     ) -> PyResult<Collection> {
-        let field = |name: &str| KeyField {
-            name: name.into(),
-            ty: KeyType::Bytes,
-        };
-        // The same as in the Rust library, so that both can open the collections of the other one.
         let kind = Kind {
-            holds: Holds::Objects,
-            partition_key: has_partition_key.then(|| field("partition_key")),
-            id: field("key"),
+            holds: match holds_files {
+                true => Holds::Files,
+                false => Holds::Objects,
+            },
+            partition_key: partition_key.map(|key| key_field(py, key)).transpose()?,
+            id: key_field(py, id)?,
         };
         let database = self.get(py)?;
         wait(py, database.create_collection(name, &kind)).map(Collection)
@@ -84,15 +84,14 @@ impl Database {
         Ok(all.iter().map(|one| one.name().to_owned()).collect())
     }
 
-    fn delete_collection(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+    fn drop(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
         let database = self.get(py)?;
         wait(py, database.delete_collection(name))
     }
 
-    /// The changes stay as they are, so they can be tried again.
     fn commit(&self, py: Python<'_>, changes: &Changes) -> PyResult<()> {
         let database = self.get(py)?;
-        wait(py, database.commit(changes.0.clone()))
+        wait(py, async { database.commit(changes.take()?).await })
     }
 
     fn compact(&self, py: Python<'_>) -> PyResult<()> {
