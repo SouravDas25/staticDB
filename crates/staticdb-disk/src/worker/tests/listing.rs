@@ -276,22 +276,6 @@ async fn a_stopped_store_can_still_be_listed() {
     store.close().await;
 }
 
-/// The function of a list can fail more often than there are threads, and the others still work.
-#[tokio::test]
-async fn a_function_that_panics_ends_only_its_list() {
-    let disk = FakeDisk::new(1);
-    let store = start(&disk, SMALL).await.unwrap();
-    store.commit(set("a", vec![1])).await.unwrap();
-    store.compact().await.unwrap();
-    let bad = Listing::Only(Arc::new(|_| panic!("this is part of the test")));
-    for _ in 0..3 * DISK_THREADS {
-        let result = list(&store, &bad).await;
-        assert!(matches!(result, Err(Error::Invalid(_))));
-    }
-    assert_eq!(list(&store, &everything()).await.unwrap().len(), 1);
-    store.close().await;
-}
-
 /// The store is closed while a list reads. The list does not end as if there was nothing more.
 #[tokio::test]
 async fn closing_ends_a_list_with_an_error() {

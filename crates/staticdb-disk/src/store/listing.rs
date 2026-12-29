@@ -7,7 +7,6 @@
 //! The cache is left alone. It does not know which objects are missing in it, and a long list would push
 //! out what is read often.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 use std::sync::Arc;
 use std::vec;
@@ -32,7 +31,8 @@ pub enum Listing {
     /// Everything that begins with these bytes. They have to contain the whole first field of the keys,
     /// see [`staticdb_types::key_with_field`]. So all of it is in one place, and nothing else is read.
     Prefix(Key),
-    /// Everything for which this function gives `true`. The whole disk is read for that.
+    /// Everything for which this function gives `true`. The whole disk is read for that. It must not
+    /// panic.
     Only(IsWanted),
 }
 
@@ -200,9 +200,7 @@ impl Shared {
                 // All others that begin with it were before this one.
                 Listing::Prefix(prefix) if !key.starts_with(prefix) => break,
                 Listing::Prefix(_) => true,
-                // A panic must not end the thread, because others need it.
-                Listing::Only(is_wanted) => catch_unwind(AssertUnwindSafe(|| is_wanted(key)))
-                    .map_err(|_| Error::Invalid("the function of a list has failed"))?,
+                Listing::Only(is_wanted) => is_wanted(key),
             };
             let limits = &self.list_limits;
             if part.objects.len() >= limits.objects || bytes >= limits.bytes || read >= limits.read

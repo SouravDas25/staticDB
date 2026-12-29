@@ -368,7 +368,7 @@ impl Store {
     ///
     /// If something cannot be read, or the store is closed, this gives an error instead of leaving
     /// something out. The same part can be tried again. It is an [`Error::Invalid`] if a prefix does not
-    /// have the whole first field, or if the function of the list panics.
+    /// have the whole first field.
     pub async fn list(&self, listing: &Listing, after: Option<Key>) -> Result<ListPart, Error> {
         let listing = listing.clone();
         // It is only closed together with the store.
