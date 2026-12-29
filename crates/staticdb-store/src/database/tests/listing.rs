@@ -580,8 +580,9 @@ async fn a_list_goes_on_after_a_failed_read() {
         }
         let mut list = orders.list(of).unwrap();
         let mut found = Vec::new();
+        let hold = |disk: &FakeDisk| disk.hold_only(&[Work::Read]);
         loop {
-            let gate = disks.each_hold();
+            let gate: Vec<_> = disks.iter().map(hold).collect();
             let result = tokio::time::timeout(Duration::from_millis(20), list.next()).await;
             drop(gate);
             seen[1] += usize::from(result.is_err());
@@ -598,18 +599,6 @@ async fn a_list_goes_on_after_a_failed_read() {
     println!("failed, cancelled: {seen:?}");
     assert!(seen[0] > 10 && seen[1] > 10, "{seen:?}");
     database.close().await;
-}
-
-trait HoldEach {
-    fn each_hold(&self) -> Vec<Box<dyn Send>>;
-}
-
-impl HoldEach for Vec<FakeDisk> {
-    /// Until this is dropped, reads wait on all of them.
-    fn each_hold(&self) -> Vec<Box<dyn Send>> {
-        let hold = |disk: &FakeDisk| Box::new(disk.hold_only(&[Work::Read])) as Box<dyn Send>;
-        self.iter().map(hold).collect()
-    }
 }
 
 /// A large object is only read when it is its turn. Until then, it can be gone or have another value.

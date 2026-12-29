@@ -56,35 +56,23 @@ impl From<Part<'_>> for OwnedPart {
     }
 }
 
-impl<'a> From<&'a str> for Part<'a> {
-    fn from(text: &'a str) -> Self {
-        Self::Text(text)
-    }
+macro_rules! part_from {
+    ($($kind:ident($from:ty)),*) => {$(
+        impl<'a> From<$from> for Part<'a> {
+            fn from(part: $from) -> Self {
+                Self::$kind(part)
+            }
+        }
+    )*};
 }
 
-impl<'a> From<&'a String> for Part<'a> {
-    fn from(text: &'a String) -> Self {
-        Self::Text(text)
-    }
-}
-
-impl From<i64> for Part<'_> {
-    fn from(number: i64) -> Self {
-        Self::Number(number)
-    }
-}
-
-impl<'a> From<&'a [u8]> for Part<'a> {
-    fn from(bytes: &'a [u8]) -> Self {
-        Self::Bytes(bytes)
-    }
-}
-
-impl<'a> From<&'a Vec<u8>> for Part<'a> {
-    fn from(bytes: &'a Vec<u8>) -> Self {
-        Self::Bytes(bytes)
-    }
-}
+part_from!(
+    Text(&'a str),
+    Text(&'a String),
+    Number(i64),
+    Bytes(&'a [u8]),
+    Bytes(&'a Vec<u8>)
+);
 
 impl<'a, const N: usize> From<&'a [u8; N]> for Part<'a> {
     fn from(bytes: &'a [u8; N]) -> Self {

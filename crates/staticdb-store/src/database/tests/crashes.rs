@@ -1,6 +1,6 @@
 //! Crashes and broken disks at every single step of a few commits, with the whole database.
 
-use super::random::{GROUPS, World, address_in, partition_key, pull_the_plug};
+use super::random::{GROUPS, World, partition_key, pull_the_plug};
 use super::*;
 use staticdb_types::testing::Random;
 
@@ -11,21 +11,15 @@ pub(super) fn block_on<T>(future: impl Future<Output = T>) -> T {
 }
 
 /// Three disks that have some data already. If the seed is odd, they are nearly full, and some commits
-/// are refused. The hash decides which disk has which keys, and not every collection can have all of them,
-/// so it tries more seeds until each disk has enough.
+/// are refused. The hash decides which disk has which keys, so it tries more seeds until each of them
+/// has enough.
 async fn start(mut seed: u64) -> World {
     let (mut world, database) = loop {
-        let mut world = World::new(seed, 3);
+        let world = World::new(seed, 3);
         let database = world.open().await;
-        for _ in 0..8 {
-            world.create(&database).await;
-        }
         let mut groups = [0; 3];
-        for key in (0..GROUPS).map(partition_key) {
-            let all = database.collections();
-            let can_have = |one: &Collection| address_in(one, &key, 0).is_some();
-            let store_no = store_of(&database, &key).unwrap() as usize;
-            groups[store_no - 1] += usize::from(all.iter().any(can_have));
+        for number in 0..GROUPS {
+            groups[store_of(&database, &partition_key(number)).unwrap() as usize - 1] += 1;
         }
         if groups.iter().all(|&count| count >= GROUPS / 4) {
             break (world, database);
@@ -33,6 +27,18 @@ async fn start(mut seed: u64) -> World {
         database.close().await;
         seed += 2;
     };
+    // These two can have every partition key.
+    for (name, first, id) in [
+        ("collection 0", Some(KeyType::Bytes), KeyType::Number),
+        ("collection 1", None, KeyType::Bytes),
+    ] {
+        let kind = kind(first, id);
+        let created = world.collections.create_in(&database, name, &kind);
+        created.await.unwrap();
+    }
+    for _ in 0..8 {
+        world.create(&database).await;
+    }
     for _ in 0..40 {
         world.commit(&database).await;
     }
@@ -63,7 +69,7 @@ async fn fail_once(world: &mut World, bad: usize, fault: Fault, step: u64) -> bo
 fn commits_are_all_or_nothing_at_every_step() {
     let faults = [Fault::PowerCut, Fault::Fail, Fault::Forget, Fault::Broken];
     // The disks of the second one are nearly full.
-    let worlds = &[2, 13].map(|seed| block_on(start(seed)));
+    let worlds = &[2, 25].map(|seed| block_on(start(seed)));
     let run = |full: usize, bad: usize, fault: fn(u64) -> Fault| {
         let mut seen = [0; 4];
         for step in 1.. {

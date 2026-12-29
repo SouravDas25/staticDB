@@ -157,11 +157,7 @@ const IDS: usize = 5;
 
 /// Where something with this partition key is in the collection. There is no such place if it has
 /// another type there.
-pub(super) fn address_in<'a>(
-    collection: &Collection,
-    first: &'a Key,
-    number: usize,
-) -> Option<Address<'a>> {
+fn address_in<'a>(collection: &Collection, first: &'a Key, number: usize) -> Option<Address<'a>> {
     let kind = collection.kind();
     Some(match &kind.partition_key {
         Some(field) => (Part::read(first, field.ty)?, id(kind.id.ty, number)).into(),
