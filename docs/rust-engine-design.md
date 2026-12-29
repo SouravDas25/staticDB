@@ -1,5 +1,8 @@
 # StaticDB in Rust: design
 
+This is the long version, with the reasons and the plans. For how it works today, begin with
+[Architecture](./architecture.md), and for how to use it with [API](./api.md).
+
 Status: steps 1 to 8 are done. That is a complete database for one machine, for Rust, Python and the command line. Some of
 its tests were put off, see [Still to test](#still-to-test). It was made simpler on the way, see
 [Collections and partition keys](#collections-and-partition-keys) and
