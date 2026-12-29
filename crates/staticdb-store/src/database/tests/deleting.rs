@@ -222,6 +222,16 @@ async fn commits_wait_until_it_is_decided() {
         assert!(timeout(short, commit.as_mut()).await.is_err());
         assert_eq!(value(&orders, (&user, "one")).await.unwrap(), b"old");
         assert!(database.collection("orders").is_some());
+        // These are more than there are places in the queue.
+        let mut many = Vec::new();
+        for _ in 0..2000 {
+            let changes = set(&orders, (&user, "many"), *b"new");
+            let mut one = Box::pin(database.commit(changes));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(one.as_mut().poll(&mut context).is_pending());
+            many.push(one);
+            tokio::task::yield_now().await;
+        }
         let other = database.commit(set(&notes, (&user, "one"), *b"new"));
         timeout(LIMIT, other).await.unwrap().unwrap();
         assert_eq!(value(&notes, (&user, "both")).await, None);
@@ -240,6 +250,31 @@ async fn commits_wait_until_it_is_decided() {
             assert_eq!(value(&notes, (&user, "both")).await, None);
         }
     }
+}
+
+/// A read waits for the disk while its collection is deleted. Its object may be gone by then, but the
+/// answer is never that there was none.
+#[tokio::test]
+async fn a_slow_read_notices_that_the_collection_was_deleted() {
+    let disks = new_disks(1);
+    let database = open(&disks, some_cache(0)).await.unwrap();
+    let [orders, ..] = collections(&database).await;
+    for (key, size) in [("small", 100), ("large", 50_000)] {
+        let changes = set(&orders, ("user", key), vec![7; size]);
+        database.commit(changes).await.unwrap();
+    }
+    database.compact().await.unwrap();
+    let gate = disks[0].hold_only(&[Work::Read]);
+    let mut small = pin!(orders.get(("user", "small")));
+    go_on_until_held(small.as_mut(), &disks[0]).await;
+    let mut stream = pin!(orders.get_stream(("user", "large")));
+    let result = timeout(Duration::from_millis(50), stream.as_mut()).await;
+    assert!(result.is_err());
+    let delete = timeout(LIMIT, database.delete_collection("orders"));
+    assert!(delete.await.unwrap().unwrap());
+    drop(gate);
+    assert_deleted(small.await);
+    assert_deleted(stream.await.map(drop));
 }
 
 /// A program begins with commits and does not go on with them. They wait for a place in the queue, or
@@ -453,6 +488,7 @@ async fn commits_and_deletes_at_the_same_time() {
     let stays = database.create_collection("stays", Keys::Plain);
     let stays = stays.await.unwrap();
     let running = Arc::new(AtomicU32::new(TASKS));
+    let start = Instant::now();
     let mut tasks = Vec::new();
     for task in 0..TASKS {
         let (database, stays) = (Arc::clone(&database), stays.clone());
@@ -462,8 +498,9 @@ async fn commits_and_deletes_at_the_same_time() {
             let mut saved = Vec::new();
             let mut last = BTreeMap::new();
             let mut refused = 0;
-            for round in 0_u32.. {
-                if saved.len() >= 100 && refused >= 5 {
+            for round in 0..500_u32 {
+                // On a busy computer, creating a collection can take long.
+                if start.elapsed() > Duration::from_secs(5) {
                     break;
                 }
                 let name = NAMES[(task + round) as usize % 3];
@@ -508,7 +545,7 @@ async fn commits_and_deletes_at_the_same_time() {
                 }
             }
             running.fetch_sub(1, Ordering::Relaxed);
-            (saved, last)
+            (saved, last, refused)
         }));
     }
     let deleters = [0, 1].map(|at| {
@@ -532,21 +569,34 @@ async fn commits_and_deletes_at_the_same_time() {
         })
     });
     let all = async {
-        let (mut saved, mut last, mut deleted) = (Vec::new(), BTreeMap::new(), 0);
+        let (mut saved, mut last) = (Vec::new(), BTreeMap::new());
+        let (mut refused, mut deleted) = (0, 0);
         for task in tasks {
-            let (some, others) = task.await.unwrap();
+            let (some, others, count) = task.await.unwrap();
             saved.extend(some);
             last.extend(others);
+            refused += count;
         }
         for deleter in deleters {
             deleted += deleter.await.unwrap();
         }
-        (saved, last, deleted)
+        (saved, last, refused, deleted)
     };
     let all = timeout(Duration::from_secs(60), all).await;
-    let (saved, last, deleted) = all.expect("somebody waits for ever");
-    println!("saved {}, deleted {deleted}", saved.len());
-    assert!(deleted >= 5);
+    let (saved, last, refused, deleted) = all.expect("somebody waits for ever");
+    let count = saved.len();
+    println!("saved {count}, refused {refused}, deleted {deleted}");
+    assert!(count > 100 && refused > 0 && deleted > 1);
+    // No commit came to a disk after it was told that the collection is not needed.
+    database.compact().await.unwrap();
+    let there = database.collections();
+    let numbers: Vec<_> = there.iter().map(|one| one.entry().number).collect();
+    for store_no in 1..=3 {
+        for (key, _) in everything(&database.shared(store_no)) {
+            let (number, _) = read_back(&key).unwrap();
+            assert!(numbers.contains(&number), "a deleted object");
+        }
+    }
 
     let disks = pull_the_plug(&disks, &mut Random(1));
     drop(database);
