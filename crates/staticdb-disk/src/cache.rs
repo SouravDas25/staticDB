@@ -34,9 +34,9 @@ const PARTS: usize = 64;
 /// A small cache has fewer parts. Otherwise most objects would be too large for theirs.
 const SMALLEST_PART: usize = 1 << 20;
 
-/// About how much memory an object takes on top of its key, value and data type: its entry with
-/// the room that is left for more of them, its place in the map, which is half empty, and what
-/// the allocator needs for its two blocks of memory.
+/// About how much memory an object takes on top of its key and value: its entry with the room that
+/// is left for more of them, its place in the map, which is half empty, and what the allocator needs
+/// for its two blocks of memory.
 const ENTRY_MEMORY: usize = size_of::<Entry>() * 9 / 8 + 2 * size_of::<(u64, usize)>() + 40;
 
 pub struct Cache {

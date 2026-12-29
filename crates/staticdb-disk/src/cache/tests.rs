@@ -5,10 +5,9 @@ use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 
 use super::*;
-use crate::stored::Pointer;
 use staticdb_files::OwnerId;
 use staticdb_types::testing::{Random, odd_key};
-use staticdb_types::{DataType, KeyHash, KeyHasher, Object};
+use staticdb_types::{KeyHash, KeyHasher};
 
 const LAST: CommitNo = CommitNo(u64::MAX);
 
@@ -17,15 +16,12 @@ fn hasher() -> KeyHasher {
 }
 
 fn small(bytes: &[u8]) -> Stored {
-    Stored::Small(Object {
-        data_type: DataType::Block,
-        bytes: bytes.into(),
-    })
+    Stored::Small(bytes.into())
 }
 
 /// How much memory an object with this key and this many bytes takes.
 fn size_of_object(key: &[u8], bytes: usize) -> usize {
-    ENTRY_MEMORY + key.len() + "block".len() + bytes
+    ENTRY_MEMORY + key.len() + bytes
 }
 
 impl Cache {
@@ -81,11 +77,7 @@ fn compare(seed: u64, limit: usize, most: usize) -> [usize; 3] {
             0 | 1 => {
                 let size = random.below(most);
                 let stored = if random.chance(10) {
-                    Stored::Large(Pointer {
-                        data_type: DataType::label("image/png").unwrap(),
-                        owner: OwnerId(number),
-                        size: 1 << 30,
-                    })
+                    Stored::Large(OwnerId(number))
                 } else {
                     small(&random.bytes(size))
                 };
@@ -375,9 +367,9 @@ fn readers_never_go_back_in_time() {
                         let (memory, saved) = layers.read().unwrap()[at];
                         let mut found = memory;
                         if memory == 0
-                            && let Some((Stored::Small(object), version)) = cache.get(&key, LAST)
+                            && let Some((Stored::Small(bytes), version)) = cache.get(&key, LAST)
                         {
-                            found = u64::from_le_bytes(object.bytes[..].try_into().unwrap());
+                            found = u64::from_le_bytes(bytes[..].try_into().unwrap());
                             assert_eq!(version, Version(CommitNo(found)));
                             hits.fetch_add(1, Ordering::Relaxed);
                         } else if memory == 0 {

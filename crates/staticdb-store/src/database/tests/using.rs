@@ -94,7 +94,7 @@ async fn every_address_is_checked() {
         let bytes = [number as u8; 10];
         let upload = collection.upload(address, &bytes[..], None).await.unwrap();
         let mut changes = Changes::new();
-        let result = changes.set_uploaded(collection, address, upload, DataType::Block);
+        let result = changes.set_uploaded(collection, address, upload);
         result.unwrap();
         database.commit(changes).await.unwrap();
         assert_eq!(value(collection, address).await.unwrap(), bytes);
@@ -120,8 +120,8 @@ async fn every_address_is_checked() {
                 .upload(address, &b"value"[..], None)
                 .await
                 .map(drop),
-            changes.set(collection, address, *b"value", DataType::Block),
-            changes.set_uploaded(collection, address, upload, DataType::Block),
+            changes.set(collection, address, *b"value"),
+            changes.set_uploaded(collection, address, upload),
             changes.delete(collection, address),
         ] {
             match result {
@@ -132,7 +132,7 @@ async fn every_address_is_checked() {
         }
         // A change that was refused does not say which partition key the others need.
         assert!(changes.is_empty());
-        let result = changes.set(&profiles, "another", *b"value", DataType::Block);
+        let result = changes.set(&profiles, "another", *b"value");
         result.unwrap();
         assert_eq!(changes.len(), 1);
     }
@@ -146,9 +146,8 @@ async fn a_commit_has_one_partition_key() {
     let database = open(&new_disks(2), Options::default()).await.unwrap();
     let [orders, notes, profiles] = collections(&database).await;
     let mut changes = Changes::new();
-    let mut add = |collection: &Collection, address: Address<'_>| {
-        changes.set(collection, address, *b"value", DataType::Block)
-    };
+    let mut add =
+        |collection: &Collection, address: Address<'_>| changes.set(collection, address, *b"value");
     add(&orders, ("user1", "one").into()).unwrap();
     // The key of a collection without partition keys counts as one.
     add(&profiles, "user1".into()).unwrap();
@@ -159,7 +158,7 @@ async fn a_commit_has_one_partition_key() {
     }
     assert!(is_invalid(&changes.delete(&notes, ("user2", "user1"))));
     let upload = profiles.upload("user2", &b"value"[..], None).await.unwrap();
-    let result = changes.set_uploaded(&profiles, "user2", upload, DataType::Block);
+    let result = changes.set_uploaded(&profiles, "user2", upload);
     assert!(is_invalid(&result));
     changes.delete(&orders, ("user1", "never there")).unwrap();
     assert_eq!(changes.len(), 4);
@@ -199,16 +198,10 @@ async fn changes_belong_to_one_database() {
     let (here, there) = (plain(&first).await, plain(&second).await);
     let foreign = set(&there, "key", *b"value");
     let mut mixed = set(&here, "key", *b"value");
-    mixed
-        .set(&there, "key", *b"value", DataType::Block)
-        .unwrap();
+    mixed.set(&there, "key", *b"value").unwrap();
     let mut turned = set(&there, "key", *b"value");
-    turned
-        .set(&here, "key", *b"value", DataType::Block)
-        .unwrap();
-    turned
-        .set(&here, "key", *b"value", DataType::Block)
-        .unwrap();
+    turned.set(&here, "key", *b"value").unwrap();
+    turned.set(&here, "key", *b"value").unwrap();
     for changes in [foreign.clone(), mixed, turned] {
         assert!(is_invalid(&first.commit(changes.clone()).await));
         if changes.len() > 1 {

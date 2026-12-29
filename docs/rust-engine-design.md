@@ -10,9 +10,9 @@ Everything else here is proposed. Written 2026-12-26, last changed 2026-12-28.
 ## Goal
 
 Rewrite StaticDB in Rust as a distributed key-value store that uses all SSDs of a machine and grows by
-adding machines to a cluster. A value is a block of bytes, stored exactly as sent,
-with a data type. Most data will come in and go out over HTTP. It keeps its simple
-query language, and it still works on one machine as a library, from a shell and from Python.
+adding machines to a cluster. Programs save structs and get structs back. Photos and other files are blocks of
+bytes, stored exactly as sent. Most data will come in and go out over HTTP. It keeps its simple query
+language, and it still works on one machine as a library, from a shell and from Python.
 
 Six promises:
 
@@ -52,10 +52,9 @@ Not in the first version:
 | Page file | One file per store that holds all of its data |
 | Slot | A 64 KiB piece of the page file. It is either free or belongs to one owner |
 | Block | 4 KiB, a sixteenth of a slot. The smallest piece that is read and checked |
-| Object | A key's value together with its data type, size and place on disk |
+| Object | A key with its value |
 | Sorted table | Keys and values in order, stored in slots, never changed once written |
 | Large value | A value over 256 KiB, stored in its own slots |
-| Data type | What a value is. Every value has one: `block` for plain bytes, or a label such as `application/json` or `image/png` |
 | Memory table | The newest changes, sorted in memory. When it is full, it is saved as a sorted table |
 | Manifest | The list of a store's sorted tables, partitions and slots in use |
 
@@ -88,10 +87,8 @@ the same data on one machine
 
 ## Planned: collections and partition keys
 
-Decided on 2026-12-27. The first ten steps are built, the rest is not, see
-[Order of work](#order-of-work). The goal is the simplest logic that is still safe, with
-little CPU and memory. Where this section says something else than the ones below it, this one is the plan
-and the others describe the code as it is now.
+Decided on 2026-12-27 and built by now, see [Order of work](#order-of-work). The goal was the simplest logic that is still safe,
+with little CPU and memory.
 
 **The model.** Every object is in a collection, which is like a table. There is no global one. An
 object has an address of three parts:
@@ -331,14 +328,15 @@ let (order, version) = orders.get_with_version(("user1", "order-17")).await?;
 orders.replace(&order, version).await?;   // error `Changed` if somebody saved it since
 ```
 
-**So far, only a disk can do this.** Programs get it together with structs. Between the store and a
-disk, it looks like this:
+`changes.replace(&orders, &order, version)` does the same for one of several changes. Between the store and
+a disk, it looks like this:
 
 ```rust
-let found = disk.get_with_version(key).await?;       // the object and its version, also as a stream
+let found = disk.get_with_version(key).await?;       // the bytes and their version
 let mut checks = Checks::new();
 checks.add(key, Some(version))?;                     // or `None`: there must be no object
-let version = disk.save_if(changes, checks).await?;  // the new version of all that it changed
+let looked = disk.look_up(&checks).await?;           // which versions there are now
+let result = disk.send(changes, looked, place);      // checked again when it is its turn
 ```
 
 - After `Changed`, the program reads the object again, makes its change again, and saves it again.
@@ -347,8 +345,8 @@ let version = disk.save_if(changes, checks).await?;  // the new version of all t
   change is there already, or it makes it twice.
 - **The version is the number of the commit** that saved the object last. Tables and the cache have it
   for every object already, so this takes no more room.
-- The same check can ask that an object does not exist yet. A deleted object counts as one that does
-  not exist.
+- A disk can also check that an object does not exist yet, but programs cannot ask for that so far. A deleted
+  object counts as one that does not exist.
 - A commit can check several objects of its partition key. If one check fails, nothing is saved. The
   checks of one commit can take 1 MiB, which is enough for 17,000 keys of 20 bytes.
 - The disk checks right before it writes the commit to the WAL, in the order of the commits. A commit
@@ -359,9 +357,9 @@ let version = disk.save_if(changes, checks).await?;  // the new version of all t
   1. Before the commit gets into the queue, its versions are looked up. The last commit that could be
      seen at that moment is noted.
   2. When it is its turn, the writer looks for a newer change to these keys: in the same group, and in
-     the memory tables. If there is none, what was looked up is still true, unless a commit from after the lookup is in a sorted table by now. Then nobody
-     can tell, and the versions are looked up again, without the program noticing. That is rare,
-     because a whole memory table has to be saved in between.
+     the memory tables. If there is none, what was looked up is still true, unless a commit from after the
+     lookup is in a sorted table by now. Then nobody can tell, and the versions are looked up again, without
+     the program noticing. That is rare, because a whole memory table has to be saved in between.
 - **`Changed` comes only when the newer version can be read.** Otherwise the program would read the old
   one again, and fail again.
 - A plain `put` checks nothing. It is for programs that do not read the object first.
@@ -612,10 +610,9 @@ drop([part, spare]);                             // back into the pool, for the 
 
 Everywhere in the code, a `Vec` is made with its capacity if the size is known or can be estimated.
 
-### Structs instead of data types
+### Structs
 
-This is only how it looks from outside, so it comes after the rest. A program saves a struct and gets
-a struct back:
+A program saves a struct and gets a struct back:
 
 ```rust
 #[derive(Serialize, Deserialize, Record)]
@@ -627,14 +624,22 @@ struct Order {
     price: u32,
 }
 
-let orders = db.collection::<Order>("orders").await?;
+let orders = db.create_collection::<Order>("orders").await?;   // the struct says which keys there are
 orders.put(&order).await?;
 let order: Option<Order> = orders.get(("user1", "order-17")).await?;
 ```
 
-The API turns it into MessagePack, with the names of the fields. Other languages can read that, and
-fields with a default can be added later. The names cost some bytes in every object. Data types go
-away. Photos and other files get collections of plain bytes, which are streamed as today.
+- **Only the crate `staticdb` knows structs.** It turns them into MessagePack with the names of the fields, and
+  the store gets bytes. Other languages can read that. The names cost some bytes in every object.
+- **Where a struct is** follows from its own fields: `#[key]` once, and `#[partition_key]` if it needs one.
+  Both are text or bytes. A small macro writes that down for each struct, in the crate `staticdb-derive`.
+- **A struct can change later.** Fields that it does not have any more are ignored. New ones need a default.
+  If a field has another type now, reading an older object gives the error `Struct`, which says what does
+  not fit. The keys have to stay the same fields.
+- **Files are plain bytes.** Photos and other large things go to `Files`, which are streamed. For the store,
+  both are the same kind of collection.
+- **There are no data types any more.** What a photo is, the program knows, or it saves that in a struct
+  next to it.
 
 ### What goes away
 
@@ -642,7 +647,7 @@ away. Photos and other files get collections of plain bytes, which are streamed 
   key does the same in the open.
 - **Gone.** Everything that moved data between SSDs: joint commits with the crate `staticdb-joint`, the mover,
   adding and emptying an SSD, and the answer that a key is elsewhere.
-- Data types, once structs are there.
+- **Gone.** Data types. There are structs and files instead.
 
 Each step that changes the files gives them a new format version, and older stores cannot be opened.
 
@@ -662,7 +667,7 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
 3. **Done.** Keys are bytes instead of text.
 4. **Done.** The memory as a cache with a size limit, instead of only the newest objects.
 5. **Done.** The pool of buffers for streams, and a flush every 64 MiB during an upload.
-6. **Done.** Checking versions, inside a disk. Programs get it in step 11.
+6. **Done.** Checking versions, inside a disk. Programs got it with step 11.
 7. **Done.** What a disk has to do when a collection is deleted: clear out what is not needed, asking for
    each key. Files have format version 5. Moving partitions was built here too, and is gone again.
 
@@ -673,7 +678,7 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
 9. **Done.** [Nothing moves between SSDs](#nothing-moves-between-ssds) any more, and everything that was
    only there for that is removed. Files have format version 7.
 10. **Done.** Deleting a collection. Files have format version 8.
-11. Structs, and saving only if an object has not changed.
+11. **Done.** Structs, and saving only if an object has not changed. Files have format version 9.
 
 Each step ends with all tests passing.
 
@@ -890,24 +895,13 @@ address → partition → store → object → bytes, or large value → slots �
 |---|---|
 | Small, under about 4 KiB | In a block shared with other objects. About 32 objects of 100 bytes fit in one |
 | Medium, up to 256 KiB | Next to the key as well, across several blocks in a row |
-| Large, over 256 KiB | In slots of its own, as many as it needs. Next to the key are only its owner number and size |
+| Large, over 256 KiB | In slots of its own, as many as it needs. Next to the key is only its owner number |
 
 As a sketch:
 
 ```rust
-struct Object {
-    data_type: DataType,
-    size: u64,
-    data: Data,
-}
-
-enum DataType {
-    Block,            // plain bytes
-    Label(String),    // "image/png", "application/json", ...
-}
-
-enum Data {
-    Inline(Vec<u8>),    // up to 256 KiB
+enum Object {
+    Small(Vec<u8>),     // up to 256 KiB
     Large(OwnerId),     // larger
 }
 
@@ -918,7 +912,7 @@ struct Run { first: u32, count: u32 }
 For example, a 10 MiB video needs 161 slots:
 
 ```
-"video1" → video/mp4, 10,485,760 bytes, large value 77
+"video1" → large value 77, 10,485,760 bytes
 large value 77 → slots: from 5 take 100, from 230 take 61
 ```
 
@@ -1095,7 +1089,7 @@ Every file except `LOCK` starts with these 40 bytes:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Signature: `89 53 44 42 0D 0A 1A 0A` |
-| 8 | 2 | Format version, `8`. Stores with an older one cannot be opened |
+| 8 | 2 | Format version, `9`. Stores with an older one cannot be opened |
 | 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
@@ -1172,10 +1166,9 @@ Each change:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | Kind: `1` Put, `2` Delete, `3` Put large |
-| 1 | 1 | Data type length. `0` means `block`. Always `0` for Delete |
-| 2 | 2 | Key length |
-| 4 | 4 | Value length, `0` for Delete |
-| 8 | | Key, then the data type, then the value |
+| 1 | 2 | Key length |
+| 3 | 4 | Value length, `0` for Delete |
+| 7 | | Key, then the value |
 
 For Put, the value is the bytes as sent, and it can be empty. For Put large, it says where the
 bytes are:
@@ -1211,8 +1204,8 @@ directly, a later version could also resume a broken download from the middle.
 
 ### Sorted table
 
-A table is a row of blocks: first the objects, then the index, data types and filter together,
-and then one block for the footer.
+A table is a row of blocks: first the objects, then the index and the filter together, and
+then one block for the footer.
 
 **Objects** are sorted by hash, then by the bytes of the key. Each key is there once. They form
 one long row of bytes, which is cut into blocks, so an object can continue into the next block. Each
@@ -1221,11 +1214,11 @@ byte 2, or `65535` if none does. For each object:
 
 | Field | Size |
 |---|---|
-| Kind in the lowest 2 bits, `1` Put, `2` Delete, `3` Put large. Above it the number of the data type | 1 byte, or more from the 32nd data type of the table on |
+| Kind: `1` Put, `2` Delete, `3` Put large | 1 byte |
 | Key length | 1 to 3 bytes |
 | Commit number, as the distance from the one in the footer | 1 byte or more |
 | Value length, only for Put | 1 byte or more |
-| Key, then value. For Put large, the owner number (8) and size (8) of the large value | |
+| Key, then value. For Put large, the owner number (8) of the large value | |
 
 These numbers use 7 bits of each byte, lowest first. The top bit is set in all but the last
 byte. A small object costs 4 to 8 bytes on top of its key and value.
@@ -1241,9 +1234,6 @@ byte. A small object costs 4 to 8 bytes on top of its key and value.
 In front is the number of entries, in 1 byte or more. The search gives exactly one block, so a
 small object needs one 4 KiB read, or two if it continues into the next block.
 
-**Data types** are saved once for each table, each as its length in 1 byte and its text. Objects
-refer to them by number, starting at 1. `0` means `block`.
-
 **The filter** is a Bloom filter with 10 bits for each key and 7 probes. It rules out more than
 99% of the keys that are not in the table. An empty one means that there is no filter, as in the
 deepest level. It uses the hash of the whole key, because all keys with the same partition key have the
@@ -1258,8 +1248,7 @@ same place in the sort order.
 | 8 | 8 | Length of the objects |
 | 16 | 8 | The commit number from which the objects save the distance. None of them is lower |
 | 24 | 4 | Length of the index |
-| 28 | 4 | Length of the data types |
-| 32 | 4 | Length of the filter |
+| 28 | 4 | Length of the filter |
 
 A new table is as large as the memory table it comes from, about 60 MiB for objects of 100 bytes
 and up to about 190 MiB for medium-sized values. A table in a level usually has between 48 and
@@ -1319,7 +1308,6 @@ same data. If their slots have new data by then, that is noticed as damage.
 | Key, together with its partition key if there is one | 65,529 bytes of any kind. Each part has at least 1 |
 | Name of a collection | 1 to 255 bytes of UTF-8, without control characters |
 | Collections | 10,000. The whole list is written each time that one is created |
-| Data type | 1 to 255 characters of printable ASCII |
 | Value | 0 bytes to 1 GiB. The upper limit is a setting, not part of the format |
 | A commit | 64 MiB, keys included. A large value counts as its pointer |
 | One store | The size limit it is given, from 4 GiB to 256 TiB |
@@ -1420,24 +1408,24 @@ Everything that may need the disk is `async`. It works with any async runtime.
 ```rust
 let db = Database::open("my-data").await?;
 // Gives it back if it is there already with the same kind of keys. Another kind is an error.
-let orders = db.create_collection("orders", Keys::WithPartition).await?;
-let profiles = db.create_collection("profiles", Keys::Plain).await?;
-let orders = db.collection("orders");                  // an `Option`, only looks in memory
-let all = db.collections();                            // each with its name and kind of keys
+let orders = db.create_collection::<Order>("orders").await?;     // structs
+let photos = db.create_files("photos", Keys::WithPartition).await?;   // plain bytes
+let orders = db.collection::<Order>("orders");         // an `Option`, only looks in memory
+let photos = db.files("photos");
+let all = db.names();
 
+orders.put(&order).await?;                             // a commit of its own
 let order = orders.get(("user1", "order-17")).await?;  // partition key and key
-let profile = profiles.get_stream("user1").await?;     // without partition keys: just the key
+orders.delete(("user1", "order-16")).await?;
+let (order, version) = orders.get_with_version(("user1", "order-17")).await?.unwrap();
+orders.replace(&order, version).await?;                // `Changed` if somebody saved it since
 
-let mut changes = Changes::new();
-changes.set(&orders, ("user1", "order-17"), bytes, DataType::Block)?;
-changes.delete(&orders, ("user1", "order-16"))?;
-changes.set(&profiles, "user1", bytes, DataType::Block)?;   // counts as the partition key `user1`
-db.commit(changes).await?;                             // all or nothing, one SSD, one flush
-
-let upload = profiles.upload("user1", stream, size).await?;
-let mut changes = Changes::new();
-changes.set_uploaded(&profiles, "user1", upload, data_type)?;
+let upload = photos.upload(("user1", "beach.jpg"), stream, size).await?;
+let mut changes = Changes::new();                      // all or nothing, one SSD, one flush
+changes.put(&orders, &order)?;
+changes.set_uploaded(&photos, ("user1", "beach.jpg"), upload)?;
 db.commit(changes).await?;
+let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 ```
 
 - **An address** is always written in the same way: a pair, or a single key. If it has the wrong number of
@@ -1447,13 +1435,15 @@ db.commit(changes).await?;
   hashes. Changes for another database are refused at `commit`.
 - **A collection is a small handle** that can be cloned and kept in a struct. It does not keep the database
   open. After `close`, it gives `Unavailable`. Memory and folders are free all the same.
+- **Saving while the database closes.** A commit either gets into the queue before that and is saved, or it
+  gives `Unavailable` and nothing has changed.
 - **`close`** waits for the commits that are in the queues and for a collection that is just being
   created or deleted, but never for a client. Uploads and downloads that have begun give an error.
 
 | Operation of the database | Result |
 |---|---|
 | `open(folder)`, `open_with(folders, options)` | Opens the database, creating it if needed. Each folder has a size limit |
-| `create_collection`, `collection`, `collections` | See above |
+| `create_collection`, `create_files`, `collection`, `files`, `names` | See above |
 | `delete_collection(name)` | Deletes a collection with everything in it, and gives whether there was one |
 | `commit(changes)` | Saves all of these changes, or none of them |
 | `compact()` | Forces a full compaction, and waits for it |
@@ -1468,15 +1458,10 @@ Planned are `keys()`, which gives all keys of a collection one at a time and in 
 **Keys and partition keys** can be any bytes. A program can also give text, which stands for its bytes in
 UTF-8.
 
-**Data types.** Every value has one. `block` means plain bytes, and anything else is a label.
-The database saves the type and gives it back, but does not check that the bytes match it.
-Replacing a value replaces its type as well. Any program can use its own labels. A later
-version could use them, for example to return part of a value labelled as JSON.
-
 ## HTTP API
 
-A sketch from before there were collections. Where the collection and the partition key go is settled when
-the server is built:
+A sketch from before there were collections and structs. Where the collection and the partition key go, and
+what becomes of the `Content-Type` now that there are no data types, is settled when the server is built:
 
 | Request | Effect |
 |---|---|
@@ -1518,7 +1503,8 @@ A last record of 12 zero bytes marks the end, so a file that was cut off is noti
 
 ## Query language
 
-This also needs a way to name the collection and the partition key.
+Another sketch from before there were collections and structs. It still needs a way to name the collection and
+the partition key, and data types do not exist any more.
 
 | Query | Effect | Compared with C++ |
 |---|---|---|
@@ -1553,7 +1539,8 @@ A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
 | `staticdb-files` | Everything that touches files: the disk, the page file with its places, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
 | `staticdb-disk` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores, collections and partition keys | Step 6 |
 | `staticdb-store` | The whole database: collections and addresses, and which store has what | What is inside a store | Step 6 |
-| `staticdb` | The API for programs, later the query language | Where data is | Step 1 |
+| `staticdb` | The API for programs: turns structs into bytes and back. Later the query language | Where data is | Step 1 |
+| `staticdb-derive` | The macro that says by which fields a struct is found | Everything else | Step 6 |
 | `staticdb-cli` | Command-line shell | | Step 1 |
 | `staticdb-server` | HTTP server, later replication and cluster | | Step 9 |
 | `staticdb-python` | Python package, using PyO3 | | Step 10 |
@@ -1594,8 +1581,10 @@ Roughly from the top layer down:
 
 | Crate | Module | Job |
 |---|---|---|
-| `staticdb` | `query` | Reads and runs the query language. Step 7 |
-| `staticdb-store` | `database`, `collection`, `changes` | What programs use |
+| `staticdb` | `database`, `collection`, `files`, `changes` | What programs use |
+| | `record` | Structs and their bytes |
+| | `query` | Reads and runs the query language. Step 7 |
+| `staticdb-store` | `database`, `collection`, `changes` | The same for bytes |
 | | `address` | Where an object is, and the key that the disk gets for it |
 | | `collections` | The collections that can be used, by their names |
 | | `partitions` | Which partition a key is in, and the table of who has which partition |
@@ -1624,7 +1613,7 @@ Roughly from the top layer down:
 | | `disk` | The only module that touches files. Tests swap in a fake one |
 | `staticdb-bitmap` | | The map of free slots |
 | `staticdb-types` | `hash`, `partition` | What is hashed in a key, and which partition that is |
-| | `object`, `error`, `bytes` | Objects with their versions and data types, all errors, and reading numbers from files |
+| | `object`, `error`, `bytes` | Keys, versions and numbers of commits, all errors, and reading numbers from files |
 
 ### Tokio and threads
 
@@ -1763,13 +1752,14 @@ There is one error type. The server turns it into HTTP codes:
 
 | Error | HTTP | Meaning |
 |---|---|---|
-| `Invalid` | 400 | Bad address, name, data type, query or import, two partition keys in one commit, or a size that does not match |
+| `Invalid` | 400 | Bad address, name, query or import, two partition keys in one commit, or a size that does not match |
 | `Input` | none | The value could not be read from its stream, usually because the client is gone |
 | `TooLarge` | 413 | The key, value or commit is over its limit |
 | `Damaged` | 500 | A checksum is wrong. The error names the file and position |
 | `ResultUnknown` | 500 | The change may or may not have been saved, or the collection created |
 | `NotSaved` | 503 | Writing failed and nothing changed. It is safe to try again |
-| `Changed` | 412 | The commit is based on an older version of an object. Nothing changed. Programs cannot get it before [step 11](#order-of-work) |
+| `Changed` | 412 | The commit is based on an older version of an object. Nothing changed |
+| `Struct` | 422 | A struct and its bytes do not fit together. The disk is not damaged |
 | `Unavailable` | 503 | The SSD is missing, its store has stopped accepting writes, or the database is closed |
 | `StoreFull` | 507 | The store is full. From step 6 on, the error names it |
 | `Io` | 500 | The disk could not be read or used |
@@ -1812,10 +1802,9 @@ two steps, but they are the hardest.
 5. **Large values and space limits.** Done. Large values are streamed in and out with little
    memory, each store stays under its size limit, and a full one can be emptied and used again.
    Tested on Windows only.
-6. **Several SSDs.** The code is done: a database uses all SSDs that it gets. The library is split into
-   several crates. Tested on Windows only, and with only one real SSD. Before step
-   7, it is made simpler with [collections and partition keys](#planned-collections-and-partition-keys).
-   It counts as done once that is built and tested.
+6. **Several SSDs.** Done. A database uses all SSDs that it gets. The library is split into several crates, and
+   was made simpler with [collections, partition keys and structs](#planned-collections-and-partition-keys).
+   Tested on Windows only, and with only one real SSD.
 7. **Database API and query language.**
    Done when every query above works, and bad input and old C++ databases give a clear error.
 8. **Command-line shell.**
@@ -1851,7 +1840,7 @@ the disk that the folder is on.
 - **Damaged bytes.** Flip single bytes. Opening must fail, except in the last group,
   which must be reported as unfinished. A wrong value must never be returned.
 - **Any bytes.** Store empty values, every possible byte, and copies of StaticDB's own files,
-  then cut the WAL inside them. Values and data types must come back unchanged, and nothing
+  then cut the WAL inside them. Values must come back unchanged, and nothing
   inside a value may ever be taken for a real group.
 - **Failed writes.** Make writes and flushes fail partway. The store must follow the
   rules above and never lose an earlier commit.
@@ -1911,6 +1900,8 @@ These need nothing above them:
 - **In one group.** A hundred commits are based on the same version, and one of them is saved. Each is
   based on the one before, with failing ones in between.
 - **Failures.** Fail at every step of saving a group with checks.
+- **With the whole database.** Tasks raise the same numbers in several collections, also while collections are
+  deleted, disks are full and the power goes off. After opening again, old versions still never fit.
 - **Nothing is lost.** Many tasks raise the same few numbers by reading, checking and trying again, while
   tables are saved and merged all the time. At the end, the numbers have to be exactly right. The same
   with failures and power cuts, where only the last save of each number may be unknown.
@@ -1997,6 +1988,11 @@ These need nothing above them:
   disks, and commits go on with all collections that can be used. What was deleted for sure never comes
   back, and all others keep every confirmed commit. Commits, slow reads and deletes at the same time, and a
   commit that stands still in the middle.
+- **Closing while others save.** Every commit is either saved and answered before `close` returns, or gives
+  `Unavailable` and has changed nothing. `close` waits for nobody who stands still.
+- **Structs.** All kinds of fields there and back, empty ones and ones over 256 KiB. Fields that are added, gone
+  or have another type. Structs that do not fit their collection, or whose keys are empty. The saved bytes are
+  compared with fixed ones. Wrong structs do not compile, and the message says why.
 - **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
   kept after closing. Closing while uploads stand still and tasks commit and read.
 
@@ -2017,8 +2013,8 @@ These need nothing above them:
   objects in several of them, large values are uploaded for one disk and used on another one, disks are nearly full or
   left out, and each life ends in a crash. Then everything on all disks is compared with the model. 120 of
   them, with six lives each, are part of the usual tests. `WORLDS=<first>..<last>` does
-  more. By hand, 3,200 were done, with 360,000 confirmed commits and 11,600 deleted collections. Nothing was
-  lost, and nothing came back.
+  more. By hand, 4,400 were done, with 493,000 confirmed commits and 15,900 deleted collections. In the last 1,200,
+  14,000 commits were based on a version. Nothing was lost, and nothing came back.
 - **With threads.** Tasks change objects in two collections all the time, and others create collections and
   use them at once.
 - **Deliberate breaks.** Thirty-one rules about folders, partitions, collections and commits were broken, one
@@ -2027,7 +2023,8 @@ These need nothing above them:
   twenty-six at once, and the last two after tests for them were added. Of forty rules about deleting, the
   tests noticed thirty-seven at once and two after a test for them was added. The last one, that nothing can
   come between looking whether a collection is there and sending the commit, is only noticed if that moment
-  is made longer.
+  is made longer. Of thirty-six rules about structs, versions, closing and the new formats, the tests noticed
+  thirty-three at once, and the last three after tests for them were added.
 - **Speed.** Measure writes with one, two and more SSDs. This is the check that several
   SSDs actually help.
 

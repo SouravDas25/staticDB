@@ -24,63 +24,23 @@ use staticdb_disk::{BufferPool, Recovery, Status};
 use staticdb_files::RealDisk;
 use staticdb_types::Error;
 
-/// An open database.
-///
-/// It works with any async runtime. To use it from several tasks, put it in an [`Arc`].
-///
-/// ```no_run
-/// # use staticdb_store as staticdb;
-/// # async fn example() -> Result<(), staticdb::Error> {
-/// use staticdb::{Changes, Database, DataType, Keys};
-///
-/// let database = Database::open("my-data").await?;
-/// let users = database.create_collection("users", Keys::Plain).await?;
-/// let orders = database.create_collection("orders", Keys::WithPartition).await?;
-///
-/// // Both have the partition key `user1`, so they can be saved together.
-/// let mut changes = Changes::new();
-/// changes.set(&users, "user1", *b"Ana", DataType::label("text/plain")?)?;
-/// changes.set(&orders, ("user1", "order-17"), *b"2 lamps", DataType::Block)?;
-/// database.commit(changes).await?;
-///
-/// let user = users.get("user1").await?.expect("it was just saved");
-/// assert_eq!(&user.bytes[..], b"Ana");
-/// database.close().await;
-/// # Ok(())
-/// # }
-/// ```
+/// An open database. It works with any async runtime.
 pub struct Database {
     router: Arc<Router>,
 }
 
 impl Database {
-    /// Opens the database in this folder, and makes a new one if there is none. It may take
-    /// 80% of the disk.
-    ///
-    /// # Errors
-    ///
-    /// The same as for [`Database::open_with`].
+    /// Opens the database in this folder, and makes a new one if there is none.
     pub async fn open(folder: impl AsRef<Path>) -> Result<Self, Error> {
         let folder = Folder::new(folder.as_ref());
         Self::open_with([folder], Options::default()).await
     }
 
-    /// Opens the database that is spread over these folders, and makes a new one if there is
-    /// none. Their order does not matter. Each volume should have one of them.
+    /// Opens the database that is spread over these folders, and makes a new one if there is none.
+    /// Their order does not matter.
     ///
     /// Which folder has what is decided when the database is made, and never changes. So it always
     /// needs the same folders, and no other one can be added later.
-    ///
-    /// # Errors
-    ///
-    /// * [`Error::Locked`]: one of the folders is already in use.
-    /// * [`Error::Missing`]: a folder of the database was not given. See
-    ///   [`Options::without_missing`].
-    /// * [`Error::Damaged`]: a file does not contain what was written to it.
-    /// * [`Error::Invalid`]: the folders do not belong together, one of them is empty and the others
-    ///   are not, a limit is below 4 GiB, or the database is from a newer version that divides its
-    ///   keys in another way.
-    /// * [`Error::Io`]: a folder cannot be used.
     pub async fn open_with(
         folders: impl IntoIterator<Item = Folder>,
         options: Options,
@@ -149,24 +109,13 @@ impl Database {
         result.await.map_err(stopped)?
     }
 
-    /// Creates a collection with this name. If there is one already with the same kind of keys, this
-    /// gives that one. The name is text of 1 to 255 bytes without control characters.
+    /// Creates a collection with this name. If there is one already with the same kind of keys,
+    /// this gives that one.
     ///
-    /// Once this returns `Ok`, the collection is on every SSD, and survives a crash or power cut.
-    /// If the caller stops waiting, it is created all the same.
-    ///
-    /// # Errors
-    ///
-    /// * [`Error::Invalid`]: this cannot be a name, or there is a collection with this name and
-    ///   another kind of keys.
-    /// * [`Error::ResultUnknown`]: it is not there now, but it can be there once another one was
-    ///   created or deleted, or the database was opened again. Creating the same one again finishes
-    ///   it.
-    /// * [`Error::NotSaved`]: there was no thread for it, and nothing has changed.
-    /// * [`Error::Missing`]: this is not possible while a store is missing.
-    /// * [`Error::Unavailable`]: nothing has changed. A flush has failed before, so the database
-    ///   has to be opened again.
-    /// * [`Error::TooLarge`]: there are 10,000 collections already.
+    /// Once this returns `Ok`, the collection is on every SSD. If the caller stops waiting, it is
+    /// created all the same. After [`Error::ResultUnknown`], it is not there now, but it can be
+    /// there once another one was created or deleted, or the database was opened again. Creating
+    /// the same one again finishes it.
     pub async fn create_collection(&self, name: &str, keys: Keys) -> Result<Collection, Error> {
         let entry = self.router.create_collection(name, keys).await?;
         Ok(Collection::new(&self.router, entry))
@@ -174,20 +123,13 @@ impl Database {
 
     /// Deletes the collection with this name and all that is in it. Gives `false` if there is none.
     ///
-    /// Once this returns `Ok`, it is gone for ever, however much was in it. The space is freed in the
-    /// background. A new collection with the same name is empty. Whoever still has a [`Collection`] of
-    /// the deleted one gets [`Error::Invalid`], and so do commits that have not begun yet. Those that
-    /// have are finished. If the caller stops waiting, the collection is deleted all the same.
+    /// Once this returns `Ok`, it is gone for ever. The space is freed in the background. Commits
+    /// that have begun are finished, and later ones give [`Error::Invalid`]. If the caller stops
+    /// waiting, the collection is deleted all the same.
     ///
-    /// # Errors
-    ///
-    /// * [`Error::NotSaved`]: nothing has changed, and the collection can still be used.
-    /// * [`Error::ResultUnknown`]: nobody can use it any more, but it can be there again after the
-    ///   database was opened again. Deleting it again finishes it, and gives `false` then. So does
-    ///   creating or deleting another one.
-    /// * [`Error::Missing`]: this is not possible while a store is missing.
-    /// * [`Error::Unavailable`]: nothing has changed. A flush has failed before, so the database
-    ///   has to be opened again.
+    /// After [`Error::ResultUnknown`], nobody can use it any more, but it can be there again after
+    /// the database was opened again. Deleting it again finishes it, and gives `false` then. So
+    /// does creating or deleting another one.
     pub async fn delete_collection(&self, name: &str) -> Result<bool, Error> {
         self.router.delete_collection(name).await
     }
@@ -207,44 +149,21 @@ impl Database {
             .collect()
     }
 
-    /// Saves all of these changes together or none of them. Once it returns `Ok`, they survive a
-    /// crash or power cut.
+    /// Saves all of these changes together or none of them. Commits that are waiting at the same
+    /// time are saved with one flush.
     ///
-    /// Commits that are waiting at the same time are saved with one flush.
+    /// If the caller stops waiting, a commit that is already queued is still saved. Only one with
+    /// checks may need another try, and then it is not.
     ///
-    /// If the caller stops waiting, a commit that is already queued is still saved.
-    ///
-    /// # Errors
-    ///
-    /// * [`Error::NotSaved`]: nothing changed, and it is safe to try again. To do so,
-    ///   keep a clone of the changes.
-    /// * [`Error::StoreFull`]: nothing changed. Deleting still works.
-    /// * [`Error::TooLarge`]: a value is over [`Options::largest_value`], or the places of all
-    ///   large values together do not fit in one commit.
-    /// * [`Error::Invalid`]: a collection or an uploaded value is from another database, or a
-    ///   collection was deleted.
-    /// * [`Error::ResultUnknown`]: opening the database again shows whether it was saved.
-    /// * [`Error::Unavailable`]: nothing changed. The folder for this partition key is missing, the
-    ///   database has to be opened again, or a collection may be deleted, which only a missing folder
-    ///   could tell.
+    /// Only after [`Error::ResultUnknown`], opening the database again has to show whether it was
+    /// saved. After every other error, nothing has changed. [`Error::Unavailable`] can also mean
+    /// that a collection may be deleted, which only a missing folder could tell.
     pub async fn commit(&self, changes: Changes) -> Result<(), Error> {
-        let Some((common, changes)) = changes.for_disk(&self.router)? else {
-            return Ok(());
-        };
-        let result = self.router.commit(common, changes).await;
-        self.router.count_refused(result)
+        self.router.commit(changes).await
     }
 
-    /// Merges everything, so that replaced and deleted data takes no space any more. It
-    /// goes on by itself all the time, so this is rarely needed.
-    ///
-    /// It takes as long as writing everything again, except for large values, which free
-    /// their space at once anyway. Reads and commits still work.
-    ///
-    /// # Errors
-    ///
-    /// Fails if something could not be read or written. Nothing is lost. A table that is
-    /// damaged is left as it is, and that is not an error.
+    /// Merges everything, so that replaced and deleted data takes no space any more. It goes on by
+    /// itself all the time, so this is rarely needed. A table that is damaged is left as it is.
     pub async fn compact(&self) -> Result<(), Error> {
         // All of them work at the same time.
         let stores = self.router.stores().iter();
@@ -256,12 +175,8 @@ impl Database {
         all
     }
 
-    /// Changes how many bytes the store with this number may take. It can also be less than it
-    /// takes now. Then the store is full until enough is deleted. Nothing moves to other stores.
-    ///
-    /// # Errors
-    ///
-    /// Fails if it is less than 4 GiB, or if there is no such store.
+    /// Changes how many bytes the store with this number may take. If it is less than it takes now,
+    /// the store is full until enough is deleted.
     pub fn set_limit(&self, store: u32, limit: u64) -> Result<(), Error> {
         self.router.numbered(store)?.set_limit(limit)
     }
@@ -297,11 +212,12 @@ impl Database {
 
     /// Saves the commits that are waiting and unlocks the folders. A [`Collection`] that somebody
     /// still has does not keep them locked. It gives [`Error::Unavailable`] from now on, and so do
-    /// reads and uploads that have begun, if they still need the disk.
+    /// reads and uploads that have begun, if they still need the disk. Commits that are not in the
+    /// queue yet give it too, and have changed nothing.
     ///
-    /// Dropping the database does the same in the background, but then reads and uploads that have
-    /// begun keep the folders locked until they end. No confirmed commit is lost either way, but
-    /// only after `close` is it certain that the folders can be opened again.
+    /// Dropping the database does the same in the background, but then reads, uploads and commits
+    /// that have begun keep the folders locked until they end. No confirmed commit is lost either
+    /// way, but only after `close` is it certain that the folders can be opened again.
     pub async fn close(self) {
         self.router.finish_list().await;
         self.router.end();

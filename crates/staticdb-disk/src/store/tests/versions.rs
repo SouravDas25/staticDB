@@ -109,6 +109,6 @@ fn a_read_that_looks_again_gives_the_new_version() {
     let Some((value, version)) = store.shared().search(&search, &mut file).unwrap() else {
         panic!("it has a new value");
     };
-    assert_eq!(read(value, &mut file).bytes[..], [2; BIG]);
+    assert_eq!(read(value, &mut file)[..], [2; BIG]);
     assert_eq!(version, Version(CommitNo(3)));
 }

@@ -48,7 +48,7 @@ fn delete(key: &str) -> Changes {
 
 fn uploaded(key: &str, value: Upload) -> Changes {
     let mut changes = Changes::new();
-    changes.set_uploaded(key, value, DataType::Block).unwrap();
+    changes.set_uploaded(key, value).unwrap();
     changes
 }
 
@@ -101,7 +101,7 @@ fn the_file_stays_as_long_after_a_failed_commit() {
 
     let (store, _) = open(&disk.after_kill(), SMALL);
     let found = store.shared().get(b"large");
-    let Ok(Answer::Known(Some((Value::Large(_, value), _)))) = found else {
+    let Ok(Answer::Known(Some((Value::Large(value), _)))) = found else {
         panic!("this disk has the whole commit");
     };
     let mut found = Vec::new();
@@ -121,7 +121,7 @@ fn the_file_stays_as_long_after_a_failed_merge() {
     let mut changes = Changes::new();
     for number in 0..40 {
         let key = format!("key{number}");
-        changes.set(&key, vec![1; 9000], DataType::Block).unwrap();
+        changes.set(&key, vec![1; 9000]).unwrap();
     }
     store.commit(&[changes]).unwrap();
     store.save_early().unwrap();

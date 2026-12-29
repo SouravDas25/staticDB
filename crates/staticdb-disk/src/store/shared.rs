@@ -24,8 +24,7 @@ use staticdb_files::{
     room_for,
 };
 use staticdb_types::{
-    Bound, ClearingNo, CommitNo, DataType, Error, HashedKey, Key, KeyHash, KeyHasher, Object,
-    Version,
+    Bound, ClearingNo, CommitNo, Error, HashedKey, Key, KeyHash, KeyHasher, Version,
 };
 
 use super::layers::Layers;
@@ -94,8 +93,8 @@ pub struct Shared {
 /// The value of a key.
 #[derive(Debug, Clone)]
 pub enum Value {
-    Small(Object),
-    Large(DataType, Arc<Place>),
+    Small(Arc<[u8]>),
+    Large(Arc<Place>),
 }
 
 /// What a store has for a key, if there is something.
@@ -208,11 +207,11 @@ impl Shared {
             return Some(None);
         };
         let value = match stored {
-            Stored::Small(object) => Value::Small(object),
-            Stored::Large(pointer) => {
+            Stored::Small(bytes) => Value::Small(bytes),
+            Stored::Large(owner) => {
                 let id = self.hasher.id(key);
                 let values = self.large.read().unwrap_or_else(PoisonError::into_inner);
-                Value::Large(pointer.data_type, values.get(id, pointer.owner)?)
+                Value::Large(values.get(id, owner)?)
             }
         };
         Some(Some((value, version)))

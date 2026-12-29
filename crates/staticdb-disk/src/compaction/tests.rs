@@ -9,7 +9,7 @@ use staticdb_files::PAGES;
 use staticdb_files::fake::FakeDisk;
 use staticdb_files::testing::{self, SLOT, slots_for};
 use staticdb_types::testing::{ODD_GROUP, Random, in_group, odd_key};
-use staticdb_types::{DataType, HashedKey, Key, KeyHash};
+use staticdb_types::{HashedKey, Key, KeyHash};
 
 const SMALL: Limits = Limits {
     new_tables: 3,
@@ -67,7 +67,6 @@ impl Bench {
         for ((_, key), (commit_no, value)) in &sorted {
             let entry = Entry {
                 kind: value.as_ref().map_or(Kind::Delete, |_| Kind::Put),
-                data_type: &DataType::Block,
                 bytes: value.as_deref().unwrap_or_default(),
             };
             let key = self.hasher.with_hashes(key);
@@ -195,7 +194,7 @@ impl Bench {
 
 fn bytes_of(stored: Stored) -> Vec<u8> {
     match stored {
-        Stored::Small(object) => object.bytes.to_vec(),
+        Stored::Small(bytes) => bytes.to_vec(),
         Stored::Large(_) => panic!("there are no large values here"),
     }
 }

@@ -21,9 +21,9 @@ use crate::manifest::MANIFEST;
 use crate::stored::Stored;
 use crate::wal;
 use staticdb_files::Disk;
-use staticdb_types::{ClearingNo, CommitNo, DataType, Error, Key, MAX_KEY, Object, Version};
+use staticdb_types::{ClearingNo, CommitNo, Error, Key, MAX_KEY, Version};
 
-use checks::{Caller, Told, look_up, send};
+use checks::{Told, look_up, send, told};
 use clearing::{Gone, check_cleared};
 
 use crate::entries::write_commits;
@@ -102,7 +102,7 @@ fn wal_files(disk: &FakeDisk) -> Vec<String> {
 
 fn set(key: impl AsRef<[u8]>, value: &[u8]) -> Changes {
     let mut changes = Changes::new();
-    changes.set(key, value, DataType::Block).unwrap();
+    changes.set(key, value).unwrap();
     changes
 }
 
@@ -127,7 +127,6 @@ fn random_changes(random: &mut Random) -> Changes {
 }
 
 fn changes_up_to(random: &mut Random, most: usize) -> Changes {
-    let types = ["block", "text/plain", "image/png"];
     let mut changes = Changes::new();
     for _ in 0..=random.below(3) {
         let key = random_key(random.below(RANDOM_KEYS));
@@ -140,8 +139,7 @@ fn changes_up_to(random: &mut Random, most: usize) -> Changes {
                 2 => random.below(700),
                 _ => random.below(most),
             };
-            let data_type = DataType::label(types[random.below(3)]).unwrap();
-            changes.set(&key, random.bytes(size), data_type).unwrap();
+            changes.set(&key, random.bytes(size)).unwrap();
         }
     }
     changes
@@ -203,7 +201,7 @@ fn check_keys(store: &Store, keys: impl IntoIterator<Item = Key>, expected: &Obj
 }
 
 /// What a program sees for a key: the object and its version, if there is one.
-type Seen = Option<(Object, Version)>;
+type Seen = Option<(Arc<[u8]>, Version)>;
 
 /// Reads the way a program does.
 fn read_key(store: &Store, key: &[u8], file: &mut PageFile) -> Seen {
@@ -261,7 +259,7 @@ fn judge(
                 last.0 += 1;
                 now = versions_after(&now, std::slice::from_ref(changes), last);
                 if let Told::Saved(version) = told {
-                    assert_eq!(*version, checks.as_ref().map(|_| Version(last)));
+                    assert_eq!(*version, Version(last));
                 }
             }
             Told::Changed => assert!(!holds, "nothing had changed"),
@@ -297,7 +295,7 @@ fn commit_checked(
     }
     save_table_if_full(store)?;
     store.save(commits);
-    let told = callers.iter_mut().map(Caller::told);
+    let told = callers.iter_mut().map(told);
     Ok(told.map(|told| told.expect("it is answered")).collect())
 }
 
@@ -316,7 +314,7 @@ fn change_in(collections: [u64; 2], random: &mut Random, changes: &mut Changes) 
         let most = [20, 700, 10_000][random.below(3)];
         let size = random.below(most);
         let value = random.bytes(size);
-        changes.set(key, value, DataType::Block).unwrap();
+        changes.set(key, value).unwrap();
     }
 }
 
@@ -499,8 +497,9 @@ fn live(seed: u64) -> [u64; COUNTS] {
                                 }
                                 saved += 1;
                             }
-                            for told in told {
-                                held += u64::from(matches!(told, Told::Saved(Some(_))));
+                            for (told, (_, checks)) in told.into_iter().zip(&group) {
+                                let is_saved = matches!(told, Told::Saved(_));
+                                held += u64::from(is_saved && checks.is_some());
                                 changed += u64::from(told == Told::Changed);
                                 looked_again += u64::from(told == Told::LookAgain);
                             }
@@ -607,7 +606,7 @@ fn on_threads<T: Send + Sync + std::fmt::Debug, const N: usize>(
 #[test]
 fn power_cut_at_every_step() {
     let work = |disk: &FakeDisk| -> (Objects, Objects) {
-        let mut random = Random(7);
+        let mut random = Random(8);
         let mut sure = Objects::new();
         let Ok((mut store, _)) = open(disk, SMALL) else {
             return (sure.clone(), sure);
@@ -667,9 +666,8 @@ fn sample() -> (FakeDisk, Vec<u8>, usize, Objects, Objects) {
     let before = objects(&store);
     let start = disk.read(FIRST_WAL).len();
     let mut last = changes_up_to(&mut random, 3000);
-    last.set("empty", *b"", DataType::Block).unwrap();
-    last.set("photo", *b"\x89PNG", DataType::label("image/png").unwrap())
-        .unwrap();
+    last.set("empty", *b"").unwrap();
+    last.set("photo", *b"\x89PNG").unwrap();
     store.commit(&[last, set("another", b"commit")]).unwrap();
     let bytes = disk.read(FIRST_WAL);
     let complete = objects(&store);
@@ -1068,7 +1066,7 @@ fn before_merging() -> (FakeDisk, Objects) {
         for number in 0..4 {
             let key = format!("key{}", (number * 7 + round * 3) % 40);
             let value = vec![round; 1700];
-            changes.set(&key, value, DataType::Block).unwrap();
+            changes.set(&key, value).unwrap();
         }
         changes.delete(format!("key{round}")).unwrap();
         commit(&mut store, &[changes]).unwrap();
@@ -1178,7 +1176,7 @@ fn a_value_that_was_just_replaced_is_looked_up_again() {
     let Some(value) = shared.search(&search, &mut file).unwrap() else {
         panic!("it has a new value");
     };
-    assert_eq!(read(value.0, &mut file).bytes[..], [2; 50_000]);
+    assert_eq!(read(value.0, &mut file)[..], [2; 50_000]);
     assert_eq!(value.1, Version(CommitNo(2)));
 
     let mut delete = Changes::new();
@@ -1268,12 +1266,12 @@ fn values_are_never_taken_for_commits() {
         ("empty", &Vec::new()),
         ("store", &disk.read(STORE)),
     ] {
-        changes.set(key, &value[..], DataType::Block).unwrap();
+        changes.set(key, &value[..]).unwrap();
     }
     let before = objects(&store);
     store.commit(&[changes]).unwrap();
     let complete = objects(&store);
-    assert_eq!(complete[&b"own"[..]].bytes[..], own);
+    assert_eq!(complete[&b"own"[..]][..], own);
 
     let bytes = disk.read(FIRST_WAL);
     for cut in own.len()..=bytes.len() {
@@ -1335,9 +1333,7 @@ fn check_whole_commits(settings: Settings) {
     let commit_all = |store: &mut Store, number: u32| {
         let mut changes = Changes::new();
         for key in &keys {
-            changes
-                .set(key, number.to_le_bytes(), DataType::Block)
-                .unwrap();
+            changes.set(key, number.to_le_bytes()).unwrap();
         }
         while store.must_wait() {
             std::thread::yield_now();
@@ -1393,7 +1389,7 @@ fn check_whole_commits(settings: Settings) {
 
 fn small(stored: Stored) -> Arc<[u8]> {
     match stored {
-        Stored::Small(object) => object.bytes,
+        Stored::Small(bytes) => bytes,
         Stored::Large(_) => panic!("there are no large values here"),
     }
 }
@@ -1441,7 +1437,7 @@ fn check_layers_and_commits(settings: Settings) {
     let commit = |store: &mut Store, number: u64| {
         let mut changes = set("last", &number.to_le_bytes());
         let key = format!("commit{number}");
-        changes.set(&key, [], DataType::Block).unwrap();
+        changes.set(&key, []).unwrap();
         store.commit(&[changes]).unwrap();
     };
     commit(&mut store, 1);
@@ -1518,7 +1514,7 @@ fn any_bytes_come_back(large: Settings, small: Settings) {
         for key in keys {
             let is_large = random.chance(10) || key.len() == MAX_KEY;
             let value = random.bytes(if is_large { 9000 } else { 200 });
-            changes.set(key, value, DataType::Block).unwrap();
+            changes.set(key, value).unwrap();
         }
         *expected = after(expected, std::slice::from_ref(&changes));
         commit(store, &[changes]).unwrap();

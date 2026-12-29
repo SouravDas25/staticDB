@@ -1,13 +1,12 @@
 //! Writes a new sorted table.
 
-use std::collections::HashMap;
 use std::io;
 
 use super::filter::Filter;
 use super::index::Index;
-use super::{BLOCK, Entry, Head, Kind, NO_START, ObjectHead, START_SIZE, Table, write_labels};
+use super::{BLOCK, Entry, Head, Kind, NO_START, ObjectHead, START_SIZE, Table};
 use staticdb_files::{PageFile, Pages, Room, Unflushed, WriteError, Writing};
-use staticdb_types::{CommitNo, DataType, HashedKey, KeyHash};
+use staticdb_types::{CommitNo, HashedKey, KeyHash};
 
 /// How much is written at once: 64 blocks, or nearly 256 KiB.
 const WRITE_SIZE: usize = 64 * BLOCK;
@@ -35,8 +34,6 @@ pub struct Builder<'a> {
     objects_size: u64,
     last_hash: Option<KeyHash>,
     index: Index,
-    labels: Vec<DataType>,
-    label_numbers: HashMap<DataType, usize>,
     /// The hashes of all keys, if there will be a filter.
     keys: Option<Vec<u64>>,
     object_head: Vec<u8>,
@@ -82,8 +79,6 @@ impl<'a> Builder<'a> {
             objects_size: 0,
             last_hash: None,
             index: Index::default(),
-            labels: Vec::new(),
-            label_numbers: HashMap::new(),
             keys: has_filter.then(Vec::new),
             object_head: Vec::new(),
         }
@@ -99,7 +94,6 @@ impl<'a> Builder<'a> {
         self.start_object(key)?;
         let head = ObjectHead {
             kind: entry.kind,
-            data_type: self.label_number(entry.data_type),
             key_length: key.key.len(),
             commit_no,
             value_length: entry.bytes.len(),
@@ -153,19 +147,6 @@ impl<'a> Builder<'a> {
                 .add(self.number, key.hash, has_same_hash.then_some(key.key));
         }
         Ok(())
-    }
-
-    fn label_number(&mut self, data_type: &DataType) -> usize {
-        if *data_type == DataType::Block {
-            return 0;
-        }
-        if let Some(&number) = self.label_numbers.get(data_type) {
-            return number;
-        }
-        self.labels.push(data_type.clone());
-        self.label_numbers
-            .insert(data_type.clone(), self.labels.len());
-        self.labels.len()
     }
 
     /// Adds bytes of an object to the blocks.
@@ -227,23 +208,18 @@ impl<'a> Builder<'a> {
             objects_size: self.objects_size,
             first_commit: self.first_commit,
             index: std::mem::take(&mut self.index),
-            labels: std::mem::take(&mut self.labels),
             filter: Filter::new(self.keys.as_deref().unwrap_or_default()),
         };
         let mut parts = Vec::new();
         head.index.write(&mut parts);
         let index = parts.len();
-        write_labels(&mut parts, &head.labels);
-        let labels = parts.len() - index;
         parts.extend_from_slice(&head.filter.0);
-        let filter = parts.len() - index - labels;
         for data in parts.chunks(BLOCK) {
             self.waiting.extend_from_slice(data);
             self.finish_block()?;
         }
         // The last block is as long as this.
-        let footer = head.write_footer(index, labels, filter);
-        self.waiting.extend_from_slice(&footer);
+        self.waiting.extend_from_slice(&head.write_footer(index));
         self.write_waiting()
     }
 }

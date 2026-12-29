@@ -13,7 +13,7 @@ use staticdb_files::{Lock, Place, SaveError};
 use staticdb_types::{CommitNo, Error, KeyId, Version};
 use tokio::sync::oneshot;
 
-use super::checks::{Attempt, Newest, Tried, Verified};
+use super::checks::{Looked, Newest, Tried, Verified};
 use super::layers::{FullTable, Recent};
 use super::shared::{Shared, lock};
 
@@ -23,50 +23,43 @@ pub(super) const MOST_WAITING: usize = 1;
 /// A commit that somebody wants to be saved.
 pub struct Waiting {
     pub changes: Changes,
-    pub ticket: Ticket,
+    /// It is only saved if these checks still hold.
+    pub looked: Looked,
+    /// Tells whoever waits for it what becomes of it.
+    pub reply: oneshot::Sender<Result<Tried, Error>>,
     /// Set if it is certain already that it will not be saved.
     pub refused: Option<Error>,
 }
 
-/// Waits for the result of a commit.
-pub type Reply = oneshot::Sender<Result<(), Error>>;
-
-/// Who has to know what becomes of a commit.
-pub enum Ticket {
-    /// It has no checks.
-    Own(Reply),
-    /// It is only saved if its checks hold.
-    Checked(Box<Attempt>),
-}
-
 impl Waiting {
-    pub const fn new(changes: Changes, ticket: Ticket) -> Self {
+    pub const fn new(
+        changes: Changes,
+        looked: Looked,
+        reply: oneshot::Sender<Result<Tried, Error>>,
+    ) -> Self {
         Self {
             changes,
-            ticket,
+            looked,
+            reply,
             refused: None,
         }
     }
 
     /// Says that it is saved with this number, or that its checks have failed.
     fn answer(self, number: Option<CommitNo>) {
+        let saved = number.map(|number| Tried::Saved(Version(number)));
         // The caller may have stopped waiting.
-        match self.ticket {
-            Ticket::Own(reply) => drop(reply.send(Ok(()))),
-            Ticket::Checked(attempt) => {
-                let saved = number.map(|number| Tried::Saved(Version(number)));
-                drop(attempt.reply.send(saved.ok_or(Error::Changed)));
-            }
-        }
+        let _ = self.reply.send(saved.ok_or(Error::Changed));
     }
 
     /// Says that it is not saved.
     pub fn refuse(self, error: &Error) {
-        let error = error.clone();
-        match self.ticket {
-            Ticket::Own(reply) => drop(reply.send(Err(error))),
-            Ticket::Checked(attempt) => drop(attempt.reply.send(Err(error))),
-        }
+        let _ = self.reply.send(Err(error.clone()));
+    }
+
+    /// Gives it back, because nobody can tell without the disk whether its checks hold.
+    fn look_again(self) {
+        let _ = self.reply.send(Ok(Tried::LookAgain(self.changes)));
     }
 }
 
@@ -155,12 +148,9 @@ impl Store {
                 waiting.refuse(&error);
                 continue;
             }
-            let verified = match (&waiting.ticket, &newest) {
-                (Ticket::Checked(attempt), Some(newest)) => {
-                    newest.verify(&attempt.looked, &self.shared.hasher)
-                }
-                _ => Verified::Yes,
-            };
+            let verified = newest.as_ref().map_or(Verified::Yes, |newest| {
+                newest.verify(&waiting.looked, &self.shared.hasher)
+            });
             match verified {
                 Verified::Yes => {
                     // The others get no number, because the WAL has no gaps.
@@ -171,7 +161,7 @@ impl Store {
                     admitted.push((waiting, Some(last)));
                 }
                 Verified::No => admitted.push((waiting, None)),
-                Verified::Unknown => look_again(waiting),
+                Verified::Unknown => waiting.look_again(),
             }
         }
         admitted
@@ -229,7 +219,7 @@ impl Store {
             return Vec::new();
         }
         let new = |change: &KeyChange| match change {
-            KeyChange::SetLarge(_, large) => Some(Arc::clone(large)),
+            KeyChange::SetLarge(large) => Some(Arc::clone(large)),
             KeyChange::Set(_) | KeyChange::Delete => None,
         };
         let changes = changes().flat_map(Changes::iter);
@@ -314,14 +304,6 @@ impl Store {
 fn saved(group: &[Numbered]) -> impl Iterator<Item = (CommitNo, &Changes)> {
     let all = group.iter();
     all.filter_map(|(waiting, number)| Some(((*number)?, &waiting.changes)))
-}
-
-/// Gives a commit back, because nobody can tell without the disk whether its checks hold.
-fn look_again(waiting: Waiting) {
-    if let Ticket::Checked(attempt) = waiting.ticket {
-        // The caller may have stopped waiting.
-        let _ = attempt.reply.send(Ok(Tried::LookAgain(waiting.changes)));
-    }
 }
 
 /// The error for a commit that was not even tried to be written, because its group failed.

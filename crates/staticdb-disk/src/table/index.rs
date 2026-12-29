@@ -81,9 +81,10 @@ impl Index {
         }
     }
 
-    /// Reads an index for a table with this many blocks of objects.
-    pub fn read(input: &mut Input<'_>, blocks: u32) -> Result<Self, Problem> {
+    /// Reads an index for a table with this many blocks of objects. There can be nothing after it.
+    pub fn read(bytes: &[u8], blocks: u32) -> Result<Self, Problem> {
         const SHORT: Problem = "a table's index is cut off";
+        let mut input = Input(bytes);
         let count = input.short().ok_or(SHORT)?;
         let mut index = Self::default();
         let mut next_block = 0;
@@ -108,6 +109,9 @@ impl Index {
             index.add(block, hash, key);
             next_block = block + 1;
         }
+        if !input.0.is_empty() {
+            return Err("a table's index is too long");
+        }
         index.hashes.shrink_to_fit();
         index.blocks.shrink_to_fit();
         index.keys.shrink_to_fit();
@@ -127,13 +131,6 @@ impl Index {
 mod tests {
     use super::*;
     use staticdb_types::testing::{Random, odd_key};
-
-    fn read(bytes: &[u8], blocks: u32) -> Result<Index, Problem> {
-        let mut input = Input(bytes);
-        let index = Index::read(&mut input, blocks)?;
-        assert!(input.0.is_empty());
-        Ok(index)
-    }
 
     /// Checks every key, also missing ones, against a list of what starts where.
     #[test]
@@ -173,7 +170,7 @@ mod tests {
 
             let mut bytes = Vec::new();
             index.write(&mut bytes);
-            assert_eq!(read(&bytes, block + 1).unwrap(), index);
+            assert_eq!(Index::read(&bytes, block + 1).unwrap(), index);
 
             for hash in 0..=2 * hashes as u64 + 1 {
                 for number in 0..=100 {
@@ -198,7 +195,7 @@ mod tests {
         let mut bytes = Vec::new();
         index.write(&mut bytes);
         assert_eq!(bytes.len(), 2 + 9 * 1000);
-        assert_eq!(read(&bytes, 1000).unwrap().memory(), 8 * 1000);
+        assert_eq!(Index::read(&bytes, 1000).unwrap().memory(), 8 * 1000);
     }
 
     #[test]
@@ -209,17 +206,18 @@ mod tests {
         index.add(7, KeyHash(6), None);
         let mut bytes = Vec::new();
         index.write(&mut bytes);
-        assert_eq!(read(&bytes, 8).unwrap(), index);
-        assert!(read(&bytes, 7).is_err());
+        assert_eq!(Index::read(&bytes, 8).unwrap(), index);
+        assert!(Index::read(&bytes, 7).is_err());
         for cut in 0..bytes.len() {
-            assert!(read(&bytes[..cut], 8).is_err(), "cut {cut}");
+            assert!(Index::read(&bytes[..cut], 8).is_err(), "cut {cut}");
         }
+        assert!(Index::read(&[&bytes[..], &[0]].concat(), 8).is_err());
         for at in 0..bytes.len() {
             for value in [0, 1, 0x7F, 0xFF] {
                 let mut bad = bytes.clone();
                 bad[at] = value;
                 // Some of these are still well-formed. This only checks for panics.
-                let _ = Index::read(&mut Input(&bad), 8);
+                let _ = Index::read(&bad, 8);
             }
         }
     }

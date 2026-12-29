@@ -21,8 +21,8 @@ use crate::stream::ValueStream;
 use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::SLOT;
 use staticdb_files::{Disk, RealDisk};
+use staticdb_types::Key;
 use staticdb_types::testing::{Random, in_group};
-use staticdb_types::{DataType, Key, Object};
 
 /// Memory tables are full after a few commits, and not all heads fit in memory.
 const SMALL: Settings = Settings {
@@ -93,23 +93,28 @@ impl Store {
         })
     }
 
-    async fn commit(&self, mut changes: Changes) -> Result<(), Error> {
+    async fn commit(&self, changes: Changes) -> Result<(), Error> {
+        self.save_if(changes, Checks::new()).await.map(drop)
+    }
+
+    /// Saves these changes if all of these checks hold, and gives the version that all of the changed
+    /// objects have now. As long as the writer cannot tell, it looks again.
+    async fn save_if(&self, mut changes: Changes, checks: Checks) -> Result<Version, Error> {
         if changes.largest() > self.largest_value {
             return Err(Error::TooLarge("the value is too large"));
         }
+        let checks = Arc::new(checks);
         let result = async {
             self.store.prepare(&mut changes, &[], &self.buffers).await?;
-            let place = self.store.place().await?;
-            let result = self.store.send(changes, place);
-            result.await.expect("the writer answers")
-        };
-        self.count_refused(result.await)
-    }
-
-    async fn save_if(&self, mut changes: Changes, checks: Checks) -> Result<Version, Error> {
-        let result = async {
-            self.store.prepare(&mut changes, &[], &self.buffers).await?;
-            self.store.save_if(changes, checks).await
+            loop {
+                let looked = self.store.look_up(&checks).await?;
+                let place = self.store.place().await?;
+                let result = self.store.send(changes, looked, place).await;
+                match result.expect("the writer answers")? {
+                    Tried::Saved(version) => return Ok(version),
+                    Tried::LookAgain(back) => changes = back,
+                }
+            }
         };
         self.count_refused(result.await)
     }
@@ -127,8 +132,9 @@ impl Store {
         result
     }
 
-    async fn get(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> Result<Option<Object>, Error> {
-        self.store.get(key.as_ref()).await
+    async fn get(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> Result<Option<Arc<[u8]>>, Error> {
+        let found = self.store.get_with_version(key.as_ref()).await?;
+        Ok(found.map(|(object, _)| object))
     }
 
     async fn get_stream(
@@ -170,13 +176,13 @@ impl Store {
     }
 }
 
-fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<(), Error>>) {
+fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<Tried, Error>>) {
     commit_job(set(key, value))
 }
 
-fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<(), Error>>) {
+fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<Tried, Error>>) {
     let (reply, result) = oneshot::channel();
-    let waiting = Waiting::new(changes, Ticket::Own(reply));
+    let waiting = Waiting::new(changes, Looked::default(), reply);
     (Job::Commit(waiting, a_place()), result)
 }
 
@@ -196,7 +202,7 @@ fn check(key: &(impl AsRef<[u8]> + ?Sized), version: Option<Version>) -> Checks 
 /// Only the changes of a job.
 fn set(key: &(impl AsRef<[u8]> + ?Sized), value: Vec<u8>) -> Changes {
     let mut changes = Changes::new();
-    changes.set(key, value, DataType::Block).unwrap();
+    changes.set(key, value).unwrap();
     changes
 }
 
@@ -291,7 +297,7 @@ fn groups_stay_under_their_limit() {
             let mut changes = Changes::new();
             for number in 0..150 {
                 let key = format!("key{i}-{number}");
-                changes.set(&key, value.clone(), DataType::Block).unwrap();
+                changes.set(&key, value.clone()).unwrap();
             }
             commit_job(changes)
         })
@@ -343,13 +349,13 @@ async fn a_stopped_store_can_still_be_read() {
     assert!(matches!(unknown, Err(Error::ResultUnknown(_))));
     let refused = store.commit(b).await;
     assert!(matches!(refused, Err(Error::Unavailable)));
-    assert_eq!(store.get("a").await.unwrap().unwrap().bytes[..], [1]);
+    assert_eq!(store.get("a").await.unwrap().unwrap()[..], [1]);
     assert_eq!(store.get("b").await.unwrap(), None);
     store.close().await;
 
     // The data did reach this disk, so opening it again shows it.
     let store = start(&disk.after_kill(), Settings::NORMAL).await.unwrap();
-    assert_eq!(store.get("b").await.unwrap().unwrap().bytes[..], [2]);
+    assert_eq!(store.get("b").await.unwrap().unwrap()[..], [2]);
     store.close().await;
 }
 
@@ -372,7 +378,7 @@ async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(Key, Vec
                         })
                         .collect();
                     for (key, value) in &last {
-                        changes.set(key, &value[..], DataType::Block).unwrap();
+                        changes.set(key, &value[..]).unwrap();
                     }
                     if number % 2 == 0 {
                         store.commit(changes).await.unwrap();
@@ -386,7 +392,7 @@ async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(Key, Vec
                     // Nobody else changes these keys.
                     for (key, value) in &last {
                         let object = store.get(key).await.unwrap().unwrap();
-                        assert_eq!(object.bytes[..], *value);
+                        assert_eq!(object[..], *value);
                     }
                 }
                 last
@@ -413,7 +419,7 @@ async fn many_tasks_share_a_store_with_many_tables() {
         assert!(store.recovery().commits < 2000);
         for (key, value) in &expected {
             let object = store.get(key).await.unwrap().unwrap();
-            assert_eq!(object.bytes[..], *value);
+            assert_eq!(object[..], *value);
         }
         assert_eq!(store.get("{1}missing").await.unwrap(), None);
         store.close().await;
@@ -531,17 +537,15 @@ async fn endless_writer() {
     for round in 0..=u64::MAX {
         let mut changes = Changes::new();
         for key in &pair {
-            changes
-                .set(key, round.to_le_bytes(), DataType::Block)
-                .unwrap();
+            changes.set(key, round.to_le_bytes()).unwrap();
         }
         // A memory table is full after a few commits.
         let filler = vec![7; usize::try_from(round % 50).unwrap() * 1000];
-        changes.set("filler", filler, DataType::Block).unwrap();
+        changes.set("filler", filler).unwrap();
         // This one has slots of its own. Many commits replace it.
         if round % 4 == 0 {
             let large = vec![round.to_le_bytes()[0]; 100_000];
-            changes.set("large", large, DataType::Block).unwrap();
+            changes.set("large", large).unwrap();
         }
         // Every second one is based on the one before.
         if round % 2 == 0 {
@@ -596,7 +600,7 @@ async fn kill_while_writing() {
         let mut rounds = Vec::new();
         for key in &pair() {
             let object = store.get(key).await.unwrap().unwrap();
-            rounds.push(u64::from_le_bytes(object.bytes[..].try_into().unwrap()));
+            rounds.push(u64::from_le_bytes(object[..].try_into().unwrap()));
         }
         // Both keys are from the same commit. It is the last confirmed one or the next.
         assert_eq!(rounds[0], rounds[1]);
@@ -606,7 +610,7 @@ async fn kill_while_writing() {
         );
         let large = store.get("large").await.unwrap().unwrap();
         let round = rounds[0] / 4 * 4;
-        assert!(large.bytes[..] == vec![round.to_le_bytes()[0]; 100_000]);
+        assert!(large[..] == vec![round.to_le_bytes()[0]; 100_000]);
         // A table may just be saved in the background.
         wait_for("free slots", || store.shared.unknown_slots() == 0).await;
         store.close().await;

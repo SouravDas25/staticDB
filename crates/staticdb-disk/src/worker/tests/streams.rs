@@ -62,8 +62,7 @@ pub(super) async fn read_all(mut stream: ValueStream) -> io::Result<Vec<u8>> {
 
 pub(super) fn uploaded(key: &str, value: Upload) -> Changes {
     let mut changes = Changes::new();
-    let video = DataType::label("video/mp4").unwrap();
-    changes.set_uploaded(key, value, video).unwrap();
+    changes.set_uploaded(key, value).unwrap();
     changes
 }
 
@@ -117,21 +116,12 @@ async fn values_of_every_size_come_back() {
     assert_eq!(store.status().large_values, count);
     for (key, bytes) in &expected {
         let object = store.get(key).await.unwrap().unwrap();
-        assert_eq!(
-            (&object.bytes[..], object.data_type.as_str()),
-            (&bytes[..], "video/mp4")
-        );
+        assert_eq!(object[..], bytes[..]);
         let stream = store.get_stream(key).await.unwrap().unwrap();
-        assert_eq!(
-            (stream.size(), stream.data_type()),
-            (bytes.len() as u64, &object.data_type)
-        );
+        assert_eq!(stream.size(), bytes.len() as u64);
         assert_eq!(read_all(stream).await.unwrap(), *bytes);
         let object = store.get(&format!("{key} set")).await.unwrap().unwrap();
-        assert_eq!(
-            (&object.bytes[..], object.data_type),
-            (&bytes[..], DataType::Block)
-        );
+        assert_eq!(object[..], bytes[..]);
     }
     assert!(store.get_stream("missing").await.unwrap().is_none());
     store.close().await;
@@ -163,7 +153,7 @@ async fn a_broken_upload_leaves_nothing_behind() {
     // It was complete, but nobody committed it.
     drop(store.upload(&bytes[..], None).await.unwrap());
     wait_for("free slots", || store.shared.unknown_slots() == 0).await;
-    assert_eq!(store.get("key").await.unwrap().unwrap().bytes[..], old);
+    assert_eq!(store.get("key").await.unwrap().unwrap()[..], old);
     store.close().await;
 }
 
@@ -214,19 +204,19 @@ async fn faults_during_an_upload_lose_nothing() {
             let result = result.await;
             has_ended |= disk.steps() < step;
             let now = store.get("key").await.unwrap().unwrap();
-            assert_eq!(now.bytes[..], if result.is_ok() { &new } else { &old }[..]);
+            assert_eq!(now[..], if result.is_ok() { &new } else { &old }[..]);
             outcomes[usize::from(result.is_err())] += 1;
             store.close().await;
             for seed in 0..5 {
                 let store = start(&disk.after_power_cut(seed), SMALL).await.unwrap();
                 let found = store.get("key").await.unwrap().unwrap();
                 match &result {
-                    Ok(_) => assert_eq!(found.bytes[..], new),
+                    Ok(_) => assert_eq!(found[..], new),
                     Err(Error::ResultUnknown(_)) => {
-                        assert!(found.bytes[..] == old || found.bytes[..] == new);
+                        assert!(found[..] == old || found[..] == new);
                         outcomes[2] += 1;
                     }
-                    Err(_) => assert_eq!(found.bytes[..], old),
+                    Err(_) => assert_eq!(found[..], old),
                 }
                 assert_eq!(store.shared.unknown_slots(), 0);
                 store.close().await;
@@ -294,7 +284,7 @@ async fn cancelled_requests_leave_nothing_behind() {
     // Commits that were queued are still saved, so wait for them too.
     store.commit(set("last", vec![1])).await.unwrap();
     wait_for("free slots", || store.shared.unknown_slots() == 0).await;
-    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(store.get("key").await.unwrap().unwrap()[..] == bytes);
     store.close().await;
 }
 
@@ -315,7 +305,7 @@ async fn a_stopped_store_takes_no_uploads() {
     assert!(matches!(error, Error::Unavailable), "{error}");
     let error = store.commit(set("other", bytes.clone())).await.unwrap_err();
     assert!(matches!(error, Error::Unavailable), "{error}");
-    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(store.get("key").await.unwrap().unwrap()[..] == bytes);
     store.close().await;
 }
 
@@ -341,7 +331,7 @@ async fn a_replaced_value_can_still_be_read_to_its_end() {
     let rest = read_all(stream).await.unwrap();
     assert!([start, rest].concat() == old);
     wait_for("free slots", || store.shared.unknown_slots() == 0).await;
-    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == new);
+    assert!(store.get("key").await.unwrap().unwrap()[..] == new);
 
     // The same for a deleted value.
     let stream = store.get_stream("key").await.unwrap().unwrap();
@@ -382,7 +372,7 @@ async fn a_damaged_value_is_cut_off() {
         assert!(stream.read_u8().await.is_err());
         let whole = store.get("key").await;
         assert!(matches!(whole, Err(Error::Damaged { .. })));
-        assert!(store.get("other").await.unwrap().unwrap().bytes[..] == bytes);
+        assert!(store.get("other").await.unwrap().unwrap()[..] == bytes);
     }
     disk.overwrite("pages.dat", &good);
     store.close().await;
@@ -430,7 +420,7 @@ async fn slow_streams_do_not_hold_up_others() {
         store.commit(set(&key, vec![1; 3000])).await.unwrap();
         assert!(store.get(&key).await.unwrap().is_some());
     }
-    assert!(store.get("large").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(store.get("large").await.unwrap().unwrap()[..] == bytes);
 
     // All memory for streams is taken now, so the next one has to wait.
     let next = store.get_stream("large");
@@ -447,7 +437,7 @@ async fn slow_streams_do_not_hold_up_others() {
         drop(sender);
         task.await.unwrap().unwrap();
     }
-    assert!(store.get("uploaded").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(store.get("uploaded").await.unwrap().unwrap()[..] == bytes);
     for mut stream in stalled {
         let mut rest = Vec::new();
         stream.read_to_end(&mut rest).await.unwrap();
@@ -462,10 +452,9 @@ async fn slow_streams_do_not_hold_up_others() {
 async fn many_tasks_use_large_values() {
     let folder = temporary_folder("large-values");
     let store = Arc::new(open_folder(&folder).await.unwrap());
-    /// Every value repeats one number, and its data type has the same one. So a mix of two
-    /// values is noticed.
-    fn is_whole(bytes: &[u8], data_type: &DataType) -> bool {
-        assert_eq!(data_type.as_str(), format!("type{}", bytes[0]));
+    /// Every value repeats one number, which also decides its size. So a mix of two values is
+    /// noticed.
+    fn is_whole(bytes: &[u8]) -> bool {
         bytes.len() % 1000 == usize::from(bytes[0]) && bytes.iter().all(|&byte| byte == bytes[0])
     }
     let tasks: Vec<_> = (0..24)
@@ -481,10 +470,7 @@ async fn many_tasks_use_large_values() {
                             let size = random.below(400) * 1000 + number;
                             let bytes = vec![u8::try_from(number).unwrap(); size];
                             let value = store.upload(&bytes[..], None).await.unwrap();
-                            let data_type = DataType::label(&format!("type{number}")).unwrap();
-                            let mut changes = Changes::new();
-                            changes.set_uploaded(&key, value, data_type).unwrap();
-                            store.commit(changes).await.unwrap();
+                            store.commit(uploaded(&key, value)).await.unwrap();
                         }
                         2 => {
                             let mut delete = Changes::new();
@@ -493,14 +479,14 @@ async fn many_tasks_use_large_values() {
                         }
                         3 => {
                             if let Some(object) = store.get(&key).await.unwrap() {
-                                assert!(is_whole(&object.bytes, &object.data_type));
+                                assert!(is_whole(&object));
                             }
                         }
                         _ => {
                             if let Some(stream) = store.get_stream(&key).await.unwrap() {
-                                let (size, data_type) = (stream.size(), stream.data_type().clone());
+                                let size = stream.size();
                                 let bytes = read_all(stream).await.unwrap();
-                                assert!(bytes.len() as u64 == size && is_whole(&bytes, &data_type));
+                                assert!(bytes.len() as u64 == size && is_whole(&bytes));
                             }
                         }
                     }
@@ -519,7 +505,7 @@ async fn many_tasks_use_large_values() {
     assert_eq!(store.shared.unknown_slots(), 0);
     for number in 0..6 {
         if let Some(object) = store.get(&format!("key{number}")).await.unwrap() {
-            assert!(is_whole(&object.bytes, &object.data_type));
+            assert!(is_whole(&object));
         }
     }
     store.close().await;
@@ -546,7 +532,7 @@ async fn a_store_can_be_closed_while_streams_are_open() {
     let store = start(&disk, SMALL).await.unwrap();
     let error = store.commit(uploaded("key", value)).await.unwrap_err();
     assert!(matches!(error, Error::Invalid(_)), "{error}");
-    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(store.get("key").await.unwrap().unwrap()[..] == bytes);
     store.close().await;
 }
 
@@ -568,9 +554,11 @@ async fn a_value_can_be_uploaded_to_another_store() {
         .await
         .unwrap();
     let place = second.place().await.unwrap();
-    second.send(changes, place).await.unwrap().unwrap();
-    assert!(second.get(b"key").await.unwrap().unwrap().bytes[..] == bytes);
-    assert!(first.get(b"key").await.unwrap().is_none());
+    let result = second.send(changes, Looked::default(), place).await;
+    result.unwrap().unwrap();
+    let (found, _) = second.get_with_version(b"key").await.unwrap().unwrap();
+    assert!(found[..] == bytes);
+    assert!(first.get_with_version(b"key").await.unwrap().is_none());
     for store in stores {
         assert_eq!(store.shared().unknown_slots(), 0);
         let closed = store.close().unwrap();
@@ -578,7 +566,7 @@ async fn a_value_can_be_uploaded_to_another_store() {
         let _ = closed.await;
     }
     let store = start(&disks[1].after_power_cut(1), SMALL).await.unwrap();
-    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(store.get("key").await.unwrap().unwrap()[..] == bytes);
     store.close().await;
 }
 
@@ -600,7 +588,7 @@ async fn closing_waits_for_nobody() {
     client.write_all(&bytes[..2 * PART]).await.unwrap();
     // A commit that is in the queue is still saved.
     let place = store.place().await.unwrap();
-    let result = store.send(set("key", vec![7; 100]), place);
+    let result = store.send(set("key", vec![7; 100]), Looked::default(), place);
     let closed = store.close().expect("nobody has closed it before");
     let limit = Duration::from_secs(10);
     tokio::time::timeout(limit, closed).await.unwrap().unwrap();
@@ -617,7 +605,7 @@ async fn closing_waits_for_nobody() {
     assert!(matches!(store.place().await, Err(Error::Unavailable)));
     drop(store);
     let store = start(&disk.after_power_cut(1), SMALL).await.unwrap();
-    assert_eq!(store.get("key").await.unwrap().unwrap().bytes[..], [7; 100]);
+    assert_eq!(store.get("key").await.unwrap().unwrap()[..], [7; 100]);
     store.close().await;
 }
 
@@ -637,10 +625,10 @@ async fn a_commit_can_be_tried_again_with_uploaded_values() {
     // Even if it is replaced and then set again.
     put(&store, "key", &Random(3).bytes(3 * PART)).await;
     store.commit(changes).await.unwrap();
-    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(store.get("key").await.unwrap().unwrap()[..] == bytes);
     assert_eq!(store.shared.unknown_slots(), 0);
     store.close().await;
     let store = start(&disk.after_power_cut(3), SMALL).await.unwrap();
-    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(store.get("key").await.unwrap().unwrap()[..] == bytes);
     store.close().await;
 }

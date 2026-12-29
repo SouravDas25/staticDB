@@ -1,9 +1,9 @@
-//! Tests on a real disk, using only what programs can use.
+//! Tests on a real disk with plain bytes, using only what programs can use. See `structs.rs` for structs.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use staticdb::{Changes, Collection, DataType, Database, Error, Fill, Folder, Keys, Options};
+use staticdb::{Changes, Database, Error, Files, Fill, Folder, Keys, Options};
 use tokio::io::AsyncReadExt;
 
 /// An empty folder for one test.
@@ -16,33 +16,31 @@ fn folder(name: &str) -> PathBuf {
 }
 
 /// The collection for tests that only need simple keys.
-async fn files(database: &Database) -> Collection {
-    let created = database.create_collection("files", Keys::Plain).await;
+async fn files(database: &Database) -> Files {
+    let created = database.create_files("files", Keys::Plain).await;
     created.unwrap()
 }
 
-fn set(collection: &Collection, key: &str, value: &[u8]) -> Changes {
+fn set(files: &Files, key: &str, value: &[u8]) -> Changes {
     let mut changes = Changes::new();
-    let result = changes.set(collection, key, value, DataType::Block);
-    result.unwrap();
+    changes.set(files, key, value).unwrap();
     changes
 }
 
 #[tokio::test]
 async fn data_is_still_there_after_opening_again() {
     let folder = folder("again").join("made").join("by the database");
-    let png = DataType::label("image/png").unwrap();
 
     let database = Database::open(&folder).await.unwrap();
-    let orders = database.create_collection("orders", Keys::WithPartition);
+    let orders = database.create_files("orders", Keys::WithPartition);
     let orders = orders.await.unwrap();
-    let photos = database.create_collection("photos", Keys::Plain);
+    let photos = database.create_files("photos", Keys::Plain);
     let photos = photos.await.unwrap();
     assert_eq!(photos.get("user1").await.unwrap(), None);
     let mut changes = Changes::new();
-    let photo = changes.set(&photos, "user1", *b"\x89PNG", png.clone());
-    let empty = changes.set(&orders, ("user1", "schlüssel"), *b"", DataType::Block);
-    let old = changes.set(&orders, ("user1", "old"), *b"data", DataType::Block);
+    let photo = changes.set(&photos, "user1", *b"\x89PNG");
+    let empty = changes.set(&orders, ("user1", "schlüssel"), *b"");
+    let old = changes.set(&orders, ("user1", "old"), *b"data");
     photo.and(empty).and(old).unwrap();
     database.commit(changes).await.unwrap();
     let mut changes = Changes::new();
@@ -55,17 +53,19 @@ async fn data_is_still_there_after_opening_again() {
     let database = Database::open(&folder).await.unwrap();
     assert_eq!(database.recovery().commits, 2);
     assert_eq!(database.recovery().ignored_bytes, 0);
-    let all = database.collections().into_iter();
-    let all: Vec<_> = all.map(|one| (one.name().to_owned(), one.keys())).collect();
-    let expected = [("orders", Keys::WithPartition), ("photos", Keys::Plain)];
-    assert_eq!(all, expected.map(|(name, keys)| (name.to_owned(), keys)));
-    let orders = database.collection("orders").unwrap();
-    let photos = database.collection("photos").unwrap();
-    assert!(database.collection("nothing").is_none());
+    assert_eq!(database.names(), ["orders", "photos"]);
+    let orders = database.files("orders").unwrap();
+    let photos = database.files("photos").unwrap();
+    assert!(database.files("nothing").is_none());
     let photo = photos.get("user1").await.unwrap().unwrap();
-    assert_eq!((&photo.bytes[..], photo.data_type), (&b"\x89PNG"[..], png));
+    assert_eq!(photo[..], *b"\x89PNG");
+    assert_eq!(
+        (orders.name(), orders.keys()),
+        ("orders", Keys::WithPartition)
+    );
+    assert_eq!((photos.name(), photos.keys()), ("photos", Keys::Plain));
     let empty = orders.get(("user1", "schlüssel")).await.unwrap().unwrap();
-    assert!(empty.bytes.is_empty());
+    assert!(empty.is_empty());
     assert_eq!(orders.get(("user1", "old")).await.unwrap(), None);
     assert!(matches!(photos.get("").await, Err(Error::Invalid(_))));
     database.close().await;
@@ -78,7 +78,7 @@ async fn a_deleted_collection_stays_away() {
     let open = || Database::open_with(folders.iter().map(Folder::new), Options::default());
     let database = open().await.unwrap();
     let files = files(&database).await;
-    let notes = database.create_collection("notes", Keys::Plain);
+    let notes = database.create_files("notes", Keys::Plain);
     let notes = notes.await.unwrap();
     for number in 0..20 {
         let key = format!("key{number}");
@@ -93,18 +93,18 @@ async fn a_deleted_collection_stays_away() {
     database.close().await;
 
     let database = open().await.unwrap();
-    assert!(database.collection("files").is_none());
+    assert!(database.files("files").is_none());
     let start = std::time::Instant::now();
     while database.stores().iter().any(|store| store.large_values > 0) {
         assert!(start.elapsed().as_secs() < 20);
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     let files = self::files(&database).await;
-    let notes = database.collection("notes").unwrap();
+    let notes = database.files("notes").unwrap();
     for number in 0..20 {
         let key = format!("key{number}");
         assert_eq!(files.get(&key).await.unwrap(), None);
-        assert_eq!(notes.get(&key).await.unwrap().unwrap().bytes[..], *b"note");
+        assert_eq!(notes.get(&key).await.unwrap().unwrap()[..], *b"note");
     }
     database.close().await;
 }
@@ -122,18 +122,18 @@ async fn any_bytes_can_be_a_key() {
 
     let mut database = Database::open(&folder).await.unwrap();
     let files = files(&database).await;
-    let orders = database.create_collection("orders", Keys::WithPartition);
+    let orders = database.create_files("orders", Keys::WithPartition);
     let orders = orders.await.unwrap();
     // The same bytes are a key here, and there both a partition key and a key.
     let half = |key: &[u8]| key[..key.len().min(32_764)].to_vec();
     for (number, key) in keys.iter().enumerate() {
         let value = number.to_le_bytes();
         let mut changes = Changes::new();
-        changes.set(&files, key, value, DataType::Block).unwrap();
+        changes.set(&files, key, value).unwrap();
         database.commit(changes).await.unwrap();
         let (part, value) = (half(key), (number + 1000).to_le_bytes());
         let mut changes = Changes::new();
-        let result = changes.set(&orders, (&part, &part), value, DataType::Block);
+        let result = changes.set(&orders, (&part, &part), value);
         result.unwrap();
         database.commit(changes).await.unwrap();
     }
@@ -142,32 +142,30 @@ async fn any_bytes_can_be_a_key() {
         .await
         .unwrap();
     let upload = files.upload(&[0xFF, 0], &video[..], None).await.unwrap();
-    let data_type = DataType::label("video/mp4").unwrap();
     let mut changes = Changes::new();
-    let result = changes.set_uploaded(&files, &[0xFF, 0], upload, data_type.clone());
+    let result = changes.set_uploaded(&files, &[0xFF, 0], upload);
     result.unwrap();
     database.commit(changes).await.unwrap();
 
     // They are read from memory, after opening the database again, and from sorted tables.
     for round in 0..3 {
-        let files = database.collection("files").unwrap();
-        let orders = database.collection("orders").unwrap();
+        let files = database.files("files").unwrap();
+        let orders = database.files("orders").unwrap();
         for (number, key) in keys.iter().enumerate() {
             let object = files.get(key).await.unwrap();
             let object = object.unwrap_or_else(|| panic!("key {number} is missing, {round}"));
-            assert_eq!(object.bytes[..], number.to_le_bytes());
+            assert_eq!(object[..], number.to_le_bytes());
             let part = half(key);
             let object = orders.get((&part, &part)).await.unwrap().unwrap();
-            assert_eq!(object.bytes[..], (number + 1000).to_le_bytes());
+            assert_eq!(object[..], (number + 1000).to_le_bytes());
         }
         let text = files.get("schlüssel").await.unwrap().unwrap();
-        assert_eq!(text.bytes[..], *b"text");
+        assert_eq!(text[..], *b"text");
         let same = files.get("schlüssel".as_bytes()).await.unwrap();
         assert_eq!(same, Some(text));
         assert_eq!(files.get(b"schl\xFCssel").await.unwrap(), None);
         assert_eq!(files.get(&[0xFF, 0, 0]).await.unwrap(), None);
         let mut stream = files.get_stream(&[0xFF, 0]).await.unwrap().unwrap();
-        assert_eq!(stream.data_type(), &data_type);
         let mut bytes = Vec::with_capacity(video.len());
         stream.read_to_end(&mut bytes).await.unwrap();
         assert!(bytes == video);
@@ -186,14 +184,14 @@ async fn any_bytes_can_be_a_key() {
         }
     }
 
-    let files = database.collection("files").unwrap();
+    let files = database.files("files").unwrap();
     for (key, is_empty) in [(vec![], true), (vec![0xFF; 65_530], false)] {
         let mut changes = Changes::new();
         for result in [
             files.get(&key).await.map(drop),
             files.get_stream(&key).await.map(drop),
             files.upload(&key, &b"value"[..], None).await.map(drop),
-            changes.set(&files, &key, *b"value", DataType::Block),
+            changes.set(&files, &key, *b"value"),
             changes.delete(&files, &key),
         ] {
             match result {
@@ -202,14 +200,17 @@ async fn any_bytes_can_be_a_key() {
                 result => panic!("{result:?}"),
             }
         }
-        assert!(changes.is_empty());
+        // None of them is in the commit, so there is nothing to save.
+        let saves = database.stores()[0].saves;
+        database.commit(changes).await.unwrap();
+        assert_eq!(database.stores()[0].saves, saves);
     }
     for key in &keys {
         let mut changes = Changes::new();
         changes.delete(&files, key).unwrap();
         database.commit(changes).await.unwrap();
     }
-    let orders = database.collection("orders").unwrap();
+    let orders = database.files("orders").unwrap();
     for key in &keys {
         assert_eq!(files.get(key).await.unwrap(), None);
         let part = half(key);
@@ -227,7 +228,7 @@ async fn a_database_can_have_several_folders() {
     let options = Options::default;
     let database = Database::open_with(folders(), options()).await.unwrap();
     let database = Arc::new(database);
-    let orders = database.create_collection("orders", Keys::WithPartition);
+    let orders = database.create_files("orders", Keys::WithPartition);
     let orders = orders.await.unwrap();
     let user = |commit: u32| format!("user{commit}");
     let tasks: Vec<_> = (0..300_u32)
@@ -237,7 +238,7 @@ async fn a_database_can_have_several_folders() {
                 let mut changes = Changes::new();
                 for number in 0..5_u8 {
                     let (value, user) = (commit.to_le_bytes(), user(commit));
-                    let result = changes.set(&orders, (&user, &[number]), value, DataType::Block);
+                    let result = changes.set(&orders, (&user, &[number]), value);
                     result.unwrap();
                 }
                 database.commit(changes).await.unwrap();
@@ -256,7 +257,7 @@ async fn a_database_can_have_several_folders() {
     assert!(matches!(error, Err(Error::Missing(3))));
 
     let database = Database::open_with(folders(), options()).await.unwrap();
-    let orders = database.collection("orders").unwrap();
+    let orders = database.files("orders").unwrap();
     for commit in 0..300_u32 {
         for number in 0..5_u8 {
             let object = orders
@@ -264,7 +265,7 @@ async fn a_database_can_have_several_folders() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(object.bytes[..], commit.to_le_bytes());
+            assert_eq!(object[..], commit.to_le_bytes());
         }
     }
     let stores = database.stores();
@@ -288,7 +289,7 @@ async fn a_database_can_only_be_open_once() {
     // The old collection does not keep the folder locked.
     let database = Database::open(&folder).await.unwrap();
     assert!(matches!(files.get("a").await, Err(Error::Unavailable)));
-    let files = database.collection("files").unwrap();
+    let files = database.files("files").unwrap();
     assert!(files.get("a").await.unwrap().is_some());
     database.close().await;
 }
@@ -307,7 +308,7 @@ async fn many_tasks_can_commit_at_once() {
                 database.commit(changes).await.unwrap();
                 // It is visible as soon as it is confirmed.
                 let object = files.get(&key).await.unwrap().unwrap();
-                assert_eq!(object.bytes[..], *key.as_bytes());
+                assert_eq!(object[..], *key.as_bytes());
             })
         })
         .collect();
@@ -318,7 +319,7 @@ async fn many_tasks_can_commit_at_once() {
 
     let database = Database::open(&folder).await.unwrap();
     assert_eq!(database.recovery().commits, 2000);
-    let files = database.collection("files").unwrap();
+    let files = database.files("files").unwrap();
     for i in 0..2000 {
         assert!(files.get(&format!("key{i}")).await.unwrap().is_some());
     }
@@ -343,7 +344,7 @@ async fn a_cut_off_commit_is_ignored_on_a_real_disk() {
         let database = Database::open(&folder).await.unwrap();
         let recovery = database.recovery();
         assert_eq!(recovery.ignored_bytes > 0, expected == "1");
-        let files = database.collection("files").unwrap();
+        let files = database.files("files").unwrap();
         assert!(files.get("b").await.unwrap().is_none());
         let next = (expected.parse::<u8>().unwrap() + 2).to_string();
         let changes = set(&files, "a", next.as_bytes());
@@ -363,19 +364,19 @@ async fn data_can_be_larger_than_a_memory_table() {
         numbers.collect()
     };
     let database = Database::open(&folder).await.unwrap();
-    let orders = database.create_collection("orders", Keys::WithPartition);
+    let orders = database.create_files("orders", Keys::WithPartition);
     let orders = orders.await.unwrap();
     for number in 0..25 {
         let (user, mut changes) = (format!("user{number}"), Changes::new());
         for medium in 0..60 {
             let address = (&user, &format!("medium{medium}"));
             let bytes = value(number, medium);
-            let result = changes.set(&orders, address, bytes, DataType::Block);
+            let result = changes.set(&orders, address, bytes);
             result.unwrap();
         }
         for small in 0..1000 {
             let address = (&user, &format!("small{small}"));
-            let result = changes.set(&orders, address, [number; 50], DataType::Block);
+            let result = changes.set(&orders, address, [number; 50]);
             result.unwrap();
         }
         database.commit(changes).await.unwrap();
@@ -389,18 +390,18 @@ async fn data_can_be_larger_than_a_memory_table() {
         "{:?}",
         database.recovery()
     );
-    let orders = database.collection("orders").unwrap();
+    let orders = database.files("orders").unwrap();
     for number in 0..25 {
         let user = format!("user{number}");
         for medium in 0..60 {
             let key = format!("medium{medium}");
             let object = orders.get((&user, &key)).await.unwrap().unwrap();
-            assert!(object.bytes[..] == value(number, medium), "{user} {key}");
+            assert!(object[..] == value(number, medium), "{user} {key}");
         }
         for small in (0..1000).step_by(100) {
             let key = format!("small{small}");
             let object = orders.get((&user, &key)).await.unwrap().unwrap();
-            assert_eq!(object.bytes[..], [number; 50]);
+            assert_eq!(object[..], [number; 50]);
         }
         assert_eq!(orders.get((&user, "missing")).await.unwrap(), None);
     }
@@ -443,16 +444,15 @@ async fn files_can_be_streamed() {
     send.await.unwrap();
     assert_eq!(value.size(), SIZE);
     let mut changes = Changes::new();
-    let video = DataType::label("video/mp4").unwrap();
-    let result = changes.set_uploaded(&files, "video", value, video.clone());
+    let result = changes.set_uploaded(&files, "video", value);
     result.unwrap();
     database.commit(changes).await.unwrap();
     database.close().await;
 
     let database = open().await.unwrap();
-    let files = database.collection("files").unwrap();
+    let files = database.files("files").unwrap();
     let mut stream = files.get_stream("video").await.unwrap().unwrap();
-    assert_eq!((stream.size(), stream.data_type()), (SIZE, &video));
+    assert_eq!(stream.size(), SIZE);
     let mut buffer = vec![0; 64 << 10];
     let mut at = 0;
     loop {

@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::stored::{MOST_SMALL, Pointer, Stored};
+use crate::stored::{MOST_SMALL, Stored};
 use staticdb_files::{Place, PlaceInfo};
-use staticdb_types::{DataType, Error, Key, Object, check_key};
+use staticdb_types::{Error, Key, check_key};
 
 /// The most that the changes of one commit can take.
 pub const MAX_CHANGES: usize = 64 << 20;
 /// What comes before the key of each change.
-pub const CHANGE_HEAD: usize = 8;
+pub const CHANGE_HEAD: usize = 7;
 
 /// A value that was uploaded, but does not belong to a key yet. A large one is on the disk
 /// already. Made with `Collection::upload`, and used with `Changes::set_uploaded`.
@@ -52,8 +52,8 @@ pub struct Changes {
 #[derive(Debug, Clone)]
 pub enum Change {
     Delete,
-    Set(Object),
-    SetLarge(DataType, Arc<Place>),
+    Set(Arc<[u8]>),
+    SetLarge(Arc<Place>),
 }
 
 impl Change {
@@ -61,12 +61,8 @@ impl Change {
     pub fn stored(&self) -> Option<Stored> {
         match self {
             Self::Delete => None,
-            Self::Set(object) => Some(Stored::Small(object.clone())),
-            Self::SetLarge(data_type, large) => Some(Stored::Large(Pointer {
-                data_type: data_type.clone(),
-                owner: large.owner(),
-                size: large.size(),
-            })),
+            Self::Set(bytes) => Some(Stored::Small(Arc::clone(bytes))),
+            Self::SetLarge(large) => Some(Stored::Large(large.owner())),
         }
     }
 }
@@ -88,14 +84,8 @@ impl Changes {
     /// Fails if the key is empty or over 65,535 bytes, or if the changes would
     /// add up to more than 64 MiB without the values over 256 KiB. The changes made so far
     /// are kept.
-    pub fn set(
-        &mut self,
-        key: impl AsRef<[u8]>,
-        value: impl Into<Arc<[u8]>>,
-        data_type: DataType,
-    ) -> Result<(), Error> {
-        let bytes = value.into();
-        self.change(key.as_ref(), Change::Set(Object { data_type, bytes }))
+    pub fn set(&mut self, key: impl AsRef<[u8]>, value: impl Into<Arc<[u8]>>) -> Result<(), Error> {
+        self.change(key.as_ref(), Change::Set(value.into()))
     }
 
     /// Adds or replaces a value that was uploaded before.
@@ -103,15 +93,10 @@ impl Changes {
     /// # Errors
     ///
     /// The same as for [`Changes::set`].
-    pub fn set_uploaded(
-        &mut self,
-        key: impl AsRef<[u8]>,
-        value: Upload,
-        data_type: DataType,
-    ) -> Result<(), Error> {
+    pub fn set_uploaded(&mut self, key: impl AsRef<[u8]>, value: Upload) -> Result<(), Error> {
         match value.0 {
-            Uploaded::Small(bytes) => self.set(key, bytes, data_type),
-            Uploaded::Large(large) => self.change(key.as_ref(), Change::SetLarge(data_type, large)),
+            Uploaded::Small(bytes) => self.set(key, bytes),
+            Uploaded::Large(large) => self.change(key.as_ref(), Change::SetLarge(large)),
         }
     }
 
@@ -128,7 +113,7 @@ impl Changes {
     pub fn uploaded_elsewhere(&self, is_here: impl Fn(&Place) -> bool) -> Vec<(Key, Arc<Place>)> {
         let mut elsewhere = Vec::new();
         for (key, change) in &self.by_key {
-            if let Change::SetLarge(_, large) = change
+            if let Change::SetLarge(large) = change
                 && !is_here(large)
             {
                 elsewhere.push((key.clone(), Arc::clone(large)));
@@ -171,7 +156,7 @@ impl Changes {
 
     pub fn uploaded(&self) -> impl Iterator<Item = &Place> {
         self.by_key.values().filter_map(|change| match change {
-            Change::SetLarge(_, large) => Some(&**large),
+            Change::SetLarge(large) => Some(&**large),
             _ => None,
         })
     }
@@ -180,8 +165,8 @@ impl Changes {
     #[must_use]
     pub fn largest(&self) -> u64 {
         let sizes = self.by_key.values().map(|change| match change {
-            Change::Set(object) => object.bytes.len() as u64,
-            Change::Delete | Change::SetLarge(..) => 0,
+            Change::Set(bytes) => bytes.len() as u64,
+            Change::Delete | Change::SetLarge(_) => 0,
         });
         sizes.max().unwrap_or(0)
     }
@@ -196,22 +181,15 @@ impl Changes {
         self.by_key
             .iter()
             .filter_map(move |(key, change)| match change {
-                Change::Set(object) if object.bytes.len() > most_small => {
-                    Some((&**key, &object.bytes[..]))
-                }
+                Change::Set(bytes) if bytes.len() > most_small => Some((&**key, &bytes[..])),
                 _ => None,
             })
     }
 
     /// Puts a value that is on the right disk now in the place of the one from before.
     pub fn set_large(&mut self, key: &[u8], large: Place) -> Result<(), Error> {
-        let data_type = match self.by_key.get(key) {
-            Some(Change::Set(object)) => object.data_type.clone(),
-            Some(Change::SetLarge(data_type, _)) => data_type.clone(),
-            Some(Change::Delete) | None => unreachable!("the changes stay the same meanwhile"),
-        };
         // Its place can be in many parts, and then what is saved about it is long.
-        self.change(key, Change::SetLarge(data_type, Arc::new(large)))
+        self.change(key, Change::SetLarge(Arc::new(large)))
     }
 
     fn change(&mut self, key: &[u8], change: Change) -> Result<(), Error> {
@@ -228,18 +206,12 @@ impl Changes {
 }
 
 fn change_size(key: &[u8], change: &Change) -> usize {
-    let label = |data_type: &DataType| match data_type {
-        DataType::Block => 0,
-        label @ DataType::Label(_) => label.as_str().len(),
-    };
     let rest = match change {
         Change::Delete => 0,
         // Whatever is over the limit is moved somewhere else before the commit.
-        Change::Set(object) if object.bytes.len() > MOST_SMALL => {
-            label(&object.data_type) + PlaceInfo::SHORTEST
-        }
-        Change::Set(object) => label(&object.data_type) + object.bytes.len(),
-        Change::SetLarge(data_type, large) => label(data_type) + large.info_length(),
+        Change::Set(bytes) if bytes.len() > MOST_SMALL => PlaceInfo::SHORTEST,
+        Change::Set(bytes) => bytes.len(),
+        Change::SetLarge(large) => large.info_length(),
     };
     CHANGE_HEAD + key.len() + rest
 }
@@ -264,15 +236,14 @@ mod tests {
     #[test]
     fn keys_can_be_text_or_bytes() {
         let mut changes = Changes::new();
-        let value = || (*b"value", DataType::Block);
-        changes.set("schlüssel", value().0, value().1).unwrap();
+        changes.set("schlüssel", *b"value").unwrap();
         changes.delete(String::from("schlüssel")).unwrap();
         changes.delete("schlüssel".as_bytes()).unwrap();
         changes.delete(Vec::from("schlüssel")).unwrap();
         assert_eq!(changes.len(), 1);
         changes.delete(b"schl\xFCssel").unwrap();
-        let upload = Upload(Uploaded::Small(value().0.into()));
-        changes.set_uploaded([0xFF, 0], upload, value().1).unwrap();
+        let upload = Upload(Uploaded::Small((*b"value").into()));
+        changes.set_uploaded([0xFF, 0], upload).unwrap();
         let keys: Vec<_> = changes.keys().collect();
         let expected = ["schlüssel".as_bytes(), b"schl\xFCssel", b"\xFF\0"];
         assert_eq!(keys, expected);
@@ -285,24 +256,24 @@ mod tests {
         let mut count = 0;
         while MAX_CHANGES - changes.size() >= CHANGE_HEAD + 3 + MOST_SMALL {
             let key = format!("{count:03}");
-            changes.set(&key, value.clone(), DataType::Block).unwrap();
+            changes.set(&key, value.clone()).unwrap();
             count += 1;
         }
         let rest = MAX_CHANGES - changes.size() - CHANGE_HEAD - 1;
-        changes.set("a", vec![1; rest], DataType::Block).unwrap();
+        changes.set("a", vec![1; rest]).unwrap();
         assert_eq!(changes.size(), MAX_CHANGES);
         assert!(matches!(changes.delete("b"), Err(Error::TooLarge(_))));
         assert!(matches!(
-            changes.set("a", vec![1; rest + 1], DataType::Block),
+            changes.set("a", vec![1; rest + 1]),
             Err(Error::TooLarge(_))
         ));
         assert_eq!((changes.len(), changes.size()), (count + 1, MAX_CHANGES));
 
         // Replacing a value with a smaller one makes room again.
-        changes.set("a", *b"small", DataType::Block).unwrap();
+        changes.set("a", *b"small").unwrap();
         changes.delete("b").unwrap();
         // A large one takes little room, because only its place is saved here.
         let large = vec![1; 2 * MAX_CHANGES];
-        changes.set("c", large, DataType::Block).unwrap();
+        changes.set("c", large).unwrap();
     }
 }

@@ -36,7 +36,7 @@ async fn fill(disks: Vec<FakeDisk>) -> (Vec<FakeDisk>, Vec<String>) {
     for key in &keys {
         let mut changes = set(&plain, key, key.as_bytes());
         let value = key.to_uppercase().into_bytes();
-        let result = changes.set(&orders, (key, "order"), value, DataType::Block);
+        let result = changes.set(&orders, (key, "order"), value);
         result.unwrap();
         database.commit(changes).await.unwrap();
     }

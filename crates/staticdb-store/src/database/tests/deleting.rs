@@ -18,9 +18,9 @@ use staticdb_disk::testing::everything;
 use staticdb_files::fake::Work;
 use staticdb_types::testing::Random;
 
-const LIMIT: Duration = Duration::from_secs(20);
+pub(super) const LIMIT: Duration = Duration::from_secs(20);
 
-fn assert_deleted<T: std::fmt::Debug>(result: Result<T, Error>) {
+pub(super) fn assert_deleted<T: std::fmt::Debug>(result: Result<T, Error>) {
     let expected = "the collection was deleted";
     assert!(
         matches!(result, Err(Error::Invalid(problem)) if problem == expected),
@@ -29,7 +29,7 @@ fn assert_deleted<T: std::fmt::Debug>(result: Result<T, Error>) {
 }
 
 /// Goes on with this until it waits for the disk.
-async fn go_on_until_held<T: std::fmt::Debug>(
+pub(super) async fn go_on_until_held<T: std::fmt::Debug>(
     mut work: Pin<&mut impl Future<Output = T>>,
     disk: &FakeDisk,
 ) {
@@ -61,11 +61,11 @@ async fn a_deleted_collection_is_gone_and_all_others_stay() {
     for user in &users {
         let mut changes = set(&orders, (user, "one"), *b"order");
         for (address, value) in [("two", &large[..]), ("three", b"last")] {
-            let result = changes.set(&orders, (user, address), value, DataType::Block);
+            let result = changes.set(&orders, (user, address), value);
             result.unwrap();
         }
-        let note = changes.set(&notes, (user, "one"), *b"note", DataType::Block);
-        let profile = changes.set(&profiles, user, &large[1..], DataType::Block);
+        let note = changes.set(&notes, (user, "one"), *b"note");
+        let profile = changes.set(&profiles, user, &large[1..]);
         note.and(profile).unwrap();
         database.commit(changes).await.unwrap();
     }
@@ -74,6 +74,10 @@ async fn a_deleted_collection_is_gone_and_all_others_stay() {
     let ready = set(&orders, (user, "one"), *b"too late");
     let mut mixed = set(&notes, (user, "one"), *b"too late");
     mixed.delete(&orders, (user, "one")).unwrap();
+    let found = orders.get_with_version((user, "one")).await.unwrap();
+    let (_, version) = found.unwrap();
+    let mut checked = set(&notes, (user, "one"), *b"too late");
+    checked.check(&orders, (user, "one"), version).unwrap();
     let stream = orders.get_stream((user, "two")).await.unwrap();
 
     assert!(database.delete_collection("orders").await.unwrap());
@@ -93,12 +97,13 @@ async fn a_deleted_collection_is_gone_and_all_others_stay() {
             let upload = notes.upload((user, "one"), &b"new"[..], None).await;
             let mut changes = Changes::new();
             let address = (user, "one");
-            assert_deleted(changes.set(orders, address, *b"new", DataType::Block));
-            assert_deleted(changes.set_uploaded(orders, address, upload.unwrap(), DataType::Block));
+            assert_deleted(changes.set(orders, address, *b"new"));
+            assert_deleted(changes.set_uploaded(orders, address, upload.unwrap()));
             assert_deleted(changes.delete(orders, address));
+            assert_deleted(changes.check(orders, address, version));
             assert!(changes.is_empty());
         }
-        for changes in [&ready, &mixed] {
+        for changes in [&ready, &mixed, &checked] {
             assert_deleted(database.commit(changes.clone()).await);
         }
     };
@@ -214,8 +219,14 @@ async fn commits_wait_until_it_is_decided() {
         let gate = disks[1].hold_only(&[Work::Write]);
         let mut delete = pin!(database.delete_collection("orders"));
         let mut both = set(&notes, (&user, "both"), *b"new");
-        let result = both.set(&orders, (&user, "one"), *b"new", DataType::Block);
+        let result = both.set(&orders, (&user, "one"), *b"new");
         result.unwrap();
+        let (_, version) = orders
+            .get_with_version((&user, "one"))
+            .await
+            .unwrap()
+            .unwrap();
+        both.check(&orders, (&user, "one"), version).unwrap();
         go_on_until_held(delete.as_mut(), &disks[1]).await;
         let mut commit = pin!(database.commit(both));
         let short = Duration::from_millis(50);
@@ -347,7 +358,7 @@ async fn nothing_is_confirmed_that_a_missing_disk_could_delete() {
         let [orders, notes, _] = collections(&database).await;
         let user = key_in(&database, 2, 0);
         let mut both = set(&orders, (&user, "one"), *b"value");
-        let result = both.set(&notes, (&user, "one"), *b"value", DataType::Block);
+        let result = both.set(&notes, (&user, "one"), *b"value");
         result.unwrap();
         database.commit(both.clone()).await.unwrap();
         disks[bad].plan(Fault::Fail(step));
@@ -375,7 +386,7 @@ async fn nothing_is_confirmed_that_a_missing_disk_could_delete() {
         let [orders, notes] = ["orders", "notes"].map(|name| database.collection(name).unwrap());
         assert_eq!(value(&orders, (&user, "one")).await.unwrap(), b"value");
         let mut both = set(&notes, (&user, "one"), *b"new");
-        let result = both.set(&orders, (&user, "one"), *b"new", DataType::Block);
+        let result = both.set(&orders, (&user, "one"), *b"new");
         result.unwrap();
         for changes in [both, set(&orders, (&user, "two"), *b"new")] {
             let result = database.commit(changes).await;
@@ -485,7 +496,14 @@ async fn no_commit_comes_too_late() {
     let mut seen = [0; 2];
     for round in 0..80 {
         let made = database.create_collection("one", Keys::Plain).await;
-        let changes = set(&made.unwrap(), "key", *b"value");
+        let made = made.unwrap();
+        let mut changes = set(&made, "key", *b"value");
+        if round % 2 == 0 {
+            // It never says that this has changed. By then, it is too late too.
+            database.commit(changes.clone()).await.unwrap();
+            let (_, version) = made.get_with_version("key").await.unwrap().unwrap();
+            changes.check(&made, "key", version).unwrap();
+        }
         let other = Arc::clone(&database);
         let commit = tokio::spawn(async move {
             // Deleting takes about as long as the longest of these.
@@ -546,14 +564,14 @@ async fn commits_and_deletes_at_the_same_time() {
                 let mut bytes = number.to_le_bytes().to_vec();
                 bytes.resize(size, task as u8);
                 let mut changes = Changes::new();
-                let result = changes.set(&made, &key, bytes, DataType::Block);
+                let result = changes.set(&made, &key, bytes);
                 if result.is_err() {
                     assert_deleted(result);
                     continue;
                 }
                 let before = set(&stays, &key, number.to_le_bytes());
                 database.commit(before).await.unwrap();
-                let result = changes.set(&stays, &key, round.to_le_bytes(), DataType::Block);
+                let result = changes.set(&stays, &key, round.to_le_bytes());
                 result.unwrap();
                 let result = database.commit(changes).await;
                 let is_saved = result.is_ok();
@@ -567,7 +585,7 @@ async fn commits_and_deletes_at_the_same_time() {
                     Ok(found) => {
                         assert!(is_saved, "the collection is there after all");
                         let found = found.expect("it was saved, and nobody has deleted it");
-                        assert_eq!(found.bytes[..4], number.to_le_bytes());
+                        assert_eq!(found[..4], number.to_le_bytes());
                     }
                     result => assert_deleted(result),
                 }

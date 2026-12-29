@@ -11,10 +11,14 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
-    /// Something that was given is not allowed, such as a key, data type, size or limit.
+    /// Something that was given is not allowed, such as a key, name, size or limit.
     Invalid(&'static str),
     /// The key, value or commit is over its limit.
     TooLarge(&'static str),
+    /// A struct and its bytes do not fit together, for example because the collection has other
+    /// structs, or a field has another type now. The text says what is wrong. The disk is not damaged,
+    /// and nothing changed.
+    Struct(Arc<str>),
     /// The stream that a value should come from could not be read. Nothing changed.
     Input(Arc<io::Error>),
     /// Writing failed and nothing changed. It is safe to try again.
@@ -24,8 +28,7 @@ pub enum Error {
     /// new ones.
     ResultUnknown(Arc<io::Error>),
     /// The commit is based on a version of an object that is not the current one any more. Nothing
-    /// changed. After reading the object again, the change can be made and tried again. No
-    /// function of `Database` gives this yet.
+    /// changed. After reading the object again, the change can be made and tried again.
     Changed,
     /// A store that is needed for this is missing, or has stopped accepting commits. Nothing
     /// changed.
@@ -73,6 +76,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(problem) | Self::TooLarge(problem) => f.write_str(problem),
+            Self::Struct(problem) => write!(f, "the struct does not fit: {problem}"),
             Self::Input(error) => write!(f, "the value could not be read: {error}"),
             Self::NotSaved(error) => write!(f, "nothing was saved: {error}"),
             Self::ResultUnknown(error) => {

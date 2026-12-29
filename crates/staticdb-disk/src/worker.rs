@@ -25,13 +25,11 @@ use crate::entries::{ENTRY_HEAD, MAX_ENTRIES};
 use crate::queue::{Queue, QueuePlace};
 use crate::space::Fill;
 use crate::store;
-use crate::store::{
-    Answer, Attempt, Checks, Done, LookUp, Looked, Shared, Ticket, Tried, Value, Waiting,
-};
+use crate::store::{Answer, Checks, Done, LookUp, Looked, Shared, Tried, Value, Waiting};
 use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
-use staticdb_types::{ClearingNo, CommitNo, Error, Object, Version};
+use staticdb_types::{ClearingNo, CommitNo, Error, Version};
 
 /// How many commits can wait, and how many reads. Past that, callers wait for a place in the
 /// queue.
@@ -239,51 +237,23 @@ impl Store {
 
     /// Puts a commit into the queue, and gives what becomes of it. Large values have to be on the
     /// disk already, see [`Store::prepare`]. If the writer is gone, nobody answers.
+    ///
+    /// It is only saved if the checks that were looked up for it hold when it is its turn. If not, it
+    /// gives [`Error::Changed`]. By then, whoever reads the objects again finds the newer versions.
     pub fn send(
         &self,
         changes: Changes,
+        looked: Looked,
         place: QueuePlace,
-    ) -> oneshot::Receiver<Result<(), Error>> {
+    ) -> oneshot::Receiver<Result<Tried, Error>> {
         let (reply, result) = oneshot::channel();
-        self.queue(changes, Ticket::Own(reply), place);
+        let waiting = Waiting::new(changes, looked, reply);
+        let _ = self.jobs.send(Job::Commit(waiting, place));
         result
     }
 
-    fn queue(&self, changes: Changes, ticket: Ticket, place: QueuePlace) {
-        let waiting = Waiting::new(changes, ticket);
-        let _ = self.jobs.send(Job::Commit(waiting, place));
-    }
-
-    /// Saves these changes if all of these checks hold when it is their turn. If not, nothing is
-    /// saved, and it gives [`Error::Changed`]. By then, whoever reads the objects again finds the
-    /// newer versions. Large values have to be on the disk already, see [`Store::prepare`].
-    ///
-    /// It gives the version that every changed object has now.
-    pub async fn save_if(&self, mut changes: Changes, checks: Checks) -> Result<Version, Error> {
-        let checks = Arc::new(checks);
-        loop {
-            let looked = self.look_up(&checks).await?;
-            if looked.has_changed() {
-                // Everybody can see that already, so there is no need to wait for its turn.
-                return Err(Error::Changed);
-            }
-            let place = self.place().await?;
-            let (reply, result) = oneshot::channel();
-            let attempt = Box::new(Attempt { looked, reply });
-            self.queue(changes, Ticket::Checked(attempt), place);
-            let stopped = |_| {
-                let error = io::Error::other("the writer thread stopped");
-                Error::ResultUnknown(Arc::new(error))
-            };
-            match result.await.map_err(stopped)?? {
-                Tried::Saved(version) => return Ok(version),
-                Tried::LookAgain(back) => changes = back,
-            }
-        }
-    }
-
-    /// Looks up which versions the keys of these checks have now.
-    async fn look_up(&self, checks: &Arc<Checks>) -> Result<Looked, Error> {
+    /// Looks up which versions the keys of these checks have now, for [`Store::send`].
+    pub async fn look_up(&self, checks: &Arc<Checks>) -> Result<Looked, Error> {
         let unfinished = match self.shared.look_up(checks)? {
             LookUp::Known(looked) => return Ok(looked),
             LookUp::OnDisk(unfinished) => unfinished,
@@ -311,7 +281,8 @@ impl Store {
     /// Whoever calls this promises for each key that is not needed:
     ///
     /// - It is never needed again, not even with a higher number.
-    /// - No commit that is sent after this call changes it, and nobody asks for it any more.
+    /// - No commit that is sent after this call changes it or has a check for it, and nobody asks for
+    ///   it any more.
     /// - Every later opening is told the same number or a higher one. See [`Opening::clearing`]. So
     ///   the number has to be safely on a disk before this call.
     ///
@@ -346,30 +317,22 @@ impl Store {
             .await
     }
 
-    /// The object of this key. The whole value is read into memory.
-    pub async fn get(&self, key: &[u8]) -> Result<Option<Object>, Error> {
-        let found = self.get_with_version(key).await?;
-        Ok(found.map(|(object, _)| object))
-    }
-
-    /// The same, and which version of the object it is. A save can be based on that, see
-    /// [`Store::save_if`].
-    pub async fn get_with_version(&self, key: &[u8]) -> Result<Option<(Object, Version)>, Error> {
-        let Some((value, version)) = self.find(key).await? else {
-            return Ok(None);
-        };
-        let (data_type, value) = match value {
-            Value::Small(object) => return Ok(Some((object, version))),
-            Value::Large(data_type, value) => (data_type, value),
+    /// The object of this key and its version. The whole value is read into memory.
+    pub async fn get_with_version(
+        &self,
+        key: &[u8],
+    ) -> Result<Option<(Arc<[u8]>, Version)>, Error> {
+        let (value, version) = match self.find(key).await? {
+            None => return Ok(None),
+            Some((Value::Small(bytes), version)) => return Ok(Some((bytes, version))),
+            Some((Value::Large(value), version)) => (value, version),
         };
         let read = move |_: &Shared, file: &mut PageFile| {
             let mut bytes = Vec::new();
             file.read_into(&value, 0, usize::MAX, &mut bytes)?;
             Ok(bytes.into())
         };
-        let bytes = self.on_disk(read).await?;
-        let object = Object { data_type, bytes };
-        Ok(Some((object, version)))
+        Ok(Some((self.on_disk(read).await?, version)))
     }
 
     /// The same as a stream. A large value first waits for two of these buffers.
@@ -378,31 +341,15 @@ impl Store {
         key: &[u8],
         buffers: &Arc<BufferPool>,
     ) -> Result<Option<ValueStream>, Error> {
-        let found = self.get_stream_with_version(key, buffers).await?;
-        Ok(found.map(|(stream, _)| stream))
-    }
-
-    /// The same, and which version of the object it is.
-    pub async fn get_stream_with_version(
-        &self,
-        key: &[u8],
-        buffers: &Arc<BufferPool>,
-    ) -> Result<Option<(ValueStream, Version)>, Error> {
         let mut pair = None;
         loop {
-            let Some((value, version)) = self.find(key).await? else {
-                return Ok(None);
-            };
-            let (data_type, value) = match value {
-                Value::Small(object) => {
-                    let stream = ValueStream::small(object);
-                    return Ok(Some((stream, version)));
-                }
-                Value::Large(data_type, value) => (data_type, value),
+            let value = match self.find(key).await? {
+                None => return Ok(None),
+                Some((Value::Small(bytes), _)) => return Ok(Some(ValueStream::small(bytes))),
+                Some((Value::Large(value), _)) => value,
             };
             if let Some(pair) = pair {
-                let stream = ValueStream::large(data_type, value, self.disk.clone(), pair);
-                return Ok(Some((stream, version)));
+                return Ok(Some(ValueStream::large(value, self.disk.clone(), pair)));
             }
             // It is looked up again after waiting. Until then, its room can be used again.
             drop(value);
