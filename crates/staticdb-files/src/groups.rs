@@ -202,4 +202,28 @@ mod tests {
             assert!(FileHeader::read(&bad, FileKind::Wal, 12, 3).is_err());
         }
     }
+
+    /// Whatever changes in any file, the version has to change with it. Then nobody takes an older file
+    /// for a damaged one.
+    #[test]
+    fn files_of_other_versions_are_refused() {
+        let header = FileHeader {
+            kind: FileKind::Store,
+            file_no: 0,
+            marker: [0; 8],
+            store_no: 1,
+        };
+        for version in 8..12 {
+            let mut bytes = header.encode();
+            assert_eq!(bytes[8..10], [10, 0]);
+            bytes[8] = version;
+            let checksum = crc32fast::hash(&bytes[..36]);
+            bytes[36..].copy_from_slice(&checksum.to_le_bytes());
+            let expected = match version {
+                10 => Ok([0; 8]),
+                _ => Err("the file was written by another version of StaticDB"),
+            };
+            assert_eq!(FileHeader::read(&bytes, FileKind::Store, 0, 1), expected);
+        }
+    }
 }

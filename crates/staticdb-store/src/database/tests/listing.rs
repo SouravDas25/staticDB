@@ -7,6 +7,7 @@ use super::deleting::{LIMIT, assert_deleted, go_on_until_held};
 use super::*;
 use crate::collections::Holds;
 use crate::collections::testing::{TYPES, all_kinds};
+use crate::placement::tests::RoundRobin;
 use staticdb_disk::{ListLimits, Looked};
 use staticdb_files::fake::Work;
 use staticdb_types::testing::Random;
@@ -15,7 +16,8 @@ use staticdb_types::{Key, key_with_field};
 /// Larger than what sorted tables have.
 const BIG: usize = SMALL.most_small + 1000;
 
-/// Opens a database whose lists are read in parts of this many objects.
+/// Opens a database whose lists are read in parts of this many objects. Partitions next to each other
+/// are on different disks, so the hashes on each disk are from the first to the last one.
 async fn open_parts(disks: &[FakeDisk], objects: usize, options: Options) -> Database {
     let list = ListLimits {
         objects,
@@ -23,7 +25,7 @@ async fn open_parts(disks: &[FakeDisk], objects: usize, options: Options) -> Dat
     };
     let settings = Settings {
         disk: staticdb_disk::Settings { list, ..SMALL },
-        ..SMALL_SIZES
+        placement: &RoundRobin,
     };
     let limits = vec![NO_LIMIT; disks.len()];
     let database = open_with(disks, &limits, settings, options).await;
@@ -699,6 +701,42 @@ async fn a_key_that_makes_no_sense_is_damage() {
         assert_eq!(all(&good, Some("user".into())).await.len(), 3);
         database.close().await;
     }
+}
+
+/// A wrong byte on one of the disks ends every list that needs it, and the error says where it is.
+#[tokio::test]
+async fn damage_ends_a_list() {
+    const PAGES: &str = "pages.dat";
+    let disks = new_disks(2);
+    let database = open_parts(&disks, 1000, some_cache(0)).await;
+    let users = [1, 2].map(|store_no| key_in(&database, store_no, 0));
+    orders(&database, &users[0], &[100; 3]).await;
+    orders(&database, &users[1], &[100; 3]).await;
+    database.compact().await.unwrap();
+    database.close().await;
+    let mut bytes = disks[1].read(PAGES);
+    // The table before merging may still be there too.
+    let is_order = |at: &usize| bytes[*at..].starts_with(&[2; 100]);
+    let orders: Vec<_> = (0..bytes.len()).filter(is_order).collect();
+    assert!(!orders.is_empty());
+    for at in orders {
+        bytes[at] ^= 1;
+    }
+    disks[1].overwrite(PAGES, &bytes);
+
+    let database = open_parts(&disks, 1000, some_cache(0)).await;
+    let orders = database.collection("orders").unwrap();
+    assert_eq!(all(&orders, Some((&users[0]).into())).await.len(), 3);
+    for of in [Some(Part::from(&users[1])), None] {
+        let mut list = orders.list(of).unwrap();
+        for _ in 0..2 {
+            match rest(&mut list).await {
+                Err(Error::Damaged { file, .. }) => assert_eq!(file, "store 2/pages.dat"),
+                result => panic!("{result:?}"),
+            }
+        }
+    }
+    database.close().await;
 }
 
 /// Saves something under a key that no address has.
