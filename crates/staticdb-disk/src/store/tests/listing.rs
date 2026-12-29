@@ -535,13 +535,22 @@ fn a_large_value_that_is_not_listed_ends_the_list() {
     }
 }
 
+/// Each table has more blocks than a list reads at first.
+const LARGE_TABLES: Settings = Settings {
+    merging: Limits {
+        table: 100,
+        ..SMALL.merging
+    },
+    ..LARGE
+};
+
 /// A store with a level, two new tables and something in memory.
 fn full_of_tables(settings: Settings) -> (FakeDisk, Store) {
     let disk = FakeDisk::new(1);
     let (mut store, _) = open(&disk, settings).unwrap();
     let mut random = Random(1);
     for step in 0..4 {
-        let numbers = (0..40).filter(|number| step == 0 || number % 3 == step % 3);
+        let numbers = (0..100).filter(|number| step == 0 || number % 3 == step % 3);
         let objects = numbers.map(|number| {
             let key = in_group(format!("user{}", number % 7), number.to_string());
             (key, random.bytes(if number == 5 { BIG } else { 900 }))
@@ -556,6 +565,7 @@ fn full_of_tables(settings: Settings) -> (FakeDisk, Store) {
     }
     let tables = store.shared().now().0.tables.clone();
     assert_eq!((tables.levels.len(), tables.new.len()), (1, 2));
+    assert!(tables.all().all(|part| part.table.blocks() > 7));
     (disk, store)
 }
 
@@ -563,10 +573,10 @@ fn full_of_tables(settings: Settings) -> (FakeDisk, Store) {
 /// is only a read, so no table is marked: a step of merging may have been chosen just before.
 #[test]
 fn a_damaged_block_ends_the_list() {
-    let mut random = Random(1);
-    let [mut noticed, mut unharmed] = [0; 2];
-    for seed in 0..5 {
-        let (disk, store) = full_of_tables(with_parts(SMALL, seed));
+    let [noticed, unharmed] = on_threads(&[0, 1, 2, 3, 4], |&seed| {
+        let mut random = Random(seed);
+        let [mut noticed, mut unharmed] = [0; 2];
+        let (disk, store) = full_of_tables(with_parts(LARGE_TABLES, seed));
         let shared = store.shared();
         let listings: Vec<_> = (0..7).map(|user| field(format!("user{user}"))).collect();
         let good: Vec<_> = listings
@@ -585,7 +595,7 @@ fn a_damaged_block_ends_the_list() {
                 bad[at + random.below(4096)] ^= 1 << random.below(8);
                 disk.overwrite(PAGES, &bad);
                 // Nothing is in memory yet.
-                let (again, _) = open(&disk.after_kill(), with_parts(SMALL, seed)).unwrap();
+                let (again, _) = open(&disk.after_kill(), with_parts(LARGE_TABLES, seed)).unwrap();
                 let result = all_parts(again.shared(), &everything());
                 assert!(
                     matches!(result, Err(Error::Damaged { .. })),
@@ -607,23 +617,22 @@ fn a_damaged_block_ends_the_list() {
         }
         disk.overwrite(PAGES, &bytes);
         assert_eq!(all_parts(shared, &everything()).unwrap(), whole);
-    }
+        [noticed, unharmed]
+    });
     assert!(noticed > 50 && unharmed > 50, "{noticed} {unharmed}");
 }
 
 /// The disk fails at each read, one after the other. Afterwards the same list works.
 #[test]
 fn a_disk_that_cannot_read_ends_the_list() {
-    for seed in 0..5 {
-        let (disk, store) = full_of_tables(with_parts(SMALL, seed));
+    on_threads(&[0, 1, 2, 3, 4], |&seed| {
+        let (disk, store) = full_of_tables(with_parts(LARGE_TABLES, seed));
         let (whole, one) = (everything(), field("user3"));
         for listing in [&whole, &one] {
             let good = all_parts(store.shared(), listing).unwrap();
             for count in 0.. {
-                let (again, _) = open(&disk.after_kill(), with_parts(SMALL, seed)).unwrap();
                 let disk = disk.after_kill();
-                drop(again);
-                let (again, _) = open(&disk, with_parts(SMALL, seed)).unwrap();
+                let (again, _) = open(&disk, with_parts(LARGE_TABLES, seed)).unwrap();
                 disk.fail_reads_after(Some(count));
                 let result = all_parts(again.shared(), listing);
                 disk.fail_reads_after(None);
@@ -635,7 +644,8 @@ fn a_disk_that_cannot_read_ends_the_list() {
                 assert_eq!(all_parts(again.shared(), listing).unwrap(), good);
             }
         }
-    }
+        []
+    });
 }
 
 /// What begins with one first field is in a few tables only, and no others are read.
@@ -695,7 +705,7 @@ fn a_commit_that_is_not_visible_is_not_listed() {
 /// The store is closed in the middle of a part.
 #[test]
 fn closing_ends_a_part() {
-    let (_, store) = full_of_tables(SMALL);
+    let (_, store) = full_of_tables(LARGE_TABLES);
     let shared = Arc::clone(store.shared());
     let asked = Arc::new(AtomicU64::new(0));
     let listing = {
@@ -715,7 +725,7 @@ fn closing_ends_a_part() {
 /// A list neither puts anything into the cache nor takes it from there.
 #[test]
 fn the_cache_is_left_alone() {
-    let (disk, _) = full_of_tables(SMALL);
+    let (disk, _) = full_of_tables(LARGE_TABLES);
     let (store, _) = open(&disk, SMALL).unwrap();
     let shared = store.shared();
     let before = all_parts(shared, &everything()).unwrap();
