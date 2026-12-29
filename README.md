@@ -1,12 +1,12 @@
 # StaticDB
 A key-value store for any kind of data.
 
-**StaticDB is being rewritten in Rust.** The engine works: programs save structs and get structs back,
-commits survive crashes, data can be larger than memory, large files are streamed in and out, space
-from replaced and deleted data is reused, and a size limit is never passed. Objects are in
-collections, which are like tables. A database can be spread over several SSDs. Which one has what is
-decided when the database is made, so none can be added later. It can be used from Rust and Python, and
-both can read what the other one has saved. There is no shell or server yet.
+Programs save structs and get structs back, commits survive crashes, data can be larger than memory, large
+files are streamed in and out, space from replaced and deleted data is reused, and a size limit is never
+passed. Objects are in collections, which are like tables. A database can be spread over several SSDs. Which
+one has what is decided when the database is made, so none can be added later. It can be used from Rust,
+from Python and from the command line, and all of them read what the others have saved. There is no server
+yet.
 See the [design and plan](./docs/rust-engine-design.md).
 
 ## Rust
@@ -111,109 +111,43 @@ For several SSDs, give one folder on each: `staticdb.open("D:/data", "E:/data")`
 everything at once, and `help(staticdb)` says more. To test the package, run `uv run pytest` in
 `crates/staticdb-python`.
 
-## Folders
+## Command line
 
-- `crates/`: the new Rust workspace.
-- `legacy/`: the original C++ version, described below.
+This installs the program `staticdb`:
 
-# C++ version
-A Json DataStore Engine written in C++.
+```
+cargo install --git https://github.com/SouravDas25/staticDB staticdb-cli
+```
 
-1. `Only Header` Import Library.
-2. Direct `JSON` Storage.
-3. File Based Database.
-4. Extremely light weight.
-5. Extended With `Cython` to import in `Python`.
+It can look into every database, also one that a program in Rust or Python has made, and shows objects as
+JSON:
 
-## Dependencies
- 1. [JSON for Modern C++](https://nlohmann.github.io/json/) 
- 2. File Object Wrapper by Aaron McKinney.
- 
+```
+staticdb my-data new
+staticdb my-data create orders partition-key
+staticdb my-data get orders user1 order-17
+staticdb my-data create photos partition-key
+staticdb my-data upload photos user1 beach.jpg C:/pictures/beach.jpg
+```
+
+Without a command, it asks for them one after the other:
+
+```
+> put orders user1 order-17 {"user": "user1", "id": "order-17", "price": 50}
+saved
+> get orders user1 order-17
+{"user": "user1", "id": "order-17", "price": 50}
+```
+
+`staticdb help` shows all commands. For several SSDs, give all folders: `staticdb D:/data E:/data collections`.
+Only one program at a time can have a database open. PowerShell takes the quotes out of an object on the
+command line. There, write `'{"id": "a"}' | staticdb my-data put notes a -`, or use the shell.
+
+## The C++ version
+
+The first version from 2018 was written in C++, with a driver for Python and a website in Django. It is
+[in the history](https://github.com/SouravDas25/staticDB/tree/063ba2f/legacy) of this repository.
 
 ## License
-[GNU GENERAL PUBLIC LICENSE Version 3](./LICENSE)
 
-## Examples
-
-##### Storing Data
-```C++
-#include "Database.h"
-
-using Database = StaticDB::Database;
-using namespace std;
-
-int main() {
-    Database db;
-    db.open(filename,password);
-    
-    json j = { 
-        { "username" , "John Doe"},
-        { "type" , "admin"},
-    };
-    string key = "user";
-    db.store(key,j);
-    
-    db.commit();
-    db.close();
-}
-```
-
-##### Retrieving Data
-```C++
-#include "Database.h"
-
-using Database = StaticDB::Database;
-using namespace std;
-
-int main() {
-    Database db;
-    db.open(filename,password);
-    
-    string key = "user";
-    json j = db.fetch(key);
-    cout << j;
-    
-    db.close();
-}
-```
-
-##### Deleting Data
-```C++
-#include "Database.h"
-
-using Database = StaticDB::Database;
-using namespace std;
-
-int main() {
-    Database db;
-    db.open(filename,password);
-    
-    string key = "user";
-    bool b = db.forget(key);
-    if(b) cout << "Deleted Succussfully";
-    
-    db.close();
-}
-```
-
-##### CRUD with Query
-```C++
-#include "Database.h"
-
-using Database = StaticDB::Database;
-using namespace std;
-
-int main() {
-    Database db;
-    string query;
-    db.open(filename,password);
-    
-    query = " key = { \"Apple\" : 50 } ";
-    string response = db.execute(query);
-    cout << response;
-    
-    db.close();
-}
-```
-
-
+[GNU General Public License, version 3](./LICENSE)

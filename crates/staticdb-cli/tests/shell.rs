@@ -148,9 +148,6 @@ fn what_makes_no_sense_changes_nothing() {
         ("db drop none", "there is no collection none"),
         ("db drop none forever", "there is no collection none"),
         ("db create orders partition-key", "kind of keys"),
-        ("db limit 1 3", "4 GiB"),
-        ("db limit 2 500", "no store with this number"),
-        ("db limit 1 many", "whole number"),
         ("db stores now", "it has to be: stores"),
     ] {
         has(run(&folder, line), part);
@@ -260,13 +257,10 @@ fn programs_read_what_the_shell_has_saved() {
     let expected = ORDER.replace("17", "18");
     assert_eq!(typed(&folder, &get, "").unwrap(), expected);
 
-    let stores = run(&folder, "one two stores").unwrap();
-    assert_eq!(stores.lines().count(), 2, "{stores}");
-    assert_eq!(run(&folder, "one two limit 2 5").unwrap(), "changed");
     assert_eq!(run(&folder, "one two compact").unwrap(), "done");
-    let stores = typed(&folder, &["one", "two"], "limit 2 5\nstores").unwrap();
-    assert!(
-        stores.contains("store 2: 0.0 of 5.0 GiB used, room for "),
-        "{stores}"
-    );
+    let stores = run(&folder, "one two stores").unwrap();
+    let stores: Vec<_> = stores.lines().collect();
+    assert!(stores[0].starts_with("store 1: 0.0 of "), "{stores:?}");
+    assert!(stores[1].starts_with("store 2: 0.0 of "), "{stores:?}");
+    assert_eq!(stores.len(), 2);
 }

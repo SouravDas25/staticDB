@@ -8,7 +8,7 @@ use crate::Result;
 use crate::objects::{to_bytes, to_json};
 
 /// What is after the name of each command, and what it does.
-const COMMANDS: [(&str, &str, &str); 11] = [
+const COMMANDS: [(&str, &str, &str); 10] = [
     ("collections", "", "show all collections"),
     (
         "create",
@@ -38,11 +38,6 @@ const COMMANDS: [(&str, &str, &str); 11] = [
         "copy a file from the database to this computer",
     ),
     ("stores", "", "show how full each folder is"),
-    (
-        "limit",
-        "<store> <GiB>",
-        "change how much a folder may take",
-    ),
     (
         "compact",
         "",
@@ -153,14 +148,6 @@ pub async fn run(database: &Database, words: &[String]) -> Result<String> {
         ["download", name, ref keys @ .., path] => {
             download(&find(database, name)?, keys, path).await?;
             "saved"
-        }
-        ["limit", store, limit] => {
-            let limit: u64 = limit
-                .parse()
-                .map_err(|_| "the limit has to be a whole number")?;
-            let store = store.parse().map_err(|_| "the store has to be a number")?;
-            database.set_limit(store, limit.saturating_mul(GIB))?;
-            "changed"
         }
         ["compact"] => {
             database.compact().await?;

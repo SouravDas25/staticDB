@@ -11,8 +11,8 @@ Everything else here is proposed. Written 2026-12-26, last changed 2026-12-28.
 
 Rewrite StaticDB in Rust as a distributed key-value store that uses all SSDs of a machine and grows by
 adding machines to a cluster. Programs save structs and get structs back. Photos and other files are blocks of
-bytes, stored exactly as sent. Most data will come in and go out over HTTP. It keeps its simple query
-language, and it still works on one machine as a library, from a shell and from Python.
+bytes, stored exactly as sent. Most data will come in and go out over HTTP. It still works on one machine as a
+library, from a shell and from Python.
 
 Six promises:
 
@@ -1534,36 +1534,43 @@ Import and export use the same simple format, one record after another:
 
 A last record of 12 zero bytes marks the end, so a file that was cut off is noticed.
 
-## Query language
+## Command line
 
-Another sketch from before there were collections and structs. It still needs a way to name the collection and
-the partition key, and data types do not exist any more.
+The program `staticdb` looks into a database and changes it. The same commands work one at a time
+(`staticdb my-data get orders user1 order-17`), and one after the other in a shell (`staticdb my-data`). They
+took the place of the query language that was sketched here, which was like the one of the C++ version.
 
-| Query | Effect | Compared with C++ |
-|---|---|---|
-| `key = <text>` | Store the rest of the line as the value | Takes any text, and replaces an existing value |
-| `key` | Read a value | `key.attr[0]` no longer reads part of a value |
-| `del key` | Delete a key | Now works |
-| `commit` | Save all changes or none | Same |
-| `commit atomic` | Save all changes together, or refuse | New |
-| `rollback` | Discard changes | New |
-| `compact` | Force a full compaction | New |
-| `$keys` | List keys | Same |
-| `$stores` | List the stores and how full they are | New |
-| `$stores` | List stores with their limit, space and state | New |
-| `help` | Show help | Same |
+| Command | Effect |
+|---|---|
+| `new` | Makes a database, only directly after the folders |
+| `collections` | Shows all collections, and what their addresses are made of |
+| `create <collection> [partition-key]` | Creates a collection |
+| `drop <collection> forever` | Deletes a collection. Without the last word, it only says what would happen |
+| `get <collection> <address>` | Shows an object as JSON, or how large a file is |
+| `put <collection> <address> <object>` | Saves an object that is written in JSON |
+| `delete <collection> <address>` | Deletes an object or a file |
+| `upload`, `download <collection> <address> <file>` | Copies a file into the database or out of it, as a stream |
+| `stores`, `compact`, `help`, `quit` | See [Library API](#library-api) |
 
-`a = {"x": 1}` still works. It stores the text `{"x": 1}`, without the spaces around it, and
-gives it the data type `text/plain; charset=utf-8`. Values with line breaks, binary data or
-another data type go through HTTP or the library. The shell prints text and JSON, and shows only
-the data type and size of anything else.
+- **It never makes a database by accident.** Only `new` does. If a folder has no database, or a command is
+  misspelled, that is an error, and nothing is made.
+- **Each command is a commit of its own.** Commands from a file end at the first problem, with its line.
+- **What is shown can be saved again.** Objects are shown in the same JSON that `put` takes. JSON has no
+  bytes and no numbers as names. They are shown in a way that is not JSON, like `<3 bytes>`, so `put`
+  refuses them instead of saving something else.
+- **The keys have to be in the object.** The database does not know which fields are its keys. So `put` checks
+  that every part of the address is the value of some field.
+- **Files are told from objects** by their bytes: only a complete MessagePack map with text as names is shown
+  as an object. For the database, both are the same.
+- **Limits.** Each program gives the limits when it opens the database, and they are not saved. The command
+  line uses the normal one, which is 80% of each disk.
 
-Command words such as `commit`, keys with spaces, line breaks or `=`, and keys that are not text
-cannot be used in queries. The old `debug print` command is not carried over.
+Not possible yet: listing what is in a collection, several changes in one commit, keys that are not text, and
+opening a database although a folder is missing.
 
 ## Code layout
 
-A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
+A Rust workspace under `crates/`:
 
 | Crate | Contents | Knows nothing about | Added in |
 |---|---|---|---|
@@ -1572,9 +1579,9 @@ A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
 | `staticdb-files` | Everything that touches files: the disk, the page file with its places, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
 | `staticdb-disk` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores, collections and partition keys | Step 6 |
 | `staticdb-store` | The whole database: collections and addresses, and which store has what | What is inside a store | Step 6 |
-| `staticdb` | The API for programs: turns structs into bytes and back. Later the query language | Where data is | Step 1 |
+| `staticdb` | The API for programs: turns structs into bytes and back. Later listing | Where data is | Step 1 |
 | `staticdb-derive` | The macro that says by which fields a struct is found | Everything else | Step 6 |
-| `staticdb-cli` | Command-line shell | | Step 1 |
+| `staticdb-cli` | The program for the command line, see [Command line](#command-line) | Where data is | Step 1 |
 | `staticdb-server` | HTTP server, later replication and cluster | | Step 9 |
 | `staticdb-python` | The Python package, using PyO3. Turns the objects of dataclasses into bytes and back | Where data is | Step 6 |
 
@@ -1825,28 +1832,28 @@ two steps, but they are the hardest.
 
 **Part one: one machine**
 
-1. **Setup.** Done. The workspace, with the C++ moved to `legacy/`.
+1. **Setup.** Done.
 2. **WAL and memory table.** Done. One store with one shard, using the final WAL format and
    hashed keys, with the writer thread, an async `commit` and the folder lock. Tested on Windows
    only.
 3. **Page file, sorted tables and manifest.** Done. Data can be larger than memory, and opening
    replays only recent changes. Tested on Windows only.
 4. **Compaction.** Done. Old data no longer takes up space for good, and reads look in only a few
-   tables. The `compact` command itself comes with the query language. Tested on Windows only.
+   tables. Tested on Windows only.
 5. **Large values and space limits.** Done. Large values are streamed in and out with little
    memory, each store stays under its size limit, and a full one can be emptied and used again.
    Tested on Windows only.
 6. **Several SSDs.** Done. A database uses all SSDs that it gets. The library is split into several crates, and
    was made simpler with [collections, partition keys and structs](#planned-collections-and-partition-keys).
    Tested on Windows only, and with only one real SSD.
-7. **Database API and query language.**
-   Done when every query above works, and bad input and old C++ databases give a clear error.
-8. **Command-line shell.**
-   Done when it can do everything `legacy/main.cpp` was meant to do.
+7. **Listing and queries.** Getting all keys of a collection or of one partition key, in the library, in Python and in
+   the shell.
+   Done when all of a large collection can be listed with little memory, while others save.
+8. **Command-line shell.** Done, except for listing keys, which comes with step 7.
 9. **HTTP server.** The requests above, with login and encrypted connections.
    Done when the streaming tests below pass and the shell can use a remote database.
 10. **Python package and cleanup.** The [package](#python) for a database on the same machine is done. What is
-    left is remote access and a new README. Then the C++ and Django code is removed.
+    left is remote access. The C++ and Django code is removed.
     Done when the README examples run in Rust, in Python and over HTTP.
 
 **Part two: several machines**
@@ -1856,8 +1863,10 @@ two steps, but they are the hardest.
 12. **Cluster.** Adding machines, moving shards between them and balancing.
     Done when a cluster can grow and lose a machine while in use.
 
-The Django site is not ported. Its `views.py` is blank in every commit, so that
-code is not in git.
+The Django site is not ported. Its `views.py` is blank in every commit, but a compiled copy of it from 2017 is in the
+history. It is about 90 lines for Python 2: a login page, and a page with a box for queries that went to the C++
+engine. All visitors shared one open database, and one address ran queries without a login. A page like that can come
+back with the HTTP server, but nothing of the code can be used.
 
 ## Testing
 
@@ -2032,6 +2041,9 @@ These need nothing above them:
   closing, while eight threads save. Then everything it had confirmed is there. All of it runs with
   Python 3.10, 3.12 and 3.14. Twenty-five rules about the package and about closing were broken, one at a
   time. The tests noticed twenty-four at once, and the last one after its test was made stricter.
+- **Command line.** The real program is run with commands, with a file of commands, and with wrong words, objects and
+  files. What it saves is read by a program with a struct, and the other way round. By hand, it was used in a
+  real terminal and in PowerShell.
 - **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
   kept after closing. Closing while uploads stand still and tasks commit and read.
 
@@ -2104,8 +2116,8 @@ option. Without them, linking fails with ``linker `link.exe` not found``.
 ## Why not port the C++ line by line
 
 These problems would come along. The first was confirmed by compiling; the
-others come from reading the code and were not tested. The C++ code now lives in
-`legacy/`.
+others come from reading the code and were not tested. The C++ code is
+[in the history](https://github.com/SouravDas25/staticDB/tree/063ba2f/legacy) of the repository.
 
 | Problem | Where |
 |---|---|
