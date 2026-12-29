@@ -32,7 +32,7 @@ Not in the first version:
 
 - Opening database files made by the C++ version.
 - Looking inside values. Programs that store JSON read and check it themselves.
-- Reading keys in sorted order.
+- Reading a whole collection in sorted order.
 - Encryption of stored data.
 - Several programs opening the same folders at once. They will share a database
   through the server instead.
@@ -727,6 +727,177 @@ A review on 2026-12-27 left these to be decided:
 - **One limit for all memory.** The limits are for each disk today. `get` also reads a large value whole,
   the queue of commits is limited by number and not by size, and each large value takes about 150
   bytes of memory.
+
+## Planned: simpler commands and API
+
+Decided on 2026-12-29, and not built yet. The first command line and API worked, but looked bad: keys had to be
+written twice, there were too many words to learn, and nothing could be listed. Until this is built, the
+sections [Structs](#structs), [Python](#python), [Library API](#library-api) and [Command line](#command-line)
+describe what there is.
+
+Three ideas:
+
+1. **A collection knows its key fields.** `user/id` means that `user` is the partition key and `id` the key. So the
+   address of an object always comes from the object itself.
+2. **The same words everywhere.** `put`, `get`, `list` and `delete` do the same in Rust, in Python and on the command
+   line, for objects and for files. The HTTP server can use them too.
+3. **Listing.** All orders of a user, or everything in a collection.
+
+### New command line
+
+```
+> create orders user/id
+> put orders {"user": "user1", "id": "order-17", "price": 50}
+> get orders user1/order-17
+{"user": "user1", "id": "order-17", "price": 50}
+> list orders user1
+{"user": "user1", "id": "order-16", "price": 20}
+{"user": "user1", "id": "order-17", "price": 50}
+> delete orders user1/order-17
+
+> create photos user/name files
+> put photos user1/beach.jpg C:/pictures/beach.jpg
+> list photos user1
+user1/beach.jpg  2104332 bytes
+> get photos user1/beach.jpg C:/copy.jpg
+```
+
+| Command | Effect | Today |
+|---|---|---|
+| `new` | Makes a database, only directly after the folders | Same |
+| `list` | All collections, with their key fields | `collections` |
+| `create <collection> <keys> [files]` | Creates a collection. The keys are `user/id`, or only `id` | `create <collection> [partition-key]` |
+| `drop <collection> forever` | Deletes a collection | Same |
+| `put <collection> <object>` | Saves an object. Its address comes from its fields | The address had to be written too |
+| `put <collection> <address> <file>` | Copies a file into the database | `upload` |
+| `get <collection> <address>` | Shows an object, or how large a file is | Same |
+| `get <collection> <address> <file>` | Copies a file out of the database | `download` |
+| `list <collection> <partition key>` | Everything with this partition key, sorted by key | New |
+| `list <collection>` | Everything in a collection. It reads the whole database | New |
+| `delete <collection> <address>` | Deletes an object or a file | Same |
+| `status` | How full each folder is | `stores` |
+| `compact`, `help`, `quit` | | Same |
+
+- **An address is written like a path.** Only the first `/` divides it, so `user1/2026/beach.jpg` is the file
+  `2026/beach.jpg` of `user1`. If the collection has just a key, nothing is divided. A `/` or a space in quotes
+  belongs to the name: `"a/b"/order-17`.
+- **`put` tells objects and files apart** by the collection, not by looking at the bytes. An object without its key
+  fields, or with a key that is not text, is refused.
+- **A long list** stops after 100 lines in the shell and says how to go on: `list orders user1 after order-117`. As a
+  single command, `staticdb my-data list orders user1` gives everything, one object on each line, so other
+  programs can read it.
+
+### New API
+
+```python
+@dataclass
+class Order:
+    user: PartitionKey[str]
+    id: Key[str]
+    price: int
+
+with staticdb.open("my-data") as db:
+    orders = db.collection("orders", Order)       # made if it is not there yet
+    orders.put(order)
+    order = orders.get("user1", "order-17")       # None if there is none
+    for order in orders.list("user1"):
+        ...
+    orders.delete("user1", "order-17")
+
+    photos = db.files("photos", "user/name")
+    photos.put("user1", "beach.jpg", file)        # bytes or an open file
+    with photos.get_stream("user1", "beach.jpg") as photo:
+        ...
+    for address, size in photos.list():           # without a partition key: everything
+        ...
+
+    with db.together() as t:                      # all or nothing, saved at the end
+        t.put(orders, order)
+        t.delete(orders, "user1", "order-16")
+        t.put(photos, "user1", "beach.jpg", file)
+```
+
+```rust
+let orders = db.collection::<Order>("orders").await?;
+orders.put(&order).await?;
+let order = orders.get(("user1", "order-17")).await?;
+let mut list = orders.list("user1");
+while let Some(order) = list.next().await? { /* ... */ }      // list_all() for the whole collection
+
+let mut t = db.together();
+t.put(&orders, &order)?;
+t.delete(&orders, ("user1", "order-16"))?;
+t.save().await?;
+```
+
+| New | Today |
+|---|---|
+| `collection`, `files` | `create_collection` and `collection`, `create_files` and `files` |
+| `get("user1", "order-17")` in Python | `get(("user1", "order-17"))` |
+| `list` | |
+| `together` | `Changes` and `commit`. In Python, an error inside of `with` means that nothing is saved |
+
+- **`collection` finds a collection or makes it.** If there is one with other key fields, or one with files, that is
+  an error right away. Today, a program with the wrong fields would only find nothing. A new one cannot be
+  made while an SSD is missing.
+- **The parts of an address stay apart in programs.** Python takes them one after the other, and Rust as a pair. They
+  are never put together as `user1/order-17`, because a user called `a/b` would then lead to the wrong object.
+- **The names come from the struct.** `#[partition_key]` and `#[key]` in Rust, and `PartitionKey` and `Key` in Python, stay.
+  The macro refuses a key field that is saved under another name.
+- **The same as today:** `replace` and versions, streams, `delete_collection`, and all errors.
+
+### Listing
+
+On an SSD, objects are sorted by the hash of the partition key, then by partition key, collection and key. So all orders of
+a user already lie next to each other in each table, sorted by key. Listing them reads that part of
+every table and of the memory, and merges it like merging tables does.
+
+- **In parts.** Each part has up to 1,000 objects or 256 KiB. It is read by a disk thread and copied, and then nothing is
+  held any more. The next part starts after the last key. So a slow reader keeps no table and no memory busy,
+  and a list of any length needs little memory.
+- **What a list promises.** Everything that is there all the time comes exactly once. What is saved or deleted meanwhile
+  can be in it or not. It is not a picture of one moment, so a commit can be in it by half.
+- **Never incomplete without saying so.** A damaged table, an object that does not fit the struct, a closed database or a
+  deleted collection ends the list with an error. If a folder is missing, the list of a whole collection fails before
+  it begins.
+- **The order** is that of the bytes of the key: `order-10` comes before `order-9`.
+- **Files** are listed with their address and size, without reading them. Objects over 256 KiB are read one by one.
+- **The cache** is used, but not filled, so a long list does not push out what is read often.
+- **A whole collection** has no such place, because the partition keys of all collections are mixed. So it reads
+  everything on every SSD, one after the other, and leaves out what belongs to others. With 1 TB, that takes
+  many minutes. It is fine for small databases, for the shell and for copying everything, and nothing that a
+  program should do for each request. Its order is not useful, but always the same.
+
+The layer of the disk gets one new function. It still knows only bytes:
+
+```rust
+// Everything that begins with these bytes, or everything at all, after this key.
+disk.list(start, after).await?;      // one part: keys with their values, or with the size of large ones
+```
+
+### What changes in the files
+
+Only the list of collections in [`STORE`](#store-file). For each collection, it gets whether it has objects or files, and the
+names of its one or two key fields. Files get format version 10, and databases made before cannot be opened.
+Where objects are and what they look like stays the same.
+
+### Steps for this
+
+From the bottom up, each with its own tests and pull request:
+
+12. **Listing in a disk.** Done when a list agrees with a simple model, while others save, tables are merged and the disk
+    fails.
+13. **The store.** The collections know their key fields, and lists go over all disks. Format version 10.
+14. **The API** in Rust and Python, with the new words.
+15. **The command line** with the new commands, and the new README.
+
+### Left out for now
+
+- Keys that are numbers.
+- A command that changes one field, and a function that reads, changes and saves an object in one go.
+- Lists from the last key to the first, or only between two keys.
+- A faster list of a whole collection. For that, objects would have to be sorted by collection first, which
+  changes much inside the disk.
 
 ## Partitions
 
@@ -1485,8 +1656,7 @@ let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 | `missing()`, `recovery()` | Which stores are missing, and what was found when it was opened |
 | `close()` | Finishes the commits that are waiting, stops the threads and unlocks the folders |
 
-Planned is `keys()`, which gives all keys of a collection one at a time and in no useful order. It comes with step 7
-of the [steps](#steps).
+Listing and a simpler API are [planned](#planned-simpler-commands-and-api).
 
 **Keys and partition keys** can be any bytes. A program can also give text, which stands for its bytes in
 UTF-8.
@@ -1566,7 +1736,8 @@ took the place of the query language that was sketched here, which was like the 
   line uses the normal one, which is 80% of each disk.
 
 Not possible yet: listing what is in a collection, several changes in one commit, keys that are not text, and
-opening a database although a folder is missing.
+opening a database although a folder is missing. Listing and simpler commands are
+[planned](#planned-simpler-commands-and-api).
 
 ## Code layout
 
@@ -1845,8 +2016,8 @@ two steps, but they are the hardest.
 6. **Several SSDs.** Done. A database uses all SSDs that it gets. The library is split into several crates, and
    was made simpler with [collections, partition keys and structs](#planned-collections-and-partition-keys).
    Tested on Windows only, and with only one real SSD.
-7. **Listing and queries.** Getting all keys of a collection or of one partition key, in the library, in Python and in
-   the shell.
+7. **Listing, and simpler commands and API.** Designed, see
+   [Planned: simpler commands and API](#planned-simpler-commands-and-api).
    Done when all of a large collection can be listed with little memory, while others save.
 8. **Command-line shell.** Done, except for listing keys, which comes with step 7.
 9. **HTTP server.** The requests above, with login and encrypted connections.
