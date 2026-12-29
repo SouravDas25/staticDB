@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
+use super::deleting::go_on_until_held;
 use super::random::pull_the_plug;
 use super::*;
 use crate::collections::testing::{all_kinds, other_kinds};
@@ -745,6 +746,25 @@ async fn nobody_has_to_wait_for_a_new_collection() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
+}
+
+/// Two want a collection with the same name at the same moment, but of another kind. Only one gets it.
+#[tokio::test]
+async fn only_one_of_two_kinds_is_created() {
+    let disks = new_disks(1);
+    let database = open(&disks, Options::default()).await.unwrap();
+    let [text, number] = [KeyType::Text, KeyType::Number].map(|id| kind(None, id));
+    let gate = disks[0].hold_only(&[Work::Write]);
+    let mut first = pin!(database.create_collection("orders", &text));
+    go_on_until_held(first.as_mut(), &disks[0]).await;
+    // By now, this one has seen that there is no such collection yet.
+    let mut second = pin!(database.create_collection("orders", &number));
+    let short = Duration::from_millis(50);
+    assert!(tokio::time::timeout(short, second.as_mut()).await.is_err());
+    drop(gate);
+    assert_eq!(first.await.unwrap().kind(), &text);
+    assert!(matches!(second.await, Err(Error::Invalid(_))));
+    database.close().await;
 }
 
 /// Many tasks create the same few collections. All of them get the same ones.
