@@ -1,12 +1,16 @@
-//! Tests that run the real program.
+//! Tests that run the real program. What a person sees who types is tested in `src/shell/tests.rs`.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use rmpv::Value;
 use serde::{Deserialize, Serialize};
-use staticdb::{Database, Error, Folder, KeyType, Options, Record};
+use staticdb::{Database, Error, Folder, Options, Record};
+use staticdb_store::Changes;
 
 /// An empty folder for one test.
 fn folder(name: &str) -> PathBuf {
@@ -18,228 +22,477 @@ fn folder(name: &str) -> PathBuf {
     folder
 }
 
-/// Runs the program in this folder, and types this. Gives what it says, or the problem if it fails.
-fn typed(folder: &Path, words: &[&str], input: &str) -> Result<String, String> {
+/// What the program said, and the problem if it failed.
+#[derive(Debug)]
+struct Said {
+    answers: String,
+    problem: Option<String>,
+}
+
+/// Runs the program in this folder with these words and this input.
+fn start(folder: &Path, words: &[&str], input: &[u8]) -> Said {
     let mut program = Command::new(env!("CARGO_BIN_EXE_staticdb"));
     program.current_dir(folder).args(words);
     let pipes = program.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = pipes.stderr(Stdio::piped()).spawn().unwrap();
+    let (mut stdin, input) = (child.stdin.take().unwrap(), input.to_owned());
     // It may have ended already.
-    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = child.wait_with_output().unwrap();
-    let text = |bytes| String::from_utf8(bytes).unwrap().trim_end().to_owned();
-    match status.success() {
-        true => {
-            assert_eq!(text(stderr), "");
-            Ok(text(stdout))
+    thread::spawn(move || stdin.write_all(&input));
+    let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let read = |pipe: &mut dyn Read| {
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).unwrap();
+        text
+    };
+    let answers = thread::spawn(move || read(&mut stdout));
+    let problem = thread::spawn(move || read(&mut stderr));
+    // This is far more than it needs. If it never ended, the test would not either.
+    let end = Instant::now() + Duration::from_secs(300);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
         }
-        false => Err(text(stderr)),
-    }
+        if Instant::now() > end {
+            child.kill().unwrap();
+            panic!("{words:?} does not end");
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    let (answers, problem) = (answers.join().unwrap(), problem.join().unwrap());
+    assert_eq!(status.success(), problem.is_empty(), "{problem}");
+    let problem = (!status.success()).then(|| problem.trim_end().to_owned());
+    Said { answers, problem }
 }
 
-fn run(folder: &Path, line: &str) -> Result<String, String> {
-    let words: Vec<_> = line.split(' ').collect();
-    typed(folder, &words, "")
+/// The answers to these sentences in a file. There is no problem.
+fn file(folder: &Path, sentences: &str) -> String {
+    let said = start(folder, &["db"], sentences.as_bytes());
+    assert_eq!(said.problem, None, "{}", said.answers);
+    said.answers
 }
 
-fn has(problem: Result<String, String>, part: &str) {
-    let problem = problem.unwrap_err();
-    assert!(problem.contains(part), "{problem}");
+/// The answer to one sentence on the command line, in double quotes.
+fn say(folder: &Path, sentence: &str) -> String {
+    let said = start(folder, &["db", sentence], b"");
+    assert_eq!(said.problem, None, "{sentence}");
+    said.answers.trim_end().to_owned()
 }
 
-const ORDER: &str = r#"{"user": "user 1", "id": "order-17", "price": 50}"#;
+/// The problem with one sentence.
+fn problem(folder: &Path, sentence: &str) -> String {
+    let said = start(folder, &["db", sentence], b"");
+    assert_eq!(said.answers, "", "{sentence}");
+    said.problem.expect(sentence)
+}
+
+/// The answer in JSON, one object in each line.
+fn json(folder: &Path, sentence: &str) -> Vec<serde_json::Value> {
+    let said = start(folder, &["db", "--json", sentence], b"");
+    assert_eq!(said.problem, None, "{sentence}");
+    let lines = said.answers.lines();
+    lines
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn new(name: &str) -> PathBuf {
+    let folder = folder(name);
+    assert_eq!(say(&folder, "new"), "made a new database");
+    folder
+}
 
 #[test]
 fn a_database_is_only_made_if_somebody_says_so() {
     let folder = folder("new");
-    for line in ["db", "db collections", "db gett orders a"] {
-        has(run(&folder, line), "there is no database in db");
+    for words in [
+        &["db"][..],
+        &["db", "show collections"],
+        &["db", "gett orders"],
+        &["db", "--json"],
+    ] {
+        let problem = start(&folder, words, b"").problem.unwrap();
+        assert!(
+            problem.starts_with("There is no database in db,"),
+            "{problem}"
+        );
     }
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
-    assert_eq!(run(&folder, "db new").unwrap(), "made a new database");
-    has(run(&folder, "db new"), "there is a database in db already");
-    has(
-        run(&folder, "other db new"),
-        "there is a database in db already",
+    assert_eq!(say(&folder, "new"), "made a new database");
+    assert_eq!(
+        problem(&folder, "new"),
+        "There is a database in db already."
     );
-    has(
-        run(&folder, "db gett orders a"),
-        "there is no database in gett",
-    );
+    let said = start(&folder, &["other", "db", "new"], b"");
+    assert_eq!(said.problem.unwrap(), "There is a database in db already.");
+    let said = problem(&folder, "gett orders");
+    let expected = "There is no database in gett orders, and it is not a command either. \
+                    To make a database: staticdb <folder>... new";
+    assert_eq!(said, expected);
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
-    let none = "there are no collections yet";
-    assert_eq!(run(&folder, "db collections").unwrap(), none);
-    for words in [&[][..], &["help"], &["--help"], &["db", "help"]] {
-        assert!(typed(&folder, words, "").unwrap().contains("compact"));
+    assert_eq!(
+        say(&folder, "show collections"),
+        "There are no collections yet."
+    );
+    assert!(json(&folder, "show collections").is_empty());
+    for words in [
+        &[][..],
+        &["help"],
+        &["--help"],
+        &["db", "help"],
+        &["none", "help"],
+        &["get orders"],
+    ] {
+        let said = start(&folder, words, b"");
+        assert!(said.answers.contains("drop orders forever"), "{words:?}");
+        assert_eq!(said.problem, None);
     }
 }
 
 #[test]
-fn commands_come_from_the_command_line_or_one_after_the_other() {
-    let folder = folder("commands");
-    run(&folder, "db new").unwrap();
-    let script = format!(
-        "create orders partition-key\n\ncreate photos\r\nput orders \"user 1\" order-17 {ORDER}\n\
-         get orders \"user 1\" order-17\ncollections"
+fn sentences_come_from_the_command_line_or_from_a_file() {
+    let folder = new("sentences");
+    // PowerShell writes a mark at the beginning, and Windows ends lines in its own way.
+    let said = file(
+        &folder,
+        "\u{feff}create orders with partition key = user, id = order_id number\r\n\n  ;\r\n\
+         insert orders user = user1, order_id = 17, price = 50, paid = false;\n\
+         insert orders user = user1, order_id = 16, price = 20, paid = true\n\
+         get orders where user = user1\n\
+         get orders where user = user1, order_id = 17\n\
+         update orders where user = user1, order_id = 17 set price = 60\n\
+         delete orders where user = user1, order_id = 16\n\
+         begin\n\
+         insert orders user = user1, order_id = 18, price = 20\n\
+         commit\n\
+         get orders",
     );
-    let said = typed(&folder, &["db"], &script).unwrap();
-    let list = "orders: a partition key and a key\nphotos: a key";
-    let expected = format!("created\ncreated\nsaved\n{ORDER}\n{list}");
+    let expected = "\
+created orders
+saved
+saved
+user    order_id   price   paid
+user1         16      20   true
+user1         17      50   false
+user      user1
+order_id  17
+price     50
+paid      false
+changed: price = 60
+deleted
+Changes are saved with commit, or dropped with rollback.
+noted, not saved yet
+saved
+user    order_id   price   paid
+user1         17      60   false
+user1         18      20
+";
     assert_eq!(said, expected);
 
-    let address = ["db", "get", "orders", "user 1", "order-17"];
-    assert_eq!(typed(&folder, &address, "").unwrap(), ORDER);
-    let new = ORDER.replace("50", "60");
-    let put = ["db", "put", "orders", "user 1", "order-17"];
-    typed(&folder, &[&put[..], &[&new]].concat(), "").unwrap();
-    assert_eq!(typed(&folder, &address, "").unwrap(), new);
-    let lines = ORDER.replace(", ", ",\n");
-    typed(&folder, &[&put[..], &["-"]].concat(), &lines).unwrap();
-    assert_eq!(typed(&folder, &address, "").unwrap(), ORDER);
-
-    // The first problem ends it, and nothing after it is done.
-    let script = "delete orders \"user 1\" order-17\ndelete orders a\ndrop orders forever\n";
-    let problem = "line 2: an address in orders is a partition key and a key";
-    assert_eq!(typed(&folder, &["db"], script).unwrap_err(), problem);
-    assert_eq!(run(&folder, "db collections").unwrap(), list);
-    has(
-        typed(&folder, &address, ""),
-        "there is nothing at this address",
+    // One sentence can also be many words, as long as nothing takes the commas out.
+    let sentence = "get orders where user = user1, order_id = 18";
+    let expected = "user      user1\norder_id  18\nprice     20";
+    assert_eq!(say(&folder, sentence), expected);
+    let words = |words: &str| start(&folder, &words.split(' ').collect::<Vec<_>>(), b"");
+    let said = words(&format!("db {sentence}"));
+    assert_eq!((said.answers.trim_end(), said.problem), (expected, None));
+    let hint = " On the command line of the computer, the whole sentence needs double quotes, \
+                because PowerShell takes the commas out.";
+    let without = sentence.replace(',', "");
+    let expected = "Write a comma before order_id.";
+    assert_eq!(problem(&folder, &without), expected);
+    let said = words(&format!("db {without}")).problem.unwrap();
+    assert_eq!(said, expected.to_owned() + hint);
+    let said = start(
+        &folder,
+        &["db", "get", "orders", "where", "user", "=", "Anna B"],
+        b"",
     );
-    has(
-        typed(&folder, &["db"], "get orders \"user"),
-        "line 1: the second \" is missing",
-    );
-    assert_eq!(typed(&folder, &["db"], "quit\nwrong").unwrap(), "");
+    let expected = "I did not expect B. What has spaces needs quotes.";
+    assert_eq!(said.problem.unwrap(), expected.to_owned() + hint);
 }
 
 #[test]
-fn what_makes_no_sense_changes_nothing() {
-    let folder = folder("wrong");
-    run(&folder, "db new").unwrap();
-    run(&folder, "db create orders").unwrap();
-    run(&folder, r#"db put orders a {"id":"a"}"#).unwrap();
-    for (line, part) in [
-        (
-            r#"db put orders a {"id":"b"}"#,
-            r#"no field of the object is "a""#,
-        ),
-        (
-            r#"db put orders 5 {"id":5}"#,
-            r#"no field of the object is "5""#,
-        ),
-        (r#"db put orders a {"id":"a""#, "not an object in JSON"),
-        ("db put orders a", "an address in orders is a key"),
-        (
-            r#"db put orders a b {"id":"a"}"#,
-            "an address in orders is a key",
-        ),
-        (r#"db put none a {"id":"a"}"#, "there is no collection none"),
-        (
-            "db put",
-            "it has to be: put <collection> <address> <object>",
-        ),
-        ("db get orders b", "there is nothing at this address"),
-        ("db drop orders", "write: drop orders forever"),
-        ("db drop none", "there is no collection none"),
-        ("db drop none forever", "there is no collection none"),
-        ("db create orders partition-key", "kind of keys"),
-        ("db stores now", "it has to be: stores"),
-    ] {
-        has(run(&folder, line), part);
-    }
-    has(
-        typed(&folder, &["db"], "gett orders a"),
-        "there is no such command",
+fn a_file_of_sentences_ends_at_the_first_problem() {
+    let folder = new("first problem");
+    let fails = |sentences: &str, answers: &str, problem: &str| {
+        let said = start(&folder, &["db"], sentences.as_bytes());
+        assert_eq!(said.answers, answers);
+        assert_eq!(said.problem.unwrap(), problem);
+    };
+    file(
+        &folder,
+        "create users with id = name\ninsert users name = Anna",
     );
-    assert_eq!(run(&folder, "db get orders a").unwrap(), r#"{"id": "a"}"#);
-    assert_eq!(run(&folder, "db drop orders forever").unwrap(), "deleted");
-    has(
-        run(&folder, "db get orders a"),
-        "there is no collection orders",
+    let none = "There is none with name = Ben.";
+    let sentences =
+        "delete users where name = Anna\n\ndelete users where name = Ben\ndrop users forever";
+    fails(sentences, "deleted\n", &format!("line 3: {none}"));
+    assert_eq!(say(&folder, "get users"), "Nothing in it yet.");
+    fails(
+        "get users where name = 'Anna",
+        "",
+        "line 1: The second ' is missing.",
     );
+    fails(
+        "\u{feff}\r\ngett users",
+        "",
+        "line 2: I do not know gett. Try help.",
+    );
+    assert_eq!(file(&folder, "quit\nwrong"), "");
+    assert_eq!(say(&folder, "quit"), "");
+
+    // Nothing of a transaction is saved without `commit`.
+    let lost = "Nothing since begin was saved, because commit is missing.";
+    let begin = "Changes are saved with commit, or dropped with rollback.\n";
+    let noted = format!("{begin}noted, not saved yet\n");
+    let insert = "begin\ninsert users name = Carl\n";
+    fails(insert, &noted, lost);
+    fails(&format!("{insert}quit\ncommit"), &noted, lost);
+    let sentences = format!("{insert}delete users where name = Carl\ncommit");
+    fails(
+        &sentences,
+        &noted,
+        &format!("line 3: There is none with name = Carl. {lost}"),
+    );
+    let said = start(&folder, &["db", "begin"], b"");
+    assert_eq!(
+        (&*said.answers, said.problem.as_deref()),
+        (begin, Some(lost))
+    );
+    assert_eq!(say(&folder, "get users"), "Nothing in it yet.");
+    file(&folder, &format!("{insert}commit"));
+    assert_eq!(say(&folder, "get users"), "name\nCarl");
+    file(&folder, "begin\ndelete users where name = Carl\nrollback");
+    assert_eq!(say(&folder, "get users"), "name\nCarl");
 }
 
 #[test]
 fn files_are_copied_in_and_out() {
-    let folder = folder("files");
-    run(&folder, "db new").unwrap();
-    run(&folder, "db create photos").unwrap();
-    // More than what is shown, and more than fits in one buffer.
+    let folder = new("files");
+    say(&folder, "create photos for files with id = name");
+    // More than fits into all buffers of one stream.
     let large: Vec<u8> = (0..17_000_001_u32).map(|at| (at % 251) as u8).collect();
-    for (name, bytes) in [
+    let all = [
         ("empty", &b""[..]),
         ("small", b"\x89PNG"),
-        ("large", &large),
-    ] {
+        ("the large one", &large),
+    ];
+    for (name, bytes) in all {
         fs::write(folder.join(name), bytes).unwrap();
-        assert_eq!(
-            run(&folder, &format!("db upload photos a {name}")).unwrap(),
-            "saved"
-        );
-        let shown = run(&folder, "db get photos a").unwrap();
-        let expected = match bytes.len() {
-            size if size > 16 << 20 => format!("{size} bytes are too much to show"),
-            size => format!("a file with {size} bytes"),
-        };
-        assert!(shown.starts_with(&expected), "{shown}");
-        assert_eq!(
-            run(&folder, &format!("db download photos a {name}.new")).unwrap(),
-            "saved"
-        );
+        let insert = format!("insert photos name = '{name}' from '{name}'");
+        assert_eq!(say(&folder, &insert), "saved");
+        let shown = say(&folder, &format!("get photos where name = '{name}'"));
+        assert_eq!(shown, format!("name  {name}\nsize  {}", bytes.len()));
+        let copy = format!("get photos where name = '{name}' to '{name}.new'");
+        assert_eq!(say(&folder, &copy), format!("copied to {name}.new"));
         assert!(fs::read(folder.join(format!("{name}.new"))).unwrap() == bytes);
+
+        // Nothing is ever replaced, neither here nor there.
+        fs::write(folder.join(name), "other").unwrap();
+        let expected =
+            format!("There is one already with name = {name}. To replace it, delete it first.");
+        assert_eq!(problem(&folder, &insert), expected);
+        let problem = problem(
+            &folder,
+            &format!("get photos where name = '{name}' to '{name}'"),
+        );
+        assert_eq!(problem, format!("There is a file {name} already."));
+        assert_eq!(fs::read(folder.join(name)).unwrap(), b"other");
     }
-    has(run(&folder, "db download photos a small"), "small: ");
-    assert_eq!(fs::read(folder.join("small")).unwrap(), b"\x89PNG");
-    has(
-        run(&folder, "db download photos b nothing"),
-        "there is nothing at this address",
+    let list = say(&folder, "get photos");
+    let mut list: Vec<_> = list.lines().collect();
+    assert_eq!(list.remove(0), "name                size");
+    list.sort_unstable();
+    let expected = [
+        "empty                  0",
+        "small                  4",
+        "the large one   17000001",
+    ];
+    assert_eq!(list, expected);
+
+    let missing = problem(&folder, "get photos where name = none to new");
+    assert_eq!(missing, "There is none with name = none.");
+    assert!(!folder.join("new").exists());
+    let missing = problem(&folder, "insert photos name = new from none");
+    assert_eq!(missing, "There is no file none.");
+    let no_folder = problem(&folder, "get photos where name = small to no/new");
+    assert_eq!(no_folder, "The folder of no/new does not exist.");
+    assert_eq!(
+        say(&folder, "get photos where name = new"),
+        "Nothing found."
     );
-    assert!(!folder.join("nothing").exists());
-    has(run(&folder, "db upload photos a none"), "none: ");
-    has(
-        run(&folder, "db upload photos a b small"),
-        "an address in photos is a key",
+    assert!(json(&folder, "get photos where name = new").is_empty());
+    let expected = serde_json::json!({"name": "small", "size": 4});
+    assert_eq!(json(&folder, "get photos where name = small"), [expected]);
+    assert_eq!(say(&folder, "delete photos where name = small"), "deleted");
+    assert_eq!(
+        say(&folder, "get photos where name = small"),
+        "Nothing found."
     );
-    assert_eq!(run(&folder, "db delete photos a").unwrap(), "deleted");
-    has(
-        run(&folder, "db get photos a"),
-        "there is nothing at this address",
-    );
+
+    // In a transaction, they belong to it like everything else.
+    fs::write(folder.join("large"), &large).unwrap();
+    file(&folder, "create notes with id = name");
+    let changes = "begin\ninsert photos name = a from large\ninsert notes name = a, size = 1\n";
+    file(&folder, &format!("{changes}rollback"));
+    assert_eq!(say(&folder, "get photos where name = a"), "Nothing found.");
+    file(&folder, &format!("{changes}commit"));
+    assert_eq!(say(&folder, "get notes where name = a"), "name  a\nsize  1");
+    say(&folder, "get photos where name = a to a");
+    assert!(fs::read(folder.join("a")).unwrap() == large);
 }
 
-/// A download that fails in the middle leaves nothing behind that looks like the whole file.
+/// Changes one bit wherever this is on the disk. After merging, there can be an old copy of it.
+fn damage(folder: &Path, mark: &[u8]) {
+    let pages = folder.join("db/pages.dat");
+    let mut bytes = fs::read(&pages).unwrap();
+    let found = bytes.windows(mark.len()).enumerate();
+    let found: Vec<_> = found.filter(|(_, part)| *part == mark).collect();
+    let places: Vec<_> = found.into_iter().map(|(at, _)| at).collect();
+    assert!(!places.is_empty(), "it is not on the disk");
+    for at in places {
+        bytes[at] ^= 1;
+    }
+    fs::write(&pages, bytes).unwrap();
+}
+
+/// A copy that fails in the middle leaves nothing behind that looks like the whole file.
 #[test]
 fn a_damaged_file_is_not_copied_out() {
-    let folder = folder("damaged");
-    run(&folder, "db new").unwrap();
-    run(&folder, "db create photos").unwrap();
+    let folder = new("damaged");
+    say(&folder, "create photos for files with id = name");
     let mark = b"a place to find again";
     let mut large = vec![7; 3_000_000];
     large[2_000_000..][..mark.len()].copy_from_slice(mark);
     fs::write(folder.join("large"), &large).unwrap();
-    run(&folder, "db upload photos a large").unwrap();
-    let pages = folder.join("db/pages.dat");
-    let mut bytes = fs::read(&pages).unwrap();
-    let at = bytes.windows(mark.len()).position(|part| part == mark);
-    bytes[at.unwrap()] ^= 1;
-    fs::write(&pages, bytes).unwrap();
-    has(run(&folder, "db download photos a new"), "damaged");
+    say(&folder, "insert photos name = a from large");
+    damage(&folder, mark);
+    let problem = problem(&folder, "get photos where name = a to new");
+    assert!(problem.contains("damaged"), "{problem}");
     assert!(!folder.join("new").exists());
 }
 
-/// Collections that the shell creates have these keys.
-#[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
-struct Note {
-    #[partition_key]
-    partition_key: String,
-    #[id]
-    key: String,
-    price: u32,
+/// Everything that was read is shown, and then the problem.
+#[test]
+fn a_list_can_fail_in_the_middle() {
+    let folder = new("damaged list");
+    let mut sentences =
+        "create notes with partition key = user, id = id number\nbegin\n".to_owned();
+    for id in 0..1000 {
+        let text = format!("note {id} {}", "x".repeat(2000));
+        sentences += &format!("insert notes user = a, id = {id}, text = '{text}'\n");
+    }
+    file(&folder, &(sentences + "commit\ncompact"));
+    damage(&folder, b"note 730 ");
+    let sentence = "get notes where user = a";
+    let said = start(&folder, &["db", sentence], b"");
+    let problem = said.problem.unwrap();
+    assert!(problem.contains("damaged"), "{problem}");
+    let rows: Vec<_> = said
+        .answers
+        .lines()
+        .filter(|line| line.starts_with('a'))
+        .collect();
+    assert!((300..=730).contains(&rows.len()), "{}", rows.len());
+    for (id, row) in rows.iter().enumerate() {
+        assert_eq!(row.split_whitespace().nth(1).unwrap(), id.to_string());
+    }
+    let said = start(&folder, &["db", "--json", sentence], b"");
+    assert!(said.problem.unwrap().contains("damaged"));
+    assert_eq!(said.answers.lines().count(), rows.len());
+}
+
+#[test]
+fn lists_have_pages() {
+    let folder = new("pages");
+    say(
+        &folder,
+        "create numbers with partition key = all, id = id number",
+    );
+    let mut count = 0_usize;
+    for wanted in [1, 99, 100, 101, 250] {
+        let mut sentences = "begin\n".to_owned();
+        for id in count..wanted {
+            // The fields are not the same on every page.
+            let field = if id < 100 { "a = 1" } else { "b = text" };
+            sentences += &format!("insert numbers all = x, {field}, id = {}\n", id * 10);
+        }
+        file(&folder, &(sentences + "commit"));
+        count = wanted;
+
+        let said = say(&folder, "get numbers where all = x");
+        let pages: Vec<_> = said.split("\n\n").collect();
+        assert_eq!(pages.len(), count.div_ceil(100));
+        let mut ids = 0..count;
+        for (at, page) in pages.iter().enumerate() {
+            let (header, rows) = page.split_once('\n').unwrap();
+            let on_page: Vec<_> = ids
+                .by_ref()
+                .take(100)
+                .map(|id| (id * 10).to_string())
+                .collect();
+            let width = on_page.last().unwrap().len().max(2);
+            let (name, value) = if at == 0 { ("a", "1") } else { ("b", "text") };
+            assert_eq!(header, format!("all   {:>width$}   {name}", "id"));
+            let expected = on_page
+                .iter()
+                .map(|id| format!("x     {id:>width$}   {value}"));
+            assert_eq!(
+                rows.lines().collect::<Vec<_>>(),
+                expected.collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(ids.next(), None);
+
+        // A list of the whole collection has the same, and JSON is not interrupted by anything.
+        for sentence in ["get numbers where all = x", "get numbers"] {
+            let rows = json(&folder, sentence);
+            let ids: Vec<_> = rows.iter().map(|row| row["id"].as_i64().unwrap()).collect();
+            assert_eq!(ids, (0..count as i64).map(|id| id * 10).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn a_table_can_have_everything_in_it() {
+    let folder = new("tables");
+    let wide = "wide ".repeat(9);
+    let sentences = format!(
+        "create notes with partition key = user, id = id number\n\
+         insert notes id = 1, city = Dublin, user = a, price = 5\n\
+         insert notes user = a, id = 20, price = -1.5, 'the note' = '{wide}'\n\
+         insert notes user = a, id = 300, price = null, city = 'Köln 🎉', odd = [1, \"a\"]\n\
+         insert notes user = a, id = -4, city = 'a\tb\u{1b}[31m', odd = ' '\n\
+         insert notes user = a, id = 5\n"
+    );
+    file(&folder, &sentences);
+    let table = "\
+user    id   city             odd        price   the note
+a       -4   a\\tb\\u001b[31m
+a        1   Dublin                          5
+a        5
+a       20                                -1.5   wide wide wide wide wide wide wide wide…
+a      300   Köln 🎉           [1, \"a\"]    null
+";
+    assert_eq!(say(&folder, "get notes where user = a") + "\n", table);
+    let said = start(&folder, &["db", "--json", "get notes where user = a"], b"");
+    let lines = format!(
+        "{{\"user\": \"a\", \"id\": -4, \"city\": \"a\\tb\\u001b[31m\", \"odd\": \" \"}}\n\
+         {{\"user\": \"a\", \"id\": 1, \"city\": \"Dublin\", \"price\": 5}}\n\
+         {{\"user\": \"a\", \"id\": 5}}\n\
+         {{\"user\": \"a\", \"id\": 20, \"price\": -1.5, \"the note\": \"{wide}\"}}\n\
+         {{\"user\": \"a\", \"id\": 300, \"price\": null, \"city\": \"Köln 🎉\", \"odd\": [1, \"a\"]}}\n"
+    );
+    assert_eq!(said.answers, lines);
+    // A single object is shown completely.
+    let one = say(&folder, "get notes where user = a, id = 20");
+    assert_eq!(
+        one,
+        format!(
+            "user      a\nid        20\nprice     -1.5\nthe note  {}",
+            wide.trim_end()
+        )
+    );
 }
 
 /// Runs this with an open database.
@@ -254,45 +507,7 @@ fn program(folders: &[PathBuf], work: impl AsyncFnOnce(&Database)) {
     });
 }
 
-/// Programs and the shell use the same objects, but not at the same time.
-#[test]
-fn programs_read_what_the_shell_has_saved() {
-    let folder = folder("programs");
-    let folders = ["one", "two"].map(|name| folder.join(name));
-    run(&folder, "one two new").unwrap();
-    run(&folder, "one two create notes partition-key").unwrap();
-    has(run(&folder, "one collections"), "missing");
-    let note = r#"{"partition_key": "user 1", "key": "note-17", "price": 50}"#;
-    let put = ["one", "two", "put", "notes", "user 1", "note-17", note];
-    typed(&folder, &put, "").unwrap();
-
-    program(&folders, async |database| {
-        let notes = database.collection::<Note>("notes").await.unwrap();
-        let note = notes.get(("user 1", "note-17")).await.unwrap().unwrap();
-        let (partition_key, key) = ("user 1".to_owned(), "note-17".to_owned());
-        let expected = Note {
-            partition_key,
-            key,
-            price: 50,
-        };
-        assert_eq!(note, expected);
-        let key = "note-18".to_owned();
-        notes.insert(&Note { key, ..note }).await.unwrap();
-        has(run(&folder, "one two collections"), "another program");
-    });
-    let get = ["one", "two", "get", "notes", "user 1", "note-18"];
-    let expected = note.replace("17", "18");
-    assert_eq!(typed(&folder, &get, "").unwrap(), expected);
-
-    assert_eq!(run(&folder, "one two compact").unwrap(), "done");
-    let stores = run(&folder, "one two stores").unwrap();
-    let stores: Vec<_> = stores.lines().collect();
-    assert!(stores[0].starts_with("store 1: 0.0 of "), "{stores:?}");
-    assert!(stores[1].starts_with("store 2: 0.0 of "), "{stores:?}");
-    assert_eq!(stores.len(), 2);
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Record)]
 struct Order {
     #[partition_key]
     user: String,
@@ -301,60 +516,225 @@ struct Order {
     price: u32,
 }
 
-/// The shell can read and change what programs have made, whatever types the keys have.
+/// Programs and the command line use the same collections, but not at the same time.
 #[test]
-fn keys_do_not_have_to_be_text() {
-    let folder = folder("numbers");
-    let folders = [folder.join("db")];
+fn programs_and_sentences_use_the_same_objects() {
+    let folder = folder("programs");
+    let folders = ["one", "two"].map(|name| folder.join(name));
+    let run = |sentence: &str| start(&folder, &["one", "two", sentence], b"");
+    let say = |sentence: &str| {
+        let said = run(sentence);
+        assert_eq!(said.problem, None);
+        said.answers.trim_end().to_owned()
+    };
+    say("new");
+    say("create orders with partition key = user, id = order_id number");
+    let said = start(&folder, &["one", "show collections"], b"");
+    assert!(said.problem.unwrap().contains("missing"));
+    say("insert orders user = 5, order_id = 17, price = 50");
+
     let order = |order_id, price| Order {
-        user: "user1".to_owned(),
+        user: "5".to_owned(),
         order_id,
         price,
     };
     program(&folders, async |database| {
-        let orders = database.collection("orders").await.unwrap();
-        orders.insert(&order(17, 50)).await.unwrap();
-        orders.insert(&order(-5, 50)).await.unwrap();
-        let hashes = database.files("hashes", ("hash", KeyType::Bytes)).await;
-        let hashes = hashes.unwrap();
-        hashes.insert(b"abc", &b"file"[..], None).await.unwrap();
+        let orders = database.collection::<Order>("orders").await.unwrap();
+        assert_eq!(orders.get(("5", 17)).await.unwrap(), Some(order(17, 50)));
+        orders.insert(&order(-5, 20)).await.unwrap();
+        assert!(
+            run("show collections")
+                .problem
+                .unwrap()
+                .contains("another program")
+        );
     });
-    let list = "hashes: a key\norders: a partition key and a key";
-    assert_eq!(run(&folder, "db collections").unwrap(), list);
-    let json = r#"{"user": "user1", "order_id": 17, "price": 50}"#;
-    assert_eq!(run(&folder, "db get orders user1 17").unwrap(), json);
-    let put = ["db", "put", "orders", "user1", "17"];
-    let new = json.replace("50", "60");
-    typed(&folder, &[&put[..], &[&new]].concat(), "").unwrap();
-    assert_eq!(run(&folder, "db get orders user1 17").unwrap(), new);
-    for wrong in [json.replace("17", "18"), json.replace("17", "\"17\"")] {
-        let result = typed(&folder, &[&put[..], &[&wrong]].concat(), "");
-        has(result, "no field of the object is 17,");
-    }
-    for word in ["order-17", "1.5", "", "9223372036854775808"] {
-        let get = ["db", "get", "orders", "user1", word];
-        let problem = format!("{word} is not a whole number");
-        assert_eq!(typed(&folder, &get, "").unwrap_err(), problem);
-    }
-    has(run(&folder, "db get orders user1 18"), "there is nothing");
-    assert_eq!(
-        run(&folder, "db delete orders user1 -5").unwrap(),
-        "deleted"
-    );
-    has(run(&folder, "db get orders user1 -5"), "there is nothing");
-    let file = run(&folder, "db get hashes abc").unwrap();
-    assert!(file.starts_with("a file with 4 bytes"), "{file}");
-    let hash = r#"db put hashes def {"hash":"def"}"#;
-    assert_eq!(run(&folder, hash).unwrap(), "saved");
-    // What the shell creates is not for these structs.
-    run(&folder, "db create others partition-key").unwrap();
-
+    say("update orders where user = 5, order_id = -5 set price = 21");
+    let list = "user   order_id   price\n5            -5      21\n5            17      50";
+    assert_eq!(say("get orders where user = 5"), list);
+    say("delete orders where user = 5, order_id = 17");
     program(&folders, async |database| {
         let orders = database.collection::<Order>("orders").await.unwrap();
-        let mut all = orders.list("user1").unwrap();
-        assert_eq!(all.next().await.unwrap(), Some(order(17, 60)));
+        let mut all = orders.list("5").unwrap();
+        assert_eq!(all.next().await.unwrap(), Some(order(-5, 21)));
         assert_eq!(all.next().await.unwrap(), None);
-        let others = database.collection::<Order>("others").await;
-        assert!(matches!(others, Err(Error::Invalid(_))));
+        // The names and types of the keys have to fit.
+        let files = database.files("orders", ("user", "order_id")).await;
+        assert!(matches!(files, Err(Error::Invalid(_))));
     });
+
+    assert_eq!(say("compact"), "done");
+    let status = say("show status");
+    let lines: Vec<Vec<_>> = status
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(lines[0], ["store", "used", "limit", "free", "state"]);
+    for (at, line) in lines[1..].iter().enumerate() {
+        assert_eq!(line[..3], [&*(at + 1).to_string(), "0.0", "GiB"]);
+        assert!(
+            line[4] == "GiB" && line[6] == "GiB" && line.len() >= 8,
+            "{line:?}"
+        );
+    }
+    assert_eq!(lines.len(), 3);
+    let said = start(&folder, &["two", "one", "--json", "show status"], b"");
+    for (at, line) in said.answers.lines().enumerate() {
+        let status: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(status["store"], at + 1);
+        assert!(status["used"].as_u64() < status["limit"].as_u64());
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
+struct Reading {
+    #[id]
+    hash: [u8; 2],
+    number: u64,
+    exact: f32,
+    note: Option<String>,
+    inside: Vec<Order>,
+}
+
+/// The program finds every field as it was, also those that no sentence can write.
+#[test]
+fn an_update_keeps_what_it_does_not_change() {
+    let folder = new("update");
+    let folders = [folder.join("db")];
+    let mut reading = Reading {
+        hash: [10, 255],
+        number: u64::MAX,
+        exact: 0.1,
+        note: None,
+        inside: vec![Order {
+            user: "é".to_owned(),
+            order_id: -1,
+            price: 7,
+        }],
+    };
+    program(&folders, async |database| {
+        let readings = database.collection("readings").await.unwrap();
+        readings.insert(&reading).await.unwrap();
+    });
+    let expected = "\
+hash    0x0aff
+number  18446744073709551615
+exact   0.1
+note    null
+inside  [{\"user\": \"é\", \"order_id\": -1, \"price\": 7}]";
+    assert_eq!(say(&folder, "get readings where hash = 0x0aff"), expected);
+    say(
+        &folder,
+        "update readings where hash = 0x0AFF set note = yes",
+    );
+    reading.note = Some("yes".to_owned());
+    program(&folders, async |database| {
+        let readings = database.collection::<Reading>("readings").await.unwrap();
+        let found = readings.get(&[10, 255]).await.unwrap().unwrap();
+        assert_eq!(found, reading);
+    });
+    // A fraction stays one.
+    say(
+        &folder,
+        "update readings where hash = 0x0aff set exact = 3, number = 5",
+    );
+    (reading.exact, reading.number) = (3.0, 5);
+    program(&folders, async |database| {
+        let readings = database.collection::<Reading>("readings").await.unwrap();
+        let found = readings.get(&[10, 255]).await.unwrap().unwrap();
+        assert_eq!(found, reading);
+    });
+}
+
+/// Opens the database in `db` without structs. Another program can save anything there.
+fn store(folder: &Path, work: impl AsyncFnOnce(&staticdb_store::Database)) {
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    runtime.unwrap().block_on(async {
+        let database = staticdb_store::Database::open(folder.join("db"));
+        let database = database.await.unwrap();
+        work(&database).await;
+        database.close().await;
+    });
+}
+
+/// The same with all that MessagePack has, compared byte by byte.
+#[test]
+fn an_update_keeps_the_bytes_of_everything_else() {
+    let folder = new("bytes");
+    say(&folder, "create things with id = kind number");
+    let field = |name: &str, value: Value| (Value::from(name), value);
+    let mut object = vec![
+        field("bytes", Value::Binary(vec![1, 2])),
+        field("kind", 5.into()),
+        field("f32", Value::F32(0.1)),
+        (7.into(), Value::Ext(-1, vec![0; 4])),
+        field("price", 50.into()),
+        field("last", Value::F64(f64::NAN)),
+    ];
+    // As deep as it can be to be read again.
+    let inside = |inside, _| Value::Array(vec![inside]);
+    let deep = (0..509).fold(Value::Nil, inside);
+    let deep = vec![field("kind", 6.into()), field("deep", deep)];
+    let bytes = |object: &Vec<(Value, Value)>| {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &object.clone().into()).unwrap();
+        bytes
+    };
+    store(&folder, async |database| {
+        let things = database.collection("things").unwrap();
+        for (id, object) in [(5, &object), (6, &deep)] {
+            let mut changes = Changes::new();
+            changes.set(&things, id, bytes(object)).unwrap();
+            database.commit(changes).await.unwrap();
+        }
+    });
+
+    let update = "update things where kind = 5 set price = 60, new = [1.5]";
+    assert_eq!(say(&folder, update), "changed: price = 60, new = [1.5]");
+    object[4].1 = 60.into();
+    object.push(field("new", Value::Array(vec![1.5.into()])));
+    store(&folder, async |database| {
+        let things = database.collection("things").unwrap();
+        let found = things.get(5).await.unwrap().unwrap();
+        assert_eq!(*found, *bytes(&object));
+    });
+    let update = "update things where kind = 5 set bytes = 0x01";
+    let expected = "bytes is bytes, which cannot be changed here.";
+    assert_eq!(problem(&folder, update), expected);
+
+    let said = start(&folder, &["db", "--json", "get things where kind = 5"], b"");
+    let expected = "{\"kind\": 5, \"bytes\": \"0x0102\", \"f32\": 0.1, \"7\": \"0x00000000\", \
+                    \"price\": 60, \"last\": \"NaN\", \"new\": [1.5]}\n";
+    assert_eq!(said.answers, expected);
+    let (open, close) = ("[".repeat(509), "]".repeat(509));
+    let expected = format!("kind  6\ndeep  {open}null{close}");
+    assert_eq!(say(&folder, "get things where kind = 6"), expected);
+}
+
+#[test]
+fn what_is_not_an_object_is_a_problem() {
+    let folder = new("not objects");
+    say(&folder, "create notes with partition key = user, id = id");
+    say(&folder, "insert notes user = a, id = a");
+    store(&folder, async |database| {
+        let notes = database.collection("notes").unwrap();
+        let mut changes = Changes::new();
+        changes.set(&notes, ("a", "b"), &b"text"[..]).unwrap();
+        database.commit(changes).await.unwrap();
+    });
+    let expected = "What is saved there is not an object.";
+    let sentence = "get notes where user = a, id = b";
+    assert_eq!(problem(&folder, sentence), expected);
+    let sentence = "update notes where user = a, id = b set c = 1";
+    assert_eq!(problem(&folder, sentence), expected);
+    // The rows before it are still shown.
+    let said = start(&folder, &["db", "get notes where user = a"], b"");
+    assert_eq!(said.answers, "user   id\na      a\n");
+    assert_eq!(said.problem.unwrap(), expected);
+    let sentence = "delete notes where user = a, id = b";
+    assert_eq!(say(&folder, sentence), "deleted");
+    assert_eq!(
+        say(&folder, "get notes where user = a"),
+        "user   id\na      a"
+    );
 }

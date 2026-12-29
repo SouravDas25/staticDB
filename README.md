@@ -1,67 +1,67 @@
 # StaticDB
-A key-value store for any kind of data.
 
-Programs save structs and get structs back, commits survive crashes, data can be larger than memory, large
-files are streamed in and out, space from replaced and deleted data is reused, and a size limit is never
-passed. Objects are in collections, which are like tables. A database can be spread over several SSDs. Which
-one has what is decided when the database is made, so none can be added later. It can be used from Rust,
-from Python and from the command line, and all of them read what the others have saved. There is no server
-yet.
-See the [design and plan](./docs/rust-engine-design.md).
+StaticDB saves objects and files on your own computer, in collections, which are like tables. What it has saved
+survives crashes and power cuts, and it can be more than fits in memory, spread over several SSDs. You can use it from
+the command line, from Python and from Rust, and each of them reads what the others have saved.
 
-## Rust
+How it works, and what comes next, is in the [design and plan](./docs/rust-engine-design.md).
 
-A program needs these two, and any async runtime:
+## Command line
 
-```toml
-[dependencies]
-staticdb = { git = "https://github.com/SouravDas25/staticDB" }
-serde = { version = "1", features = ["derive"] }
+Until there are finished packages, this needs [Rust](https://rustup.rs) to build it:
+
+```
+cargo install --git https://github.com/SouravDas25/staticDB staticdb-cli
+staticdb my-data new
+staticdb my-data
 ```
 
-```rust
-use serde::{Deserialize, Serialize};
-use staticdb::{Database, Record};
+The second line makes a database in the folder `my-data`, and the third one opens it. Then every command is one
+sentence:
 
-#[derive(Serialize, Deserialize, Record)]
-struct Order {
-    #[partition_key] // Optional. All orders of a user are on one SSD.
-    user: String,
-    #[id]
-    order_id: u64,
-    price: u32,
-}
-
-let db = Database::open("my-data").await?;
-let orders = db.collection::<Order>("orders").await?; // finds it or makes it
-orders.insert(&order).await?; // an error if there is one already, `put` replaces it
-let found: Option<Order> = orders.get(("user1", 17)).await?;
-orders.update(("user1", 17), |order| order.price = 60).await?;
-let was_there: bool = orders.delete(("user1", 16)).await?;
-
-let mut all = orders.list("user1")?; // sorted by ID, `list_all` gives everything
-while let Some(order) = all.next().await? {
-    println!("{}: {}", order.order_id, order.price);
-}
-
-// Photos and other files are plain bytes, and are streamed. These have a partition key and an ID too.
-let photos = db.files("photos", ("user", "name")).await?;
-photos.insert(("user1", "beach.jpg"), file, None).await?;
-let photo = photos.get_stream(("user1", "beach.jpg")).await?;
-
-// Several changes with the same partition key are saved together or not at all.
-let mut t = db.transaction();
-t.update(&orders, ("user1", 17), |order| order.price = 0).await?;
-t.delete_file(&photos, ("user1", "beach.jpg"))?;
-t.commit().await?;
+```
+my-data> create orders with partition key = user, id = order_id number
+created orders
+my-data> insert orders user = anna, order_id = 16, price = 20, paid = true
+saved
+my-data> insert orders user = anna, order_id = 17, price = 50, paid = false
+saved
+my-data> get orders where user = anna
+user   order_id   price   paid
+anna         16      20   true
+anna         17      50   false
+my-data> update orders where user = anna, order_id = 17 set price = 60
+changed: price = 60
+my-data> get orders where user = anna, order_id = 17
+user      anna
+order_id  17
+price     60
+paid      false
+my-data> quit
 ```
 
-No change gets lost if several tasks update the same order at once. A struct can get new fields later, with
-`#[serde(default)]`, and lose old ones. See the documentation of `Record`.
+The ID tells the orders of a user apart. The partition key is optional. Everything with the same one is together on
+one SSD, so the orders of a user are found quickly. The other fields can be different in every object.
+
+`help` shows the other sentences, for example how to copy photos and other files into a database, and how to save
+several changes together. A whole sentence also works without opening the database first. Then it needs double quotes,
+and single ones inside:
+
+```
+staticdb my-data "get users where name = 'Anna B'"
+staticdb my-data --json "get orders"
+staticdb my-data < commands.txt
+```
+
+`--json` is for other programs, with one object in each line. PowerShell does not know `<`. There, write
+`Get-Content commands.txt | staticdb my-data`. But the PowerShell of Windows itself makes a `?` out of letters like `é`
+on the way, so for them it has to be `cmd /c "staticdb my-data < commands.txt"`.
+
+For several SSDs, give a folder on each of them, every time: `staticdb D:/data E:/data new`.
 
 ## Python
 
-Python 3.10 or newer. Until there are finished packages, this needs [Rust](https://rustup.rs) to build it:
+This needs Python 3.10 or newer, and Rust too:
 
 ```
 pip install "staticdb @ git+https://github.com/SouravDas25/staticDB#subdirectory=crates/staticdb-python"
@@ -115,40 +115,62 @@ For several SSDs, give one folder on each: `staticdb.open("D:/data", "E:/data")`
 everything at once, and `help(staticdb)` says more. To test the package, run `uv run pytest` in
 `crates/staticdb-python`.
 
-## Command line
+## Rust
 
-This installs the program `staticdb`:
+A program needs these two, and any async runtime:
 
-```
-cargo install --git https://github.com/SouravDas25/staticDB staticdb-cli
-```
-
-It can look into every database, also one that a program in Rust or Python has made, and shows objects as
-JSON:
-
-```
-staticdb my-data new
-staticdb my-data create orders partition-key
-staticdb my-data get orders user1 order-17
-staticdb my-data create photos partition-key
-staticdb my-data upload photos user1 beach.jpg C:/pictures/beach.jpg
+```toml
+[dependencies]
+staticdb = { git = "https://github.com/SouravDas25/staticDB" }
+serde = { version = "1", features = ["derive"] }
 ```
 
-Without a command, it asks for them one after the other:
+```rust
+use serde::{Deserialize, Serialize};
+use staticdb::{Database, Record};
 
+#[derive(Serialize, Deserialize, Record)]
+struct Order {
+    #[partition_key] // Optional. All orders of a user are on one SSD.
+    user: String,
+    #[id]
+    order_id: u64,
+    price: u32,
+}
+
+let db = Database::open("my-data").await?;
+let orders = db.collection::<Order>("orders").await?; // finds it or makes it
+orders.insert(&order).await?; // an error if there is one already, `put` replaces it
+let found: Option<Order> = orders.get(("user1", 17)).await?;
+orders.update(("user1", 17), |order| order.price = 60).await?;
+let was_there: bool = orders.delete(("user1", 16)).await?;
+
+let mut all = orders.list("user1")?; // sorted by ID, `list_all` gives everything
+while let Some(order) = all.next().await? {
+    println!("{}: {}", order.order_id, order.price);
+}
+
+// Photos and other files are plain bytes, and are streamed. These have a partition key and an ID too.
+let photos = db.files("photos", ("user", "name")).await?;
+photos.insert(("user1", "beach.jpg"), file, None).await?;
+let photo = photos.get_stream(("user1", "beach.jpg")).await?;
+
+// Several changes with the same partition key are saved together or not at all.
+let mut t = db.transaction();
+t.update(&orders, ("user1", 17), |order| order.price = 0).await?;
+t.delete_file(&photos, ("user1", "beach.jpg"))?;
+t.commit().await?;
 ```
-> put orders user1 order-17 {"user": "user1", "id": "order-17", "price": 50}
-saved
-> get orders user1 order-17
-{"user": "user1", "id": "order-17", "price": 50}
-```
 
-In a collection that it creates, the partition key is called `partition_key` and the ID `key`. Programs can only
-open it for structs with these names.
+No change gets lost if several tasks update the same order at once. A struct can get new fields later, with
+`#[serde(default)]`, and lose old ones. See the documentation of `Record`.
 
-`staticdb help` shows all commands. For several SSDs, give all folders: `staticdb D:/data E:/data collections`.
-Only one program at a time can have a database open. PowerShell takes the quotes out of an object on the
-command line. There, write `'{"id": "a"}' | staticdb my-data put notes a -`, or use the shell.
+## What it does not do yet
+
+- There is no server. Only one program at a time can have a database open, on the same computer.
+- Objects can only be searched by their partition key and ID. `get orders` reads the whole database.
+- Which SSD has what is decided when a database is made. None can be added later.
+- Nothing is encrypted.
 
 ## The C++ version
 

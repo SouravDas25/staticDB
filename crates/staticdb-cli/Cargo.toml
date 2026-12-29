@@ -1,6 +1,6 @@
 [package]
 name = "staticdb-cli"
-description = "Command-line shell for StaticDB"
+description = "Command-line program for StaticDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,9 +15,9 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-rmp-serde.workspace = true
 rmpv.workspace = true
-serde_json.workspace = true
+# Numbers keep their digits until it is clear whether they fit.
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 staticdb-store.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 

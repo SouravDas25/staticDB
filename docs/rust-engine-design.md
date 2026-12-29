@@ -1,11 +1,10 @@
 # StaticDB in Rust: design
 
-Status: steps 1 to 5 are done: setup, the WAL with memory tables, sorted tables on disk, merging
-them, and large values with a space limit. The code of step 6, several SSDs, is done too, but some of
-its tests were put off. See [Still to test](#still-to-test). It is being made simpler before anything
-else is built on it. Collections and partition keys are there already: see
-[Planned: collections and partition keys](#planned-collections-and-partition-keys).
-Everything else here is proposed. Written 2026-12-26, last changed 2026-12-28.
+Status: steps 1 to 8 are done. That is a complete database for one machine, for Rust, Python and the command line. Some of
+its tests were put off, see [Still to test](#still-to-test). It was made simpler on the way, see
+[Planned: collections and partition keys](#planned-collections-and-partition-keys) and
+[Planned: simpler commands and API](#planned-simpler-commands-and-api). The HTTP server and several machines are only
+proposed. Written 2026-12-26, last changed 2026-12-29.
 
 ## Goal
 
@@ -735,11 +734,11 @@ A review on 2026-12-27 left these to be decided:
 
 ## Planned: simpler commands and API
 
-Decided on 2026-12-29. The [disk and the store](#who-does-what) can do their part by now: names and types of keys, numbers, and
-[lists](#listing). The functions for Rust and Python are built too, but not the commands. The first command line and API worked, but were
-confusing: keys had to be written twice, nobody could see which value was what, and nothing could be listed. Until the rest is
-built, the sections [Structs](#structs), [Python package](#python-package), [Library API](#library-api) and [Command line](#command-line) describe what
-there is.
+Decided on 2026-12-29, and all of it is built by now: names and types of keys, numbers, and [lists](#listing) in the
+[disk and the store](#who-does-what), the functions for Rust and Python, and the commands. The first command line and API
+worked, but were confusing: keys had to be written twice, nobody could see which value was what, and nothing could be listed.
+The sections [Structs](#structs), [Python package](#python-package), [Library API](#library-api) and
+[Command line](#command-line) say the rest.
 
 **Every command is one sentence:** what to do, on which collection, which one, and what changes.
 
@@ -779,10 +778,14 @@ SQL, because it promises searches and joins that would read everything.
 
 - `where` and `set` can come in any order. Between two values is a comma or the word `and`. A `;` at the end does no harm.
 - Quotes are needed around spaces, commas and `=`: `name = "Anna B"`. Single and double quotes are the same. A quote inside
-  is written twice.
+  is written twice. Names can be in quotes too. A quote in the middle of a word is just a letter, as in `O'Brien`, and so is
+  a `\`.
+- After `=` always comes a value, and what is before it is always a name. So a field can also be called `where` or `from`.
 - `50` is a number, `true` and `false` are what they are, `null` is nothing, `[1, 2]` and `{"city": "Dublin"}` are JSON, and
-  everything else is text. In quotes, it is always text: `zip = "01234"`. For the partition key and the ID, the collection
-  knows whether they are text or numbers.
+  everything else is text. In quotes, it is always text: `zip = "01234"`. What begins with `[` or `{` has to be JSON.
+- A whole number over 64 bits would lose digits, so it is refused. In quotes, it is text.
+- For the partition key and the ID, the collection knows the type. If it is text, `user = 5` is the text 5. In `create`, the
+  type comes after the name: `number`, `bytes` or `text`, which can be left out. Bytes are written like `0x0aff`.
 - Only `=` works after `where`, and only with the partition key and the ID. `where price = 50` is refused.
 
 **What it refuses, and what it says**
@@ -797,10 +800,21 @@ SQL, because it promises searches and joins that would read everything.
 | `update orders ... set order_id = 5` | order_id cannot change, because it says which one it is. |
 | `delete orders where user = user1` | Say which one: where user = ..., order_id = ... |
 
-An `update` compares with the value that the field has now. It can add a field, and change one that is `null`.
+An `update` compares with the value that the field has now. It can add a field, and change one that is `null`. Each field can
+become `null`. A fraction stays one, so `price = 3` is saved as 3.0 if it was 2.5. Bytes cannot be changed. All fields that are
+not in the sentence stay as they are, byte by byte.
 
-**In the shell,** several objects are shown as a table and a single one as a list of its fields. After 100 rows, it waits for
-Enter before it shows more. Between `begin` and `commit`, `get` shows what is saved, without the changes that wait.
+**In the shell,** several objects are shown as a table and a single one as a list of its fields. After 100 rows, Enter shows
+more, and any other word stops. The columns of each table are the fields of its own rows, so a long list does not have to
+be in memory. Values over 40 characters are cut there, but not if a single object is shown. Between `begin` and `commit`, `get`
+shows what is saved, without the changes that wait. A file is shown with its size.
+
+**If there is nothing,** `get` only says so: `Nothing found.` But `update`, `delete` and copying a file out fail then, because
+they did not do what they should.
+
+**Several changes** need the same partition key, and each object can be changed only once. `create`, `drop` and `compact` have
+to wait until `commit` or `rollback`. A file is copied right away, but nobody can see it before the `commit`. If the
+sentences end without a `commit`, nothing is saved, and the program says so.
 
 **From the command line of the computer,** the whole sentence goes in double quotes, because PowerShell takes the commas out
 otherwise. Inside of it, single quotes work everywhere: `"get users where name = 'Anna B'"`.
@@ -811,6 +825,15 @@ staticdb my-data "get orders where user = user1, order_id = 17"
 staticdb my-data --json "get orders where user = user1"       # one object in each line
 staticdb my-data < commands.txt                                 # ends at the first problem
 ```
+
+**With `--json`,** everything that would be a table or an object is JSON, and complete. JSON has no bytes, so they are text like
+`"0x0aff"`, and so is a number that is none, like `"NaN"`. If there is nothing, nothing is written.
+
+**What turned out differently**
+
+- `size` cannot be the name of a key of files, because `get` shows the size of each file under this name. Python does not
+  allow it either.
+- In JSON, `show status` has bytes instead of GiB, and a collection without a partition key has `null` there instead of `-`.
 
 ### New functions in Python
 
@@ -1014,12 +1037,11 @@ before keys had types.
 | `staticdb-store` | Collections with the names and types of their keys, numbers in keys, lists over all disks. Done |
 | `staticdb`, `staticdb-derive` | The new functions, and `#[id]`. Done |
 | `staticdb-python` | Arguments with names, normal classes. Done |
-| `staticdb-cli` | Reads the sentences, shows tables |
+| `staticdb-cli` | Reads the sentences, shows tables. Done |
 
 **The files.** Only the list of collections in [`STORE`](#store-file) changes. For each collection, it has the number, whether it holds
 objects or files, whether it is being deleted, and for its one or two keys the name and the type: text, number or bytes. Files have
-format version 10, and databases made before cannot be opened. Rust and Python can open the same collections. Only what the command
-line creates still has the keys `partition_key` and `key`, until step 15.
+format version 10, and databases made before cannot be opened. Rust, Python and the command line can open the same collections.
 
 **The HTTP server** can use the same names later: `GET /orders?user=user1&order_id=17`.
 
@@ -1031,7 +1053,7 @@ From the bottom up, each with its own tests and pull request:
 13. **The store.** Done. Names and types of keys, numbers, and lists over all disks. Files have format version 10. The tests with
     random databases use collections of all kinds, and compare their lists with a simple model.
 14. **Rust and Python.** Done. The new functions. Many threads insert, update and delete the same objects, and no change gets lost.
-15. **The command line.** The sentences and tables, and the new README. Done when every sentence in this section is a test, the ones
+15. **The command line.** Done. The sentences and tables, and the new README. Every sentence in this section is a test, the ones
     that are refused included.
 
 ### Left out for now
@@ -1853,40 +1875,24 @@ A last record of 12 zero bytes marks the end, so a file that was cut off is noti
 
 ## Command line
 
-The program `staticdb` looks into a database and changes it. The same commands work one at a time
-(`staticdb my-data get orders user1 order-17`), and one after the other in a shell (`staticdb my-data`). They
-took the place of the query language that was sketched here, which was like the one of the C++ version.
+The program `staticdb` looks into a database and changes it. Every command is one sentence, and [Commands](#commands) has all
+of them with their answers. It does one sentence (`staticdb my-data "get orders"`), or one after the other from a person or a
+file (`staticdb my-data`).
 
-| Command | Effect |
-|---|---|
-| `new` | Makes a database, only directly after the folders |
-| `collections` | Shows all collections, and what their addresses are made of |
-| `create <collection> [partition-key]` | Creates a collection |
-| `drop <collection> forever` | Deletes a collection. Without the last word, it only says what would happen |
-| `get <collection> <address>` | Shows an object as JSON, or how large a file is |
-| `put <collection> <address> <object>` | Saves an object that is written in JSON |
-| `delete <collection> <address>` | Deletes an object or a file |
-| `upload`, `download <collection> <address> <file>` | Copies a file into the database or out of it, as a stream |
-| `stores`, `compact`, `help`, `quit` | See [Library API](#library-api) |
-
-- **It never makes a database by accident.** Only `new` does. If a folder has no database, or a command is
-  misspelled, that is an error, and nothing is made.
-- **Each command is a commit of its own.** Commands from a file end at the first problem, with its line.
-- **What is shown can be saved again.** Objects are shown in the same JSON that `put` takes. JSON has no
-  bytes and no numbers as names. They are shown in a way that is not JSON, like `<3 bytes>`, so `put`
-  refuses them instead of saving something else.
-- **The keys have to be in the object.** `put` checks that every part of the address is the value of some field.
-- **Its own collections** have the keys `partition_key` and `key`, both text, and hold objects. Programs can only open them
-  for structs with these names. It can use all collections that programs have made. Then a word in an address is
-  text, a whole number or bytes, as the collection says.
-- **Files are told from objects** by their bytes: only a complete MessagePack map with text as names is shown
-  as an object.
+- **It never makes a database by accident.** Only `new` does, right after the folders. If a folder has no database, or a
+  command is misspelled, that is an error, and nothing is made.
+- **Each change is a commit of its own,** except between `begin` and `commit`. Sentences from a file end at the first problem,
+  with its line. Then the program has failed, so scripts can notice it.
+- **It uses the same collections as programs.** An object that it makes has all its fields in the order in which they were
+  written, the keys too, as MessagePack like those of [structs](#structs).
+- **Files are streams,** in both directions. A copy that fails leaves nothing behind, and a file on the computer is never
+  replaced.
+- **Nothing in an object can control the terminal.** Control characters are written like `\u001b`.
 - **Limits.** Each program gives the limits when it opens the database, and they are not saved. The command
   line uses the normal one, which is 80% of each disk.
 
-Not possible yet: listing what is in a collection, several changes in one commit, creating collections with other
-keys, and opening a database although a folder is missing. Listing and simpler commands are
-[planned](#planned-simpler-commands-and-api).
+It took the place of the query language that was sketched here, which was like the one of the C++ version. Not possible yet:
+opening a database although a folder is missing, and what is in [Left out for now](#left-out-for-now).
 
 ## Code layout
 
@@ -1901,7 +1907,7 @@ A Rust workspace under `crates/`:
 | `staticdb-store` | The whole database: collections and addresses, and which store has what | What is inside a store | Step 6 |
 | `staticdb` | The API for programs: turns structs into bytes and back | Where data is | Step 1 |
 | `staticdb-derive` | The macro that says by which fields a struct is found | Everything else | Step 6 |
-| `staticdb-cli` | The program for the command line, see [Command line](#command-line) | Where data is | Step 1 |
+| `staticdb-cli` | The program for the [command line](#command-line). Reads sentences, and shows objects as tables and JSON | Where data is | Step 1 |
 | `staticdb-server` | HTTP server, later replication and cluster | | Step 9 |
 | `staticdb-python` | The Python package, using PyO3. Turns the objects of dataclasses into bytes and back | Where data is | Step 6 |
 
@@ -1944,6 +1950,10 @@ Roughly from the top layer down:
 | `staticdb` | `database`, `collection`, `files`, `transaction` | What programs use |
 | | `record` | Structs and their bytes |
 | | `key` | Which types a partition key or an ID can have |
+| `staticdb-cli` | `sentence` | Turns a sentence into what somebody wants. Knows no database |
+| | `shell` | Asks for sentences and does them |
+| | `place` | Which objects a sentence is about |
+| | `values`, `table` | Values as MessagePack, JSON and text, and tables of them |
 | `staticdb-store` | `database`, `collection`, `changes` | The same for bytes |
 | | `address` | Where an object is, and the key that the disk gets for it |
 | | `listing` | Lists over all disks |
@@ -2168,10 +2178,10 @@ two steps, but they are the hardest.
 6. **Several SSDs.** Done. A database uses all SSDs that it gets. The library is split into several crates, and
    was made simpler with [collections, partition keys and structs](#planned-collections-and-partition-keys).
    Tested with only one real SSD.
-7. **Listing, and simpler commands and API.** Designed, see
+7. **Listing, and simpler commands and API.** Done, see
    [Planned: simpler commands and API](#planned-simpler-commands-and-api).
-   Done when all of a large collection can be listed with little memory, while others save.
-8. **Command-line shell.** Done, except for listing keys, which comes with step 7.
+   All of a large collection can be listed with little memory, while others save.
+8. **Command-line shell.** Done. Every command is a sentence.
 9. **HTTP server.** The requests above, with login and encrypted connections.
    Done when the streaming tests below pass and the shell can use a remote database.
 10. **Python package and cleanup.** The [package](#python-package) for a database on the same machine is done. What is
@@ -2396,9 +2406,15 @@ These need nothing above them:
   time. The tests noticed twenty-four at once, and the last one after its test was made stricter. Of thirty-five
   rules about the functions of today, in the store, in Rust and in Python, the tests noticed all at once. Two of
   the breaks made a test run for ever, and one of these tests ends by itself now.
-- **Command line.** The real program is run with commands, with a file of commands, and with wrong words, objects and
-  files. What it saves is read by a program with a struct, and the other way round. By hand, it was used in a
-  real terminal and in PowerShell.
+- **Command line.** One long session has every sentence and every answer of [Commands](#commands), and is compared word for word. The
+  session in the README is a test too. The parser alone gets quotes, names and JSON of all kinds, wrong sentences, and 50,000
+  random mixes of words and bytes, which never make it panic. What is written in quotes always comes back as the same text.
+  The real program gets sentences from the command line and from files, with every way in which a transaction can end. Lists
+  with several pages, with a damaged object in the middle, and with values that a terminal or JSON cannot show. Files that are
+  large, damaged or there already. Collections that programs have made, with text, numbers and bytes as keys, are changed and
+  read again by the programs, and every other byte is the same. By hand, it was used in a real terminal, in PowerShell and with
+  200,000 objects. Of twenty-eight rules that were broken, the tests noticed twenty-seven at once, and the last one after a
+  test for it was added.
 - **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
   kept after closing. Closing while uploads stand still and tasks commit and read.
 
