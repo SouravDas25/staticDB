@@ -241,7 +241,8 @@ impl Store {
     /// disk already, see [`Store::prepare`]. If the writer is gone, nobody answers.
     ///
     /// It is only saved if the checks that were looked up for it hold when it is its turn. If not, it
-    /// gives [`Error::Changed`]. By then, whoever reads the objects again finds the newer versions.
+    /// gives [`Error::Changed`], or [`Error::Exists`] if there had to be no object. By then, whoever reads
+    /// the objects again finds the newer versions.
     pub fn send(
         &self,
         changes: Changes,

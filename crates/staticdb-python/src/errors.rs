@@ -26,6 +26,8 @@ errors! {
     ResultUnknownError: "It may or may not have been saved. Opening the database again settles that.",
     ChangedError: "Somebody has saved or deleted the object since this version of it was read. Nothing \
         changed.",
+    ExistsError: "There is one with the same keys already, so it cannot be inserted. Nothing changed.",
+    NotFoundError: "There is none with these keys, so it cannot be updated. Nothing changed.",
     UnavailableError: "The database is closed, a folder is missing, or the database has to be opened \
         again because a flush failed. Nothing changed.",
     StoreFullError: "There is no room for more in this folder. Nothing changed. Deleting makes room.",
@@ -52,6 +54,8 @@ pub fn to_python(py: Python<'_>, error: &staticdb_store::Error) -> PyErr {
         E::NotSaved(_) => NotSavedError::new_err,
         E::ResultUnknown(_) => ResultUnknownError::new_err,
         E::Changed => ChangedError::new_err,
+        E::Exists => ExistsError::new_err,
+        E::NotFound => NotFoundError::new_err,
         E::Unavailable => UnavailableError::new_err,
         E::StoreFull(_) => StoreFullError::new_err,
         E::Missing(_) => MissingError::new_err,

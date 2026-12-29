@@ -219,14 +219,14 @@ async fn commits_wait_until_it_is_decided() {
         let gate = disks[1].hold_only(&[Work::Write]);
         let mut delete = pin!(database.delete_collection("orders"));
         let mut both = set(&notes, (&user, "both"), *b"new");
-        let result = both.set(&orders, (&user, "one"), *b"new");
-        result.unwrap();
         let (_, version) = orders
             .get_with_version((&user, "one"))
             .await
             .unwrap()
             .unwrap();
         both.check(&orders, (&user, "one"), version).unwrap();
+        let result = both.set(&orders, (&user, "one"), *b"new");
+        result.unwrap();
         go_on_until_held(delete.as_mut(), &disks[1]).await;
         let mut commit = pin!(database.commit(both));
         let short = Duration::from_millis(50);
@@ -497,13 +497,15 @@ async fn no_commit_comes_too_late() {
     for round in 0..80 {
         let made = database.create_collection("one", &PLAIN).await;
         let made = made.unwrap();
-        let mut changes = set(&made, "key", *b"value");
+        let mut changes = Changes::new();
         if round % 2 == 0 {
             // It never says that this has changed. By then, it is too late too.
-            database.commit(changes.clone()).await.unwrap();
+            let first = set(&made, "key", *b"value");
+            database.commit(first).await.unwrap();
             let (_, version) = made.get_with_version("key").await.unwrap().unwrap();
             changes.check(&made, "key", version).unwrap();
         }
+        changes.set(&made, "key", *b"value").unwrap();
         let other = Arc::clone(&database);
         let commit = tokio::spawn(async move {
             // Deleting takes about as long as the longest of these.

@@ -30,6 +30,11 @@ pub enum Error {
     /// The commit is based on a version of an object that is not the current one any more. Nothing
     /// changed. After reading the object again, the change can be made and tried again.
     Changed,
+    /// There is an object at this address already, so it could not be added as a new one. Nothing
+    /// changed.
+    Exists,
+    /// There is no object at this address, so it could not be changed.
+    NotFound,
     /// A store that is needed for this is missing, or has stopped accepting commits. Nothing
     /// changed.
     Unavailable,
@@ -83,6 +88,10 @@ impl fmt::Display for Error {
                 write!(f, "it may or may not have been saved: {error}")
             }
             Self::Changed => f.write_str("nothing was saved, because an object has changed since"),
+            Self::Exists => {
+                f.write_str("nothing was saved, because there is one with the same keys already")
+            }
+            Self::NotFound => f.write_str("there is none with these keys, so nothing was changed"),
             Self::Unavailable => f.write_str(
                 "the database is closed, a folder is missing, or it has to be opened again",
             ),

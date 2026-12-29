@@ -76,6 +76,14 @@ pub struct Looked {
     since: CommitNo,
 }
 
+impl Looked {
+    /// The version of each key, in the order of the checks. `None` means that there is no object.
+    #[must_use]
+    pub fn versions(&self) -> &[Option<Version>] {
+        &self.found
+    }
+}
+
 /// What can be looked up without using the disk.
 pub enum LookUp {
     Known(Looked),
@@ -141,10 +149,11 @@ pub enum Tried {
 }
 
 /// Whether the checks of a commit hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum Verified {
     Yes,
-    No,
+    /// What to tell whoever waits for the commit.
+    No(Error),
     /// Only the disk could tell.
     Unknown,
 }
@@ -202,7 +211,10 @@ impl Newest {
                 }
             };
             if now != *expected {
-                return Verified::No;
+                return Verified::No(match expected {
+                    Some(_) => Error::Changed,
+                    None => Error::Exists,
+                });
             }
         }
         result

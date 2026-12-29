@@ -16,6 +16,7 @@ const BIG: usize = SMALL.most_small + 1000;
 pub(super) enum Told {
     Saved(Version),
     Changed,
+    Exists,
     LookAgain,
     NotSaved,
     Unknown,
@@ -25,9 +26,18 @@ pub(super) enum Told {
 }
 
 impl Told {
+    /// What the caller is told if this check fails.
+    pub(super) const fn without(expected: Option<Version>) -> Self {
+        match expected {
+            Some(_) => Self::Changed,
+            None => Self::Exists,
+        }
+    }
+
     pub(super) fn failed(error: Error) -> Self {
         match error {
             Error::Changed => Self::Changed,
+            Error::Exists => Self::Exists,
             Error::NotSaved(_) => Self::NotSaved,
             Error::ResultUnknown(_) => Self::Unknown,
             Error::Unavailable => Self::Unavailable,
@@ -177,7 +187,10 @@ fn a_commit_needs_the_current_versions() {
                 let after = versions_after(&before, &[changes], next);
                 assert_eq!(versioned_objects(&store), after);
             } else {
-                assert_eq!(told, Told::Changed, "{checks:?}");
+                // The first one that fails counts.
+                let is_wrong = |(key, version): &&(&str, _)| *version != version_of(&store, key);
+                let (_, wrong) = checks.iter().find(is_wrong).unwrap();
+                assert_eq!(told, Told::without(*wrong), "{checks:?}");
                 assert_eq!(versioned_objects(&store), before);
                 assert_eq!((store.last_saved(), disk.steps()), (last, steps));
             }
@@ -205,7 +218,7 @@ fn a_save_gives_the_version_for_the_next_one() {
             }
             if round > 0 {
                 let too_late = save_if(&mut store, changes.clone(), &[("key", before)]);
-                assert_eq!(too_late, Told::Changed, "{round}");
+                assert_eq!(too_late, Told::without(before), "{round}");
             }
             let told = save_if(&mut store, changes, &[("key", last)]);
             let Told::Saved(new) = told else {
@@ -248,7 +261,8 @@ fn one_of_a_hundred_is_saved() {
         let first = CommitNo(store.last_saved().0 + 1);
         let told = save(&mut store, group);
         assert_eq!(told[0], Some(Told::Saved(Version(first))));
-        assert!(told[1..].iter().all(|told| *told == Some(Told::Changed)));
+        let others = Some(Told::without(base));
+        assert!(told[1..].iter().all(|told| *told == others));
         assert_eq!((store.last_saved(), disk.flushes()), (first, flushes + 1));
         let all = versioned_objects(&store);
         assert_eq!(all[&b"winner"[..]].0[..], [0]);
@@ -274,7 +288,8 @@ fn a_commit_can_be_based_on_another_one_in_its_group() {
         let value = [round];
         let (changes, base) = match round % 7 {
             // It is not the first one that is based on this.
-            1 | 4 => (set("key", b"wrong"), Some(start)),
+            1 => (set("key", b"wrong"), Some(start)),
+            4 => (set("key", b"wrong"), Some(None)),
             2 => (delete("key"), Some(now)),
             5 => (set("plain", &value), None),
             6 if round % 2 == 0 => (set("key", &value), None),
@@ -285,8 +300,8 @@ fn a_commit_can_be_based_on_another_one_in_its_group() {
         if round % 50 == 49 {
             waiting.refused = Some(Error::StoreFull(1));
             told.push(Some(Told::Full));
-        } else if base.is_some_and(|base| base != now) {
-            told.push(Some(Told::Changed));
+        } else if let Some(base) = base.filter(|base| *base != now) {
+            told.push(Some(Told::without(base)));
         } else {
             last.0 += 1;
             expected = versions_after(&expected, &[changes], last);
@@ -296,7 +311,8 @@ fn a_commit_can_be_based_on_another_one_in_its_group() {
         group.push((waiting, caller));
     }
     let count = |wanted| told.iter().filter(|told| **told == Some(wanted)).count();
-    assert!(count(Told::Changed) > 40 && count(Told::Full) == 4);
+    assert!(count(Told::Changed) > 20 && count(Told::Exists) > 20);
+    assert_eq!(count(Told::Full), 4);
     assert_eq!(save(&mut store, group), told);
     assert_eq!(store.last_saved(), last);
     assert_eq!(versioned_objects(&store), expected);
@@ -384,7 +400,7 @@ fn check_lookup(
                 assert_eq!(versioned_objects(&store), before);
                 // The second time, it is certain.
                 let again = save_if(&mut store, changes, &[("key", base)]);
-                assert_eq!(again == Told::Changed, now != base);
+                assert_eq!(again == Told::without(base), now != base);
             } else if now == base {
                 let next = store.last_saved();
                 assert_eq!(told, Some(Told::Saved(Version(next))));
@@ -392,7 +408,7 @@ fn check_lookup(
                 assert_eq!(versioned_objects(&store), after);
                 outcomes[0] += 1;
             } else {
-                assert_eq!(told, Some(Told::Changed), "{start} to {end}");
+                assert_eq!(told, Some(Told::without(base)), "{start} to {end}");
                 assert_eq!(versioned_objects(&store), before);
                 outcomes[1] += 1;
             }
@@ -444,7 +460,7 @@ fn a_table_is_saved_while_the_writer_looks() {
                 let newest = Newest::before(&store, &group).unwrap();
                 match newest.verify(&group[0].looked, &shared.hasher) {
                     Verified::Yes => panic!("the key has changed"),
-                    Verified::No => {}
+                    Verified::No(_) => {}
                     Verified::Unknown => break,
                 }
             }

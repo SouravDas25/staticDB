@@ -18,11 +18,12 @@ doc = false
 rmp-serde.workspace = true
 rmpv.workspace = true
 serde_json.workspace = true
-staticdb.workspace = true
+staticdb-store.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive"] }
+staticdb.workspace = true
 
 [lints]
 workspace = true

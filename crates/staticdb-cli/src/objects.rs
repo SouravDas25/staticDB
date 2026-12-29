@@ -4,19 +4,24 @@ use std::fmt::{self, Display, Formatter};
 
 use rmpv::Value;
 use serde_json::Map;
+use staticdb_store::Part;
 
 use crate::Result;
 
 /// Turns the JSON of an object into the bytes that are saved.
 ///
-/// Nobody but the program knows which fields are its keys. But they have to be in it, or the program
-/// would find an object that says it is another one.
-pub fn to_bytes(json: &str, keys: &[&str]) -> Result<Vec<u8>> {
+/// The keys have to be in it, or the program would find an object that says it is another one.
+pub fn to_bytes(json: &str, keys: &[Part<'_>]) -> Result<Vec<u8>> {
     let object: Map<String, serde_json::Value> = serde_json::from_str(json)
         .map_err(|problem| format!("this is not an object in JSON: {problem}"))?;
     for key in keys {
-        if !object.values().any(|value| value == key) {
-            return Err(format!("no field of the object is \"{key}\", as its address says").into());
+        let key: serde_json::Value = match *key {
+            Part::Text(text) => text.into(),
+            Part::Number(number) => number.into(),
+            Part::Bytes(bytes) => String::from_utf8_lossy(bytes).into(),
+        };
+        if !object.values().any(|value| *value == key) {
+            return Err(format!("no field of the object is {key}, as its address says").into());
         }
     }
     Ok(rmp_serde::to_vec_named(&object)?)
@@ -73,14 +78,14 @@ mod tests {
     #[test]
     fn json_comes_back_as_it_was() {
         let json = r#"{"id": "a\"b\n", "z": 1, "a": -5, "x": 1.0, "y": 1e300, "n": null, "l": [true, {"é": []}], "m": {}}"#;
-        let bytes = to_bytes(json, &["a\"b\n"]).unwrap();
+        let bytes = to_bytes(json, &["a\"b\n".into()]).unwrap();
         assert_eq!(to_json(&bytes).unwrap(), json);
         // The same bytes are in a test of the library and in one of the Python package.
         let bytes = to_bytes(
-            r#"{"user": "user1", "id": "é", "price": 1000}"#,
-            &["user1", "é"],
+            r#"{"user": "user1", "order_id": 17, "price": 1000}"#,
+            &["user1".into(), 17.into()],
         );
-        let expected = b"\x83\xA4user\xA5user1\xA2id\xA2\xC3\xA9\xA5price\xCD\x03\xE8";
+        let expected = b"\x83\xA4user\xA5user1\xA8order_id\x11\xA5price\xCD\x03\xE8";
         assert_eq!(bytes.unwrap(), expected);
     }
 

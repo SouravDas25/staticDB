@@ -12,7 +12,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use staticdb::{Database, Folder, Options};
+use staticdb_store::{Database, Folder, Options};
 
 use commands::{help, is_command, run, words};
 

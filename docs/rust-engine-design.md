@@ -323,13 +323,15 @@ If two programs read an object, change it and save it, the second save would rep
 without anyone noticing. So a save can say which version of the object it is based on:
 
 ```rust
-let (order, version) = orders.get_with_version(("user1", "order-17")).await?;
-// ... change the order ...
-orders.replace(&order, version).await?;   // error `Changed` if somebody saved it since
+orders.update(("user1", 17), |order| order.price = 60).await?;   // does all of this by itself
+
+if let Some((mut order, version)) = orders.get_with_version(("user1", 17)).await? {
+    // ... change the order, which can take long ...
+    orders.replace(&order, version).await?;   // error `Changed` if somebody saved it since
+}
 ```
 
-`changes.replace(&orders, &order, version)` does the same for one of several changes. Between the store and
-a disk, it looks like this:
+A [transaction](#library-api) has both of them too. Between the store and a disk, it looks like this:
 
 ```rust
 let found = disk.get_with_version(key).await?;       // the bytes and their version
@@ -339,13 +341,14 @@ let looked = disk.look_up(&checks).await?;           // which versions there are
 let result = disk.send(changes, looked, place);      // checked again when it is its turn
 ```
 
-- After `Changed`, the program reads the object again, makes its change again, and saves it again.
+- After `Changed`, the program reads the object again, makes its change again, and saves it again. `update` does
+  that until it works. In a transaction, the program has to do all of it again.
 - **If the answer never arrives,** for example after a timeout, the save may still have worked. Trying it
   again then gives `Changed` because of the program's own save. So it has to look first whether its
   change is there already, or it makes it twice.
 - **The version is the number of the commit** that saved the object last. Tables and the cache have it
   for every object already, so this takes no more room.
-- A disk can also check that an object does not exist yet, but programs cannot ask for that so far. A deleted
+- A disk can also check that an object does not exist yet. That is `insert`, and the error is `Exists`. A deleted
   object counts as one that does not exist.
 - A commit can check several objects of its partition key. If one check fails, nothing is saved. The
   checks of one commit can take 1 MiB, which is enough for 17,000 keys of 20 bytes.
@@ -620,52 +623,53 @@ A program saves a struct and gets a struct back:
 struct Order {
     #[partition_key]
     user: String,
-    #[key]
-    id: String,
+    #[id]
+    order_id: u64,
     price: u32,
 }
 
-let orders = db.create_collection::<Order>("orders").await?;   // the struct says which keys there are
-orders.put(&order).await?;
-let order: Option<Order> = orders.get(("user1", "order-17")).await?;
+let orders = db.collection::<Order>("orders").await?;          // the struct says which keys there are
+orders.insert(&order).await?;
+let order: Option<Order> = orders.get(("user1", 17)).await?;   // the compiler checks the address
 ```
 
 - **Only the crate `staticdb` knows structs.** It turns them into MessagePack with the names of the fields, and
   the store gets bytes. Other languages can read that. The names cost some bytes in every object.
-- **Where a struct is** follows from its own fields: `#[key]` once, and `#[partition_key]` if it needs one.
-  Both are text or bytes. A small macro writes that down for each struct, in the crate `staticdb-derive`.
+- **Where a struct is** follows from its own fields: `#[id]` once, and `#[partition_key]` if it needs one. A small
+  macro writes that down for each struct, in the crate `staticdb-derive`.
+- **Types of keys.** A `String` is text, `Vec<u8>` and `[u8; N]` are bytes, and `i8` to `i64` and `u8` to `u64` are
+  numbers. With a wrong type, or without the partition key, a program does not compile. A number over
+  2^63 - 1 or an empty key is an error when it runs.
+- **The collection knows its keys,** with the names of the fields and their types. A struct with other keys cannot
+  open it. So the macro refuses a key that serde would save under another name, or not always.
 - **A struct can change later.** Fields that it does not have any more are ignored. New ones need a default.
   If a field has another type now, reading an older object gives the error `Struct`, which says what does
-  not fit. The keys have to stay the same fields.
-- **Files are plain bytes.** Photos and other large things go to `Files`, which are streamed. For the store,
-  both are the same kind of collection.
+  not fit. The keys have to stay the same fields. `update` and `put` save only the fields that the struct has, so
+  others are gone.
+- **Files are plain bytes.** Photos and other large things go to `Files`, which are streamed. Structs cannot be
+  opened as files, and files not as structs.
 - **There are no data types any more.** What a photo is, the program knows, or it saves that in a struct
   next to it.
 
 ### Python package
 
-The package `staticdb` has the same API as Rust, with dataclasses instead of structs:
-
-```python
-@dataclass
-class Order:
-    user: PartitionKey[str]
-    id: Key[str]
-    price: int
-
-with staticdb.open("my-data") as db:
-    orders = db.create_collection("orders", Order)
-    orders.put(Order("user1", "order-17", 50))
-    order = orders.get(("user1", "order-17"))
-```
+The package `staticdb` saves objects of dataclasses, which need no marks. What its functions look like is in
+[New functions in Python](#new-functions-in-python).
 
 - **Rust and Python read the same objects.** Both save MessagePack with the names of the fields, and a test in
   each of them has the same fixed bytes. One thing differs: a field of type `bytes` in Python is a
-  `Vec<u8>` with `serde_bytes` in Rust.
-- **What could not be read is not saved.** Python does not check the types of fields. So `put` reads the bytes
-  once before it saves them, and gives a `StructError` if they do not fit the dataclass.
-- **Two halves.** Python turns objects into bytes, with the library `msgspec`. The other half is in Rust, uses
-  `staticdb-store` directly, and gets only bytes.
+  `Vec<u8>` with `serde_bytes` in Rust. Both can open the same collection if the names and types of its keys and
+  what it holds are the same.
+- **What could not be read is not saved.** Python does not check the types of fields. So everything that saves an
+  object reads its bytes once before that, and gives a `StructError` if they do not fit the dataclass.
+- **Keys are checked right away,** also for a list. Their type has to be exactly the one of the collection, so
+  `True` is not the number 1. A wrong name or type is a `TypeError`.
+- **`update` keeps what it does not know.** It takes the object apart into the bytes of its fields and replaces only
+  those in `set`. So the fields of a newer program stay as they are, byte by byte.
+- **Two halves.** Python turns objects into bytes, with the library `msgspec`, and checks names and types. The other half
+  is in Rust, uses `staticdb-store` directly, and gets only keys, bytes and open files.
+- **Every change is a transaction.** `orders.put(order)` is one with a single change, so there is only one way to
+  save something.
 - **Functions simply wait.** Other threads of Python go on meanwhile, and Ctrl+C works. There is no `async`
   version. No runtime is needed: the caller itself runs the future, and sleeps until a thread of the
   store wakes it.
@@ -732,7 +736,7 @@ A review on 2026-12-27 left these to be decided:
 ## Planned: simpler commands and API
 
 Decided on 2026-12-29. The [disk and the store](#who-does-what) can do their part by now: names and types of keys, numbers, and
-[lists](#listing). The commands and the functions for programs are not built yet. The first command line and API worked, but were
+[lists](#listing). The functions for Rust and Python are built too, but not the commands. The first command line and API worked, but were
 confusing: keys had to be written twice, nobody could see which value was what, and nothing could be listed. Until the rest is
 built, the sections [Structs](#structs), [Python package](#python-package), [Library API](#library-api) and [Command line](#command-line) describe what
 there is.
@@ -827,6 +831,11 @@ with staticdb.open("my-data") as db:
     orders.update(user="user1", order_id=17, set={"price": 60})
     was_there = orders.delete(user="user1", order_id=16)
 
+    if found := orders.get_with_version(user="user1", order_id=17):
+        order, version = found
+        order.price += 1
+        orders.replace(order, version)                        # ChangedError if somebody was faster
+
     photos = db.files("photos", partition_key="user", id="name")
     photos.insert(file, user="user1", name="beach.jpg")       # bytes or an open file
     data = photos.get(user="user1", name="beach.jpg")         # or get_stream
@@ -839,14 +848,22 @@ with staticdb.open("my-data") as db:
 ```
 
 - **`collection` finds a collection or makes it.** If it is there already, the two names can be left out. If they are given
-  and are other ones, that is an error right away. Today, a program with the wrong fields would only find nothing.
+  and are other ones, that is an error right away, which says what the keys really are. Before, a program with the wrong
+  fields only found nothing.
 - **The types of the keys** come from the class: `str`, `int` or `bytes`. `files` has text, or another type with
   `id=("photo_id", int)`.
-- **`put(order)`** saves an object whether it is there or not, like today. It is only for programs.
+- **Two names cannot be keys:** `set`, and `size` for files. They have another meaning in `update`, `insert` and `list`.
+- **`put(order)`** saves an object whether it is there or not. It is only for programs.
 - **`get_with_version` and `replace`** stay for changes that depend on the old value, like adding 1.
+- **A list goes on after an error.** An object that does not fit the class gives a `StructError` once, and the next call
+  gives the next object. A list never ends early without an error.
+- **A transaction works only inside of its `with` block.** After that, using it is an error, also for a thread that is too
+  late. Each object can be changed only once in it.
+- **An open file is written to the disk right away,** also in a transaction. Before that, `insert` looks if there is one
+  already. So nobody waits for a large file that cannot be saved anyway.
 - **New errors:** `ExistsError` from `insert`, and `NotFoundError` from `update`.
-- `Key`, `PartitionKey`, `Changes`, `create_collection`, `create_files` and `delete_collection` go away. The last one is
-  `db.drop("orders")` now.
+- `Key`, `PartitionKey`, `Address`, `Changes`, `Upload`, `create_collection`, `create_files` and `delete_collection` are
+  gone. The last one is `db.drop("orders")` now.
 
 ### New functions in Rust
 
@@ -863,15 +880,22 @@ struct Order {
 let orders = db.collection::<Order>("orders").await?;
 orders.insert(&order).await?;
 let order = orders.get(("user1", 17)).await?;
-let mut all = orders.list("user1");
-while let Some(order) = all.next().await? { /* ... */ }      // list_all() for everything
+let mut all = orders.list("user1")?;
+while let Some(order) = all.next().await? { /* ... */ }      // list_all()? for everything
 orders.update(("user1", 17), |order| order.price = 60).await?;
 let was_there = orders.delete(("user1", 16)).await?;
+
+let photos = db.files("photos", ("user", "name")).await?;    // ("photo_id", KeyType::Number) if it is not text
+photos.insert(("user1", "beach.jpg"), file, size).await?;    // anything that can be read, and its size if it is known
+let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 
 let mut t = db.transaction();
 t.insert(&orders, &order)?;
 t.delete(&orders, ("user1", 16))?;
+t.insert_file(&photos, ("user1", "cat.jpg"), file, size).await?;
 t.commit().await?;
+
+db.drop_collection("orders").await?;                         // only `drop` has another meaning in Rust
 ```
 
 Rust has no arguments with names. So the struct marks its keys, the partition key comes first, and the compiler checks their
@@ -988,15 +1012,14 @@ before keys had types.
 |---|---|
 | `staticdb-disk` | `list`. Done |
 | `staticdb-store` | Collections with the names and types of their keys, numbers in keys, lists over all disks. Done |
-| `staticdb`, `staticdb-derive` | The new functions, and `#[id]` |
-| `staticdb-python` | Arguments with names, normal classes |
+| `staticdb`, `staticdb-derive` | The new functions, and `#[id]`. Done |
+| `staticdb-python` | Arguments with names, normal classes. Done |
 | `staticdb-cli` | Reads the sentences, shows tables |
 
 **The files.** Only the list of collections in [`STORE`](#store-file) changes. For each collection, it has the number, whether it holds
 objects or files, whether it is being deleted, and for its one or two keys the name and the type: text, number or bytes. Files have
-format version 10, and databases made before cannot be opened. Until step 14, `staticdb` and the Python package call all keys
-`partition_key` and `key`, with the type bytes, and say that every collection holds objects. They let programs open structs
-as files and the other way round, so the store must not tell them apart yet.
+format version 10, and databases made before cannot be opened. Rust and Python can open the same collections. Only what the command
+line creates still has the keys `partition_key` and `key`, until step 15.
 
 **The HTTP server** can use the same names later: `GET /orders?user=user1&order_id=17`.
 
@@ -1007,7 +1030,7 @@ From the bottom up, each with its own tests and pull request:
 12. **Listing in a disk.** Done. A list agrees with a simple model, while others save, tables are merged and the disk fails.
 13. **The store.** Done. Names and types of keys, numbers, and lists over all disks. Files have format version 10. The tests with
     random databases use collections of all kinds, and compare their lists with a simple model.
-14. **Rust and Python.** The new functions. Done when many threads insert and update the same objects, and no change gets lost.
+14. **Rust and Python.** Done. The new functions. Many threads insert, update and delete the same objects, and no change gets lost.
 15. **The command line.** The sentences and tables, and the new README. Done when every sentence in this section is a test, the ones
     that are refused included.
 
@@ -1734,32 +1757,34 @@ Everything that may need the disk is `async`. It works with any async runtime.
 
 ```rust
 let db = Database::open("my-data").await?;
-// Gives it back if it is there already with the same kind of keys. Another kind is an error.
-let orders = db.create_collection::<Order>("orders").await?;     // structs
-let photos = db.create_files("photos", Keys::WithPartition).await?;   // plain bytes
-let orders = db.collection::<Order>("orders");         // an `Option`, only looks in memory
-let photos = db.files("photos");
-let all = db.names();
+// Finds a collection with exactly these keys, or makes it. If it has other ones, that is an error.
+let orders = db.collection::<Order>("orders").await?;           // structs
+let photos = db.files("photos", ("user", "name")).await?;       // plain bytes, with the names of their keys
 
-orders.put(&order).await?;                             // a commit of its own
-let order = orders.get(("user1", "order-17")).await?;  // partition key and key
-orders.delete(("user1", "order-16")).await?;
-let (order, version) = orders.get_with_version(("user1", "order-17")).await?.unwrap();
-orders.replace(&order, version).await?;                // `Changed` if somebody saved it since
+orders.insert(&order).await?;                          // `Exists` if there is one. Each of these is a commit of its own
+orders.put(&order).await?;                             // whether there is one or not
+let order = orders.get(("user1", 17)).await?;          // partition key and ID
+orders.update(("user1", 17), |order| order.price = 60).await?;   // `NotFound` if there is none
+let was_there = orders.delete(("user1", 16)).await?;
+let mut all = orders.list("user1")?;                   // or `list_all()?`, then `all.next().await?`
 
-let upload = photos.upload(("user1", "beach.jpg"), stream, size).await?;
-let mut changes = Changes::new();                      // all or nothing, one SSD, one flush
-changes.put(&orders, &order)?;
-changes.set_uploaded(&photos, ("user1", "beach.jpg"), upload)?;
-db.commit(changes).await?;
+photos.insert(("user1", "beach.jpg"), stream, size).await?;      // also `put`, `get`, `delete` and lists
 let photo = photos.get_stream(("user1", "beach.jpg")).await?;
+
+let mut t = db.transaction();                          // all or nothing, one SSD, one flush
+t.update(&orders, ("user1", 17), |order| order.price = 60).await?;   // reads right away
+t.put_file(&photos, ("user1", "beach.jpg"), stream, size).await?;    // is on the disk before the commit
+t.commit().await?;                                     // `Changed` or `Exists` if somebody was faster
 ```
 
-- **An address** is always written in the same way: a pair, or a single key. If it has the wrong number of
-  parts for its collection, or an empty one, that is an error.
-- **All changes of a commit** need the same partition key. A change with another one is refused right when
-  it is added, and those before it are kept. The partition keys themselves are compared, not their
-  hashes. Changes for another database are refused at `commit`.
+- **An address** is always written in the same way: a pair, or only the ID. The compiler checks it for structs. For
+  files, a wrong type or number of parts is an error, and so is an empty key.
+- **All changes of a transaction** need the same partition key, and each object can be changed only once. Other
+  changes are refused right when they are added, and those before are kept. The partition keys themselves
+  are compared, not their hashes. Collections of another database are refused at `commit`.
+- **A transaction does not see its own changes.** `update` reads what is saved.
+- **`insert` of a file** first looks whether there is one already, so nobody uploads it for nothing. The commit checks it
+  again.
 - **A collection is a small handle** that can be cloned and kept in a struct. It does not keep the database
   open. After `close`, it gives `Unavailable`. Memory and folders are free all the same.
 - **Saving while the database closes.** A commit either gets into the queue before that and is saved, or it
@@ -1772,19 +1797,16 @@ let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 | Operation of the database | Result |
 |---|---|
 | `open(folder)`, `open_with(folders, options)` | Opens the database, creating it if needed. Each folder has a size limit |
-| `create_collection`, `create_files`, `collection`, `files`, `names` | See above |
-| `delete_collection(name)` | Deletes a collection with everything in it, and gives whether there was one |
-| `commit(changes)` | Saves all of these changes, or none of them |
+| `collection`, `files`, `transaction` | See above |
+| `names()` | The names of all collections |
+| `drop_collection(name)` | Deletes a collection with everything in it, and gives whether there was one |
 | `compact()` | Forces a full compaction, and waits for it |
 | `stores()` | Each store's limit, used and free space, and state |
 | `set_limit(store, size)` | Changes a store's size limit |
 | `missing()`, `recovery()` | Which stores are missing, and what was found when it was opened |
 | `close()` | Finishes the commits that are waiting, stops the threads and unlocks the folders |
 
-Listing and a simpler API are [planned](#planned-simpler-commands-and-api).
-
-**Keys and partition keys** can be any bytes. A program can also give text, which stands for its bytes in
-UTF-8.
+What a list promises is in [Listing](#listing), and which keys there can be in [Structs](#structs).
 
 ## HTTP API
 
@@ -1853,15 +1875,17 @@ took the place of the query language that was sketched here, which was like the 
 - **What is shown can be saved again.** Objects are shown in the same JSON that `put` takes. JSON has no
   bytes and no numbers as names. They are shown in a way that is not JSON, like `<3 bytes>`, so `put`
   refuses them instead of saving something else.
-- **The keys have to be in the object.** The database does not know which fields are its keys. So `put` checks
-  that every part of the address is the value of some field.
+- **The keys have to be in the object.** `put` checks that every part of the address is the value of some field.
+- **Its own collections** have the keys `partition_key` and `key`, both text, and hold objects. Programs can only open them
+  for structs with these names. It can use all collections that programs have made. Then a word in an address is
+  text, a whole number or bytes, as the collection says.
 - **Files are told from objects** by their bytes: only a complete MessagePack map with text as names is shown
-  as an object. For the database, both are the same.
+  as an object.
 - **Limits.** Each program gives the limits when it opens the database, and they are not saved. The command
   line uses the normal one, which is 80% of each disk.
 
-Not possible yet: listing what is in a collection, several changes in one commit, keys that are not text, and
-opening a database although a folder is missing. Listing and simpler commands are
+Not possible yet: listing what is in a collection, several changes in one commit, creating collections with other
+keys, and opening a database although a folder is missing. Listing and simpler commands are
 [planned](#planned-simpler-commands-and-api).
 
 ## Code layout
@@ -1875,15 +1899,15 @@ A Rust workspace under `crates/`:
 | `staticdb-files` | Everything that touches files: the disk, the page file with its places, files made of checked groups. For tests, a disk that can fail or lose power | Keys and commits | Step 6 |
 | `staticdb-disk` | One store on one SSD: WAL, memory tables, sorted tables, merging, large values, threads | Other stores, collections and partition keys | Step 6 |
 | `staticdb-store` | The whole database: collections and addresses, and which store has what | What is inside a store | Step 6 |
-| `staticdb` | The API for programs: turns structs into bytes and back. Later listing | Where data is | Step 1 |
+| `staticdb` | The API for programs: turns structs into bytes and back | Where data is | Step 1 |
 | `staticdb-derive` | The macro that says by which fields a struct is found | Everything else | Step 6 |
 | `staticdb-cli` | The program for the command line, see [Command line](#command-line) | Where data is | Step 1 |
 | `staticdb-server` | HTTP server, later replication and cluster | | Step 9 |
 | `staticdb-python` | The Python package, using PyO3. Turns the objects of dataclasses into bytes and back | Where data is | Step 6 |
 
 ```
-staticdb, staticdb-python ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-bitmap
-                                    └── opens the disks, and has the list of collections
+staticdb, staticdb-python, staticdb-cli ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-bitmap
+                                                  └── opens the disks, and has the list of collections
 
 All but staticdb-bitmap also use staticdb-types.
 ```
@@ -1917,9 +1941,9 @@ Roughly from the top layer down:
 
 | Crate | Module | Job |
 |---|---|---|
-| `staticdb` | `database`, `collection`, `files`, `changes` | What programs use |
+| `staticdb` | `database`, `collection`, `files`, `transaction` | What programs use |
 | | `record` | Structs and their bytes |
-| | `keys` | Keys and addresses as programs write them, until step 14 |
+| | `key` | Which types a partition key or an ID can have |
 | `staticdb-store` | `database`, `collection`, `changes` | The same for bytes |
 | | `address` | Where an object is, and the key that the disk gets for it |
 | | `listing` | Lists over all disks |
@@ -2096,6 +2120,8 @@ There is one error type. The server turns it into HTTP codes:
 | `ResultUnknown` | 500 | The change may or may not have been saved, or the collection created |
 | `NotSaved` | 503 | Writing failed and nothing changed. It is safe to try again |
 | `Changed` | 412 | The commit is based on an older version of an object. Nothing changed |
+| `Exists` | 409 | There is an object with these keys already, so it cannot be inserted. Nothing changed |
+| `NotFound` | 404 | There is no object with these keys, so it cannot be updated |
 | `Struct` | 422 | A struct and its bytes do not fit together. The disk is not damaged |
 | `Unavailable` | 503 | The SSD is missing, its store has stopped accepting writes, or the database is closed |
 | `StoreFull` | 507 | The store is full. From step 6 on, the error names it |
@@ -2131,8 +2157,8 @@ two steps, but they are the hardest.
 
 1. **Setup.** Done.
 2. **WAL and memory table.** Done. One store with one shard, using the final WAL format and
-   hashed keys, with the writer thread, an async `commit` and the folder lock. Tested on Windows
-   only.
+   hashed keys, with the writer thread, an async `commit` and the folder lock. The tests run on Linux and
+   on Windows.
 3. **Page file, sorted tables and manifest.** Done. Data can be larger than memory, and opening
    replays only recent changes.
 4. **Compaction.** Done. Old data no longer takes up space for good, and reads look in only a few
@@ -2360,11 +2386,16 @@ These need nothing above them:
 - **Structs.** All kinds of fields there and back, empty ones and ones over 256 KiB. Fields that are added, gone
   or have another type. Structs that do not fit their collection, or whose keys are empty. The saved bytes are
   compared with fixed ones. Wrong structs do not compile, and the message says why.
-- **Python.** Objects with all kinds of fields, wrong types, versions, streams, errors, many threads, and closing
-  while others save. The example in the README is run as it is. A real program is killed, or ends without
-  closing, while eight threads save. Then everything it had confirmed is there. All of it runs with
-  Python 3.10, 3.12 and 3.14. Twenty-five rules about the package and about closing were broken, one at a
-  time. The tests noticed twenty-four at once, and the last one after its test was made stricter.
+- **The same objects at once.** Many tasks in Rust and many threads in Python insert, update, replace and delete the same
+  few objects, alone and in transactions over two collections. All that was confirmed is there exactly once in the end:
+  numbers add up, and each object was inserted as often as it was deleted, or once more.
+- **Python.** Objects with all kinds of fields, all types of keys, wrong types and names, versions, lists, transactions,
+  streams, errors, and closing while others save. The example in the README is run as it is. A real program is
+  killed, or ends without closing, while eight threads save. Then everything it had confirmed is there. All of
+  it runs with Python 3.10 and 3.14. Twenty-five rules about the package and about closing were broken, one at a
+  time. The tests noticed twenty-four at once, and the last one after its test was made stricter. Of thirty-five
+  rules about the functions of today, in the store, in Rust and in Python, the tests noticed all at once. Two of
+  the breaks made a test run for ever, and one of these tests ends by itself now.
 - **Command line.** The real program is run with commands, with a file of commands, and with wrong words, objects and
   files. What it saves is read by a program with a struct, and the other way round. By hand, it was used in a
   real terminal and in PowerShell.

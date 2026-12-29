@@ -11,7 +11,7 @@ use crate::collections::{Entry, Kind};
 use crate::listing::List;
 use crate::problems::{VALUE_TOO_LARGE, in_store};
 use crate::router::Router;
-use staticdb_disk::{Upload, ValueStream};
+use staticdb_disk::{Checks, Upload, ValueStream};
 use staticdb_types::{Error, Version};
 
 /// A collection of objects, like a table.
@@ -77,6 +77,41 @@ impl Collection {
         // If it was deleted meanwhile, the object can be gone although it was never deleted itself.
         self.entry.check_exists()?;
         found.map_err(|error| in_store(error, store.number()))
+    }
+
+    /// Which version there is at this address. Its value is not read.
+    async fn version(&self, address: Address<'_>) -> Result<Option<Version>, Error> {
+        let key = address.key_in(&self.entry)?;
+        let router = self.router()?;
+        let store = router.store_for(partition_key(&key))?;
+        let mut check = Checks::new();
+        check.add(&key, None)?;
+        let looked = store.look_up(&Arc::new(check)).await;
+        self.entry.check_exists()?;
+        let looked = looked.map_err(|error| in_store(error, store.number()))?;
+        Ok(looked.versions()[0])
+    }
+
+    /// Whether there is an object at this address. Its value is not read.
+    pub async fn exists(&self, address: impl Into<Address<'_>>) -> Result<bool, Error> {
+        Ok(self.version(address.into()).await?.is_some())
+    }
+
+    /// Deletes the object at this address, and says whether there was one. This is a commit of its own,
+    /// see [`Database::commit`](crate::Database::commit).
+    pub async fn delete(&self, address: impl Into<Address<'_>>) -> Result<bool, Error> {
+        let address = address.into();
+        while let Some(version) = self.version(address).await? {
+            let mut changes = Changes::new();
+            changes.check(self, address, version)?;
+            changes.delete(self, address)?;
+            match self.commit(changes).await {
+                // Somebody else has saved or deleted it meanwhile.
+                Err(Error::Changed) => {}
+                result => return result.map(|()| true),
+            }
+        }
+        Ok(false)
     }
 
     /// The value at this address as a stream. It waits if too many streams of large values are

@@ -59,13 +59,15 @@ pub(super) struct Seen {
     /// Commits with a check that were saved, and those whose object had changed.
     checked: usize,
     changed: usize,
+    /// Objects that were deleted alone.
+    alone: usize,
     /// Lists that went to their end, and those of them during which something changed.
     listed: usize,
     moved: usize,
 }
 
 impl Seen {
-    const fn all(self) -> [usize; 16] {
+    const fn all(self) -> [usize; 17] {
         [
             self.saved,
             self.refused,
@@ -81,6 +83,7 @@ impl Seen {
             self.full_lives,
             self.checked,
             self.changed,
+            self.alone,
             self.listed,
             self.moved,
         ]
@@ -334,7 +337,15 @@ impl World {
         if all.is_empty() {
             return;
         }
+        if self.random.chance(10) {
+            let collection = &all[self.random.below(all.len())];
+            return self.delete_one(collection, &first).await;
+        }
         let mut changes = Changes::new();
+        let check = match self.random.chance(40) {
+            true => self.check(&all, &first, &mut changes).await,
+            false => None,
+        };
         let mut changed = Changed::new();
         let mut copied = BTreeSet::new();
         for _ in 0..=self.random.below(6) {
@@ -342,7 +353,19 @@ impl World {
             let number = self.random.below(IDS);
             let address = address_in(collection, &first, number).unwrap();
             let key = address.key_in(collection.entry()).unwrap();
-            copied.remove(&key);
+            if changed.contains_key(&key) {
+                // Only the first change counts, and nothing gets lost silently.
+                let results = [
+                    changes.delete(collection, address),
+                    changes.set(collection, address, *b"twice"),
+                ];
+                assert!(
+                    results
+                        .iter()
+                        .all(|one| matches!(one, Err(Error::Invalid(_))))
+                );
+                continue;
+            }
             if self.random.chance(25) {
                 changes.delete(collection, address).unwrap();
                 changed.insert(key, None);
@@ -377,10 +400,6 @@ impl World {
         if changed.is_empty() {
             return;
         }
-        let check = match self.random.chance(40) {
-            true => self.check(&all, &first, &mut changes).await,
-            false => None,
-        };
         let holds = check.as_ref().is_none_or(|(_, holds)| *holds);
         let mut unclear = all.iter().filter(|one| one.entry().is_closing);
         let is_unclear = unclear.any(|one| {
@@ -393,7 +412,7 @@ impl World {
             Ok(()) | Err(Error::ResultUnknown(_)) if is_unclear => {
                 panic!("the collection can be deleted already")
             }
-            Err(Error::Changed) if !holds => self.seen.changed += 1,
+            Err(Error::Changed | Error::Exists) if !holds => self.seen.changed += 1,
             Ok(()) | Err(Error::ResultUnknown(_)) if !holds => {
                 panic!("it was based on something else")
             }
@@ -428,8 +447,29 @@ impl World {
         }
     }
 
+    /// Deletes an object in a commit of its own, which says whether there was one.
+    async fn delete_one(&mut self, collection: &Collection, first: &Key) {
+        let address = address_in(collection, first, self.random.below(IDS)).unwrap();
+        let key = address.key_in(collection.entry()).unwrap();
+        let was_there = self.sure.contains_key(&key);
+        let changed = Changed::from([(key, None)]);
+        match collection.delete(address).await {
+            Ok(found) => {
+                assert_eq!(found, was_there);
+                self.seen.alone += usize::from(found);
+                for list in &mut self.lists {
+                    list.change(&changed);
+                }
+                apply(&mut self.sure, changed);
+            }
+            Err(Error::ResultUnknown(_)) => self.maybe.push(changed),
+            Err(Error::NotSaved(_) | Error::Io(_) | Error::Unavailable) => {}
+            Err(error) => panic!("{error}"),
+        }
+    }
+
     /// Adds a check for one object with this partition key. Its version is the current one, or was read
-    /// some time ago. Gives its key and whether the check holds.
+    /// some time ago, or there has to be none. Gives its key and whether the check holds.
     async fn check(
         &mut self,
         all: &[Collection],
@@ -454,6 +494,10 @@ impl World {
             !holds || now.as_ref() == Some(seen),
             "a version of two values"
         );
+        if self.random.chance(30) {
+            changes.check_new(collection, address).unwrap();
+            return Some((key.clone(), now.is_none()));
+        }
         let (version, holds) = match now {
             Some((version, _)) if self.random.chance(50) => (version, true),
             _ => (seen.0, holds),
@@ -783,7 +827,7 @@ fn a_database_is_the_same_as_a_simple_model() {
     };
     let start = |thread: u64| {
         let seeds = seeds.clone().filter(|seed| seed % THREADS == thread);
-        seeds.fold([0; 16], |sum, seed| {
+        seeds.fold([0; 17], |sum, seed| {
             let seen = std::panic::catch_unwind(|| run(seed));
             let seen = seen.unwrap_or_else(|_| panic!("seed {seed} failed, see above"));
             std::array::from_fn(|at| sum[at] + seen.all()[at])
@@ -794,11 +838,11 @@ fn a_database_is_the_same_as_a_simple_model() {
             .map(|thread| scope.spawn(move || start(thread)))
             .collect();
         let seen = threads.into_iter().map(|thread| thread.join().unwrap());
-        seen.fold([0; 16], |a, b| std::array::from_fn(|at| a[at] + b[at]))
+        seen.fold([0; 17], |a, b| std::array::from_fn(|at| a[at] + b[at]))
     });
     println!(
         "saved, refused, unknown, but there, created, deleted, left out, unclear, large, copied, \
-         full, lives, checked, changed, listed, moved:\n{seen:?}"
+         full, lives, checked, changed, alone, listed, moved:\n{seen:?}"
     );
     // All of this has to happen, but not always equally often.
     assert!(seen.iter().all(|&count| count > 2), "{seen:?}");
@@ -810,11 +854,12 @@ fn a_database_is_the_same_as_a_simple_model() {
         full_lives,
         checked,
         changed,
+        alone,
         listed,
         moved,
     ] = seen;
     let lives = 6 * (seeds.end - seeds.start) as usize;
     assert!(large > 4 * lives && copied > lives / 3 && full > 3 * lives && full_lives > lives / 6);
-    assert!(checked > lives && changed > lives / 4);
+    assert!(checked > lives && changed > lives / 4 && alone > lives / 4);
     assert!(listed > lives && moved > lives / 4);
 }

@@ -1,30 +1,34 @@
-//! Tests on a real disk with plain bytes, using only what programs can use. See `structs.rs` for structs.
+//! Tests on a real disk with files, using only what programs can use. See `structs.rs` for structs.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use std::{io, iter};
 
-use staticdb::{Changes, Database, Error, Files, Fill, Folder, Keys, Options};
-use tokio::io::AsyncReadExt;
-
-/// An empty folder for one test.
-fn folder(name: &str) -> PathBuf {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    if folder.exists() {
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-    folder
-}
+use common::folder;
+use staticdb::{Database, Error, Files, Fill, Folder, KeyType, Options, OwnedPart, ValueStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 /// The collection for tests that only need simple keys.
 async fn files(database: &Database) -> Files {
-    let created = database.create_files("files", Keys::Plain).await;
-    created.unwrap()
+    database.files("files", "name").await.unwrap()
 }
 
-fn set(files: &Files, key: &str, value: &[u8]) -> Changes {
-    let mut changes = Changes::new();
-    changes.set(files, key, value).unwrap();
-    changes
+async fn put(files: &Files, name: &str, bytes: &[u8]) {
+    files.put(name, bytes, None).await.unwrap();
+}
+
+async fn read(mut stream: ValueStream) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(stream.size() as usize);
+    stream.read_to_end(&mut bytes).await.unwrap();
+    bytes
+}
+
+fn is_invalid<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Invalid(_)))
 }
 
 #[tokio::test]
@@ -32,84 +36,80 @@ async fn data_is_still_there_after_opening_again() {
     let folder = folder("again").join("made").join("by the database");
 
     let database = Database::open(&folder).await.unwrap();
-    let orders = database.create_files("orders", Keys::WithPartition);
-    let orders = orders.await.unwrap();
-    let photos = database.create_files("photos", Keys::Plain);
-    let photos = photos.await.unwrap();
+    let notes = database.files("notes", ("user", "name")).await.unwrap();
+    let photos = database.files("photos", "user").await.unwrap();
     assert_eq!(photos.get("user1").await.unwrap(), None);
-    let mut changes = Changes::new();
-    let photo = changes.set(&photos, "user1", *b"\x89PNG");
-    let empty = changes.set(&orders, ("user1", "schlüssel"), *b"");
-    let old = changes.set(&orders, ("user1", "old"), *b"data");
-    photo.and(empty).and(old).unwrap();
-    database.commit(changes).await.unwrap();
-    let mut changes = Changes::new();
-    changes.delete(&orders, ("user1", "old")).unwrap();
-    database.commit(changes).await.unwrap();
-    // This is not a commit.
-    database.commit(Changes::new()).await.unwrap();
+    let mut transaction = database.transaction();
+    for (name, bytes) in [("schlüssel", &b""[..]), ("old", b"data")] {
+        let put = transaction.put_file(&notes, ("user1", name), bytes, None);
+        put.await.unwrap();
+    }
+    let photo = transaction.put_file(&photos, "user1", &b"\x89PNG"[..], None);
+    photo.await.unwrap();
+    transaction.commit().await.unwrap();
+    assert!(notes.delete(("user1", "old")).await.unwrap());
+    // These are not commits.
+    assert!(!notes.delete(("user1", "old")).await.unwrap());
+    database.transaction().commit().await.unwrap();
     database.close().await;
 
     let database = Database::open(&folder).await.unwrap();
     assert_eq!(database.recovery().commits, 2);
     assert_eq!(database.recovery().ignored_bytes, 0);
-    assert_eq!(database.names(), ["orders", "photos"]);
-    let orders = database.files("orders").unwrap();
-    let photos = database.files("photos").unwrap();
-    assert!(database.files("nothing").is_none());
+    assert_eq!(database.names(), ["notes", "photos"]);
+    let notes = database.files("notes", ("user", "name")).await.unwrap();
+    let photos = database.files("photos", "user").await.unwrap();
+    assert_eq!((notes.name(), photos.name()), ("notes", "photos"));
     let photo = photos.get("user1").await.unwrap().unwrap();
     assert_eq!(photo[..], *b"\x89PNG");
-    assert_eq!(
-        (orders.name(), orders.keys()),
-        ("orders", Keys::WithPartition)
-    );
-    assert_eq!((photos.name(), photos.keys()), ("photos", Keys::Plain));
-    let empty = orders.get(("user1", "schlüssel")).await.unwrap().unwrap();
+    let empty = notes.get(("user1", "schlüssel")).await.unwrap().unwrap();
     assert!(empty.is_empty());
-    assert_eq!(orders.get(("user1", "old")).await.unwrap(), None);
-    assert!(matches!(photos.get("").await, Err(Error::Invalid(_))));
+    assert_eq!(notes.get(("user1", "old")).await.unwrap(), None);
+    // The address has to have the parts of this collection.
+    assert!(is_invalid(&photos.get("").await));
+    assert!(is_invalid(&photos.get(("user1", "a")).await));
+    assert!(is_invalid(&notes.get("user1").await));
+    assert!(is_invalid(&notes.get(("user1", 17)).await));
+    assert!(is_invalid(&photos.list("user1").map(drop)));
     database.close().await;
 }
 
 /// The files on a real disk can be replaced while the database has them open.
 #[tokio::test]
-async fn a_deleted_collection_stays_away() {
-    let folders = ["deleted 1", "deleted 2"].map(folder);
+async fn a_dropped_collection_stays_away() {
+    let folders = ["dropped 1", "dropped 2"].map(folder);
     let open = || Database::open_with(folders.iter().map(Folder::new), Options::default());
     let database = open().await.unwrap();
     let files = files(&database).await;
-    let notes = database.create_files("notes", Keys::Plain);
-    let notes = notes.await.unwrap();
+    let notes = database.files("notes", "name").await.unwrap();
     for number in 0..20 {
-        let key = format!("key{number}");
-        for (collection, value) in [(&files, &vec![1; 300_000][..]), (&notes, b"note")] {
-            let changes = set(collection, &key, value);
-            database.commit(changes).await.unwrap();
-        }
+        let name = format!("name{number}");
+        put(&files, &name, &vec![1; 300_000]).await;
+        put(&notes, &name, b"note").await;
     }
-    assert!(database.delete_collection("files").await.unwrap());
-    assert!(!database.delete_collection("files").await.unwrap());
-    assert!(matches!(files.get("key1").await, Err(Error::Invalid(_))));
+    assert!(database.drop_collection("files").await.unwrap());
+    assert!(!database.drop_collection("files").await.unwrap());
+    assert!(is_invalid(&files.get("name1").await));
     database.close().await;
 
     let database = open().await.unwrap();
-    assert!(database.files("files").is_none());
-    let start = std::time::Instant::now();
+    assert_eq!(database.names(), ["notes"]);
+    let start = Instant::now();
     while database.stores().iter().any(|store| store.large_values > 0) {
         assert!(start.elapsed().as_secs() < 20);
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let files = self::files(&database).await;
-    let notes = database.files("notes").unwrap();
+    let notes = database.files("notes", "name").await.unwrap();
     for number in 0..20 {
-        let key = format!("key{number}");
-        assert_eq!(files.get(&key).await.unwrap(), None);
-        assert_eq!(notes.get(&key).await.unwrap().unwrap()[..], *b"note");
+        let name = format!("name{number}");
+        assert_eq!(files.get(&name).await.unwrap(), None);
+        assert_eq!(notes.get(&name).await.unwrap().unwrap()[..], *b"note");
     }
     database.close().await;
 }
 
-/// A key can be any bytes. Text is only one way to write them.
+/// A key can be any bytes. If it should be text, it has to say so.
 #[tokio::test]
 async fn any_bytes_can_be_a_key() {
     let folder = folder("bytes");
@@ -120,56 +120,42 @@ async fn any_bytes_can_be_a_key() {
     keys.extend((0..100).map(|zeros| [&b"\x02\0\xFF\0"[..], &vec![0; zeros]].concat()));
     let video = vec![5; 1 << 20];
 
+    let open = async |database: &Database| {
+        let one = database.files("one", ("id", KeyType::Bytes)).await;
+        let names = (("first", KeyType::Bytes), ("second", KeyType::Bytes));
+        (one.unwrap(), database.files("both", names).await.unwrap())
+    };
     let mut database = Database::open(&folder).await.unwrap();
-    let files = files(&database).await;
-    let orders = database.create_files("orders", Keys::WithPartition);
-    let orders = orders.await.unwrap();
-    // The same bytes are a key here, and there both a partition key and a key.
+    let (one, both) = open(&database).await;
+    // The same bytes are an ID here, and there both a partition key and an ID.
     let half = |key: &[u8]| key[..key.len().min(32_764)].to_vec();
     for (number, key) in keys.iter().enumerate() {
-        let value = number.to_le_bytes();
-        let mut changes = Changes::new();
-        changes.set(&files, key, value).unwrap();
-        database.commit(changes).await.unwrap();
-        let (part, value) = (half(key), (number + 1000).to_le_bytes());
-        let mut changes = Changes::new();
-        let result = changes.set(&orders, (&part, &part), value);
-        result.unwrap();
-        database.commit(changes).await.unwrap();
+        let value = &number.to_le_bytes()[..];
+        one.insert(key, value, None).await.unwrap();
+        let (part, value) = (half(key), &(number + 1000).to_le_bytes()[..]);
+        both.put((&part, &part), value, None).await.unwrap();
     }
-    database
-        .commit(set(&files, "schlüssel", b"text"))
-        .await
-        .unwrap();
-    let upload = files.upload(&[0xFF, 0], &video[..], None).await.unwrap();
-    let mut changes = Changes::new();
-    let result = changes.set_uploaded(&files, &[0xFF, 0], upload);
-    result.unwrap();
-    database.commit(changes).await.unwrap();
+    let text = "schlüssel".as_bytes();
+    one.insert(text, &b"text"[..], None).await.unwrap();
+    one.insert(&[0xFF, 0], &video[..], None).await.unwrap();
 
     // They are read from memory, after opening the database again, and from sorted tables.
     for round in 0..3 {
-        let files = database.files("files").unwrap();
-        let orders = database.files("orders").unwrap();
+        let (one, both) = open(&database).await;
         for (number, key) in keys.iter().enumerate() {
-            let object = files.get(key).await.unwrap();
+            let object = one.get(key).await.unwrap();
             let object = object.unwrap_or_else(|| panic!("key {number} is missing, {round}"));
             assert_eq!(object[..], number.to_le_bytes());
             let part = half(key);
-            let object = orders.get((&part, &part)).await.unwrap().unwrap();
+            let object = both.get((&part, &part)).await.unwrap().unwrap();
             assert_eq!(object[..], (number + 1000).to_le_bytes());
         }
-        let text = files.get("schlüssel").await.unwrap().unwrap();
-        assert_eq!(text[..], *b"text");
-        let same = files.get("schlüssel".as_bytes()).await.unwrap();
-        assert_eq!(same, Some(text));
-        assert_eq!(files.get(b"schl\xFCssel").await.unwrap(), None);
-        assert_eq!(files.get(&[0xFF, 0, 0]).await.unwrap(), None);
-        let mut stream = files.get_stream(&[0xFF, 0]).await.unwrap().unwrap();
-        let mut bytes = Vec::with_capacity(video.len());
-        stream.read_to_end(&mut bytes).await.unwrap();
-        assert!(bytes == video);
-        drop(stream);
+        assert_eq!(one.get(text).await.unwrap().unwrap()[..], *b"text");
+        assert!(is_invalid(&one.get("schlüssel").await));
+        assert_eq!(one.get(b"schl\xFCssel").await.unwrap(), None);
+        assert_eq!(one.get(&[0xFF, 0, 0]).await.unwrap(), None);
+        let stream = one.get_stream(&[0xFF, 0]).await.unwrap().unwrap();
+        assert!(read(stream).await == video);
         match round {
             0 => {
                 database.close().await;
@@ -184,15 +170,21 @@ async fn any_bytes_can_be_a_key() {
         }
     }
 
-    let files = database.files("files").unwrap();
+    let (one, both) = open(&database).await;
+    let saves = database.stores()[0].saves;
     for (key, is_empty) in [(vec![], true), (vec![0xFF; 65_530], false)] {
-        let mut changes = Changes::new();
+        let value = &b"value"[..];
+        let mut transaction = database.transaction();
         for result in [
-            files.get(&key).await.map(drop),
-            files.get_stream(&key).await.map(drop),
-            files.upload(&key, &b"value"[..], None).await.map(drop),
-            changes.set(&files, &key, *b"value"),
-            changes.delete(&files, &key),
+            one.get(&key).await.map(drop),
+            one.get_stream(&key).await.map(drop),
+            one.insert(&key, value, None).await,
+            one.put(&key, value, None).await,
+            one.delete(&key).await.map(drop),
+            both.list(&key).map(drop),
+            transaction.insert_file(&one, &key, value, None).await,
+            transaction.put_file(&one, &key, value, None).await,
+            transaction.delete_file(&one, &key),
         ] {
             match result {
                 Err(Error::Invalid(_)) => assert!(is_empty),
@@ -200,21 +192,15 @@ async fn any_bytes_can_be_a_key() {
                 result => panic!("{result:?}"),
             }
         }
-        // None of them is in the commit, so there is nothing to save.
-        let saves = database.stores()[0].saves;
-        database.commit(changes).await.unwrap();
-        assert_eq!(database.stores()[0].saves, saves);
+        // None of them is in the transaction, so there is nothing to save.
+        transaction.commit().await.unwrap();
     }
+    assert_eq!(database.stores()[0].saves, saves);
     for key in &keys {
-        let mut changes = Changes::new();
-        changes.delete(&files, key).unwrap();
-        database.commit(changes).await.unwrap();
-    }
-    let orders = database.files("orders").unwrap();
-    for key in &keys {
-        assert_eq!(files.get(key).await.unwrap(), None);
+        assert!(one.delete(key).await.unwrap());
+        assert_eq!(one.get(key).await.unwrap(), None);
         let part = half(key);
-        assert!(orders.get((&part, &part)).await.unwrap().is_some());
+        assert!(both.get((&part, &part)).await.unwrap().is_some());
     }
     database.close().await;
     std::fs::remove_dir_all(folder).unwrap();
@@ -226,22 +212,22 @@ async fn a_database_can_have_several_folders() {
     let folder = folder("several");
     let folders = || (0..3).map(|number| Folder::new(folder.join(number.to_string())));
     let options = Options::default;
+    let names = ("user", ("number", KeyType::Number));
     let database = Database::open_with(folders(), options()).await.unwrap();
     let database = Arc::new(database);
-    let orders = database.create_files("orders", Keys::WithPartition);
-    let orders = orders.await.unwrap();
+    let orders = database.files("orders", names).await.unwrap();
     let user = |commit: u32| format!("user{commit}");
     let tasks: Vec<_> = (0..300_u32)
         .map(|commit| {
             let (database, orders) = (Arc::clone(&database), orders.clone());
             tokio::spawn(async move {
-                let mut changes = Changes::new();
-                for number in 0..5_u8 {
-                    let (value, user) = (commit.to_le_bytes(), user(commit));
-                    let result = changes.set(&orders, (&user, &[number]), value);
-                    result.unwrap();
+                let mut transaction = database.transaction();
+                for number in 0..5 {
+                    let (value, user) = (&commit.to_le_bytes()[..], user(commit));
+                    let put = transaction.put_file(&orders, (&user, number), value, None);
+                    put.await.unwrap();
                 }
-                database.commit(changes).await.unwrap();
+                transaction.commit().await.unwrap();
             })
         })
         .collect();
@@ -257,14 +243,10 @@ async fn a_database_can_have_several_folders() {
     assert!(matches!(error, Err(Error::Missing(3))));
 
     let database = Database::open_with(folders(), options()).await.unwrap();
-    let orders = database.files("orders").unwrap();
+    let orders = database.files("orders", names).await.unwrap();
     for commit in 0..300_u32 {
-        for number in 0..5_u8 {
-            let object = orders
-                .get((&user(commit), &[number]))
-                .await
-                .unwrap()
-                .unwrap();
+        for number in 0..5 {
+            let object = orders.get((&user(commit), number)).await.unwrap().unwrap();
             assert_eq!(object[..], commit.to_le_bytes());
         }
     }
@@ -273,6 +255,18 @@ async fn a_database_can_have_several_folders() {
         stores.iter().map(|store| store.store).collect::<Vec<_>>(),
         [1, 2, 3]
     );
+    database.close().await;
+
+    // What is there can be found without the third one, but nothing new can be made.
+    let mut options = options();
+    options.without_missing = true;
+    let database = Database::open_with(folders().take(2), options);
+    let database = database.await.unwrap();
+    assert_eq!(database.missing(), [3]);
+    let orders = database.files("orders", names).await.unwrap();
+    let new = database.files("new", "name").await;
+    assert!(matches!(new, Err(Error::Missing(3))));
+    assert!(matches!(orders.list_all(), Err(Error::Unavailable)));
     database.close().await;
     std::fs::remove_dir_all(folder).unwrap();
 }
@@ -283,13 +277,13 @@ async fn a_database_can_only_be_open_once() {
     let database = Database::open(&folder).await.unwrap();
     assert!(matches!(Database::open(&folder).await, Err(Error::Locked)));
     let files = files(&database).await;
-    database.commit(set(&files, "a", b"1")).await.unwrap();
+    put(&files, "a", b"1").await;
     database.close().await;
 
     // The old collection does not keep the folder locked.
     let database = Database::open(&folder).await.unwrap();
     assert!(matches!(files.get("a").await, Err(Error::Unavailable)));
-    let files = database.files("files").unwrap();
+    let files = self::files(&database).await;
     assert!(files.get("a").await.unwrap().is_some());
     database.close().await;
 }
@@ -297,31 +291,30 @@ async fn a_database_can_only_be_open_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn many_tasks_can_commit_at_once() {
     let folder = folder("many");
-    let database = Arc::new(Database::open(&folder).await.unwrap());
+    let database = Database::open(&folder).await.unwrap();
     let files = files(&database).await;
     let tasks: Vec<_> = (0..2000)
         .map(|i| {
-            let (database, files) = (Arc::clone(&database), files.clone());
+            let files = files.clone();
             tokio::spawn(async move {
-                let key = format!("key{i}");
-                let changes = set(&files, &key, key.as_bytes());
-                database.commit(changes).await.unwrap();
+                let name = format!("name{i}");
+                put(&files, &name, name.as_bytes()).await;
                 // It is visible as soon as it is confirmed.
-                let object = files.get(&key).await.unwrap().unwrap();
-                assert_eq!(object[..], *key.as_bytes());
+                let file = files.get(&name).await.unwrap().unwrap();
+                assert_eq!(file[..], *name.as_bytes());
             })
         })
         .collect();
     for task in tasks {
         task.await.unwrap();
     }
-    Arc::into_inner(database).unwrap().close().await;
+    database.close().await;
 
     let database = Database::open(&folder).await.unwrap();
     assert_eq!(database.recovery().commits, 2000);
-    let files = database.files("files").unwrap();
+    let files = self::files(&database).await;
     for i in 0..2000 {
-        assert!(files.get(&format!("key{i}")).await.unwrap().is_some());
+        assert!(files.get(&format!("name{i}")).await.unwrap().is_some());
     }
     database.close().await;
 }
@@ -331,8 +324,8 @@ async fn a_cut_off_commit_is_ignored_on_a_real_disk() {
     let folder = folder("cut");
     let database = Database::open(&folder).await.unwrap();
     let files = files(&database).await;
-    database.commit(set(&files, "a", b"1")).await.unwrap();
-    database.commit(set(&files, "b", b"2")).await.unwrap();
+    put(&files, "a", b"1").await;
+    put(&files, "b", b"2").await;
     database.close().await;
 
     let wal = folder.join("wal").join("000001.wal");
@@ -344,11 +337,10 @@ async fn a_cut_off_commit_is_ignored_on_a_real_disk() {
         let database = Database::open(&folder).await.unwrap();
         let recovery = database.recovery();
         assert_eq!(recovery.ignored_bytes > 0, expected == "1");
-        let files = database.files("files").unwrap();
+        let files = self::files(&database).await;
         assert!(files.get("b").await.unwrap().is_none());
         let next = (expected.parse::<u8>().unwrap() + 2).to_string();
-        let changes = set(&files, "a", next.as_bytes());
-        database.commit(changes).await.unwrap();
+        put(&files, "a", next.as_bytes()).await;
         database.close().await;
     }
 }
@@ -363,23 +355,19 @@ async fn data_can_be_larger_than_a_memory_table() {
         let numbers = (0..SIZE).map(|at| ((at + medium) / 1000).to_le_bytes()[0] ^ number);
         numbers.collect()
     };
+    let names = ("user", "name");
     let database = Database::open(&folder).await.unwrap();
-    let orders = database.create_files("orders", Keys::WithPartition);
-    let orders = orders.await.unwrap();
+    let files = database.files("files", names).await.unwrap();
     for number in 0..25 {
-        let (user, mut changes) = (format!("user{number}"), Changes::new());
-        for medium in 0..60 {
-            let address = (&user, &format!("medium{medium}"));
-            let bytes = value(number, medium);
-            let result = changes.set(&orders, address, bytes);
-            result.unwrap();
+        let (user, mut transaction) = (format!("user{number}"), database.transaction());
+        let medium = (0..60).map(|medium| (format!("medium{medium}"), value(number, medium)));
+        let small = (0..1000).map(|small| (format!("small{small}"), vec![number; 50]));
+        for (name, bytes) in medium.chain(small) {
+            let size = Some(bytes.len() as u64);
+            let put = transaction.put_file(&files, (&user, &name), &bytes[..], size);
+            put.await.unwrap();
         }
-        for small in 0..1000 {
-            let address = (&user, &format!("small{small}"));
-            let result = changes.set(&orders, address, [number; 50]);
-            result.unwrap();
-        }
-        database.commit(changes).await.unwrap();
+        transaction.commit().await.unwrap();
     }
     database.close().await;
 
@@ -390,33 +378,34 @@ async fn data_can_be_larger_than_a_memory_table() {
         "{:?}",
         database.recovery()
     );
-    let orders = database.files("orders").unwrap();
+    let files = database.files("files", names).await.unwrap();
     for number in 0..25 {
         let user = format!("user{number}");
         for medium in 0..60 {
-            let key = format!("medium{medium}");
-            let object = orders.get((&user, &key)).await.unwrap().unwrap();
-            assert!(object[..] == value(number, medium), "{user} {key}");
+            let name = format!("medium{medium}");
+            let file = files.get((&user, &name)).await.unwrap().unwrap();
+            assert!(file[..] == value(number, medium), "{user} {name}");
         }
         for small in (0..1000).step_by(100) {
-            let key = format!("small{small}");
-            let object = orders.get((&user, &key)).await.unwrap().unwrap();
-            assert_eq!(object[..], [number; 50]);
+            let name = format!("small{small}");
+            let file = files.get((&user, &name)).await.unwrap().unwrap();
+            assert_eq!(file[..], [number; 50]);
         }
-        assert_eq!(orders.get((&user, "missing")).await.unwrap(), None);
+        assert_eq!(files.get((&user, "missing")).await.unwrap(), None);
     }
     database.close().await;
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Different at every place, so that swapped parts are noticed.
+fn byte_at(at: u64) -> u8 {
+    (at / 4080 + at % 251).to_le_bytes()[0]
 }
 
 /// A file goes into the database and comes out again without ever being in memory completely.
 #[tokio::test]
 async fn files_can_be_streamed() {
     const SIZE: u64 = 100 << 20;
-    /// Different at every place, so that swapped parts are noticed.
-    fn byte_at(at: u64) -> u8 {
-        (at / 4080 + at % 251).to_le_bytes()[0]
-    }
     let folder = folder("streams");
     let open = || {
         let folder = Folder::with_limit(&folder, 4 << 30);
@@ -427,30 +416,23 @@ async fn files_can_be_streamed() {
 
     // Only the size of this reader is known, as with a file that is being sent.
     let mut next = 0;
-    let input = std::iter::from_fn(move || {
+    let input = iter::from_fn(move || {
         let part: Vec<u8> = (next..SIZE.min(next + 100_000)).map(byte_at).collect();
         next += part.len() as u64;
         (!part.is_empty()).then_some(part)
     });
-    let (sender, receiver) = tokio::io::duplex(1 << 20);
+    let (mut sender, receiver) = tokio::io::duplex(1 << 20);
     let send = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        let mut sender = sender;
         for part in input {
             sender.write_all(&part).await.unwrap();
         }
     });
-    let value = files.upload("video", receiver, Some(SIZE)).await.unwrap();
+    files.insert("video", receiver, Some(SIZE)).await.unwrap();
     send.await.unwrap();
-    assert_eq!(value.size(), SIZE);
-    let mut changes = Changes::new();
-    let result = changes.set_uploaded(&files, "video", value);
-    result.unwrap();
-    database.commit(changes).await.unwrap();
     database.close().await;
 
     let database = open().await.unwrap();
-    let files = database.files("files").unwrap();
+    let files = self::files(&database).await;
     let mut stream = files.get_stream("video").await.unwrap().unwrap();
     assert_eq!(stream.size(), SIZE);
     let mut buffer = vec![0; 64 << 10];
@@ -479,10 +461,184 @@ async fn files_can_be_streamed() {
         (SIZE..SIZE + (3 << 20)).contains(&status.used),
         "{status:?}"
     );
-    let mut changes = Changes::new();
-    changes.delete(&files, "video").unwrap();
-    database.commit(changes).await.unwrap();
+    assert!(files.delete("video").await.unwrap());
     assert!(database.stores()[0].used < 2 << 20);
     database.close().await;
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Nobody may read from this.
+struct Untouched;
+
+impl AsyncRead for Untouched {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        panic!("the file is there already")
+    }
+}
+
+/// Gives this many bytes and then an error.
+fn broken(count: u64) -> impl AsyncRead {
+    struct Broken;
+    impl AsyncRead for Broken {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("the client is gone")))
+        }
+    }
+    tokio::io::repeat(1).take(count).chain(Broken)
+}
+
+/// Small ones and large ones, which have a place of their own on the disk.
+#[tokio::test]
+async fn a_file_is_only_added_once() {
+    let database = Database::open(folder("added once")).await.unwrap();
+    let files = files(&database).await;
+    for (name, bytes) in [("small", vec![1; 100]), ("large", vec![2; 1_000_000])] {
+        // One that comes slowly, and one that is faster.
+        let (mut sender, receiver) = tokio::io::duplex(1000);
+        let slow = {
+            let files = files.clone();
+            tokio::spawn(async move { files.insert(name, receiver, None).await })
+        };
+        sender.write_all(b"slow").await.unwrap();
+        // It has begun once somebody takes this.
+        sender.write_all(&[0; 1000]).await.unwrap();
+        files.insert(name, &bytes[..], None).await.unwrap();
+        drop(sender);
+        assert!(matches!(slow.await.unwrap(), Err(Error::Exists)));
+
+        let result = files.insert(name, Untouched, None).await;
+        assert!(matches!(result, Err(Error::Exists)), "{result:?}");
+        let mut transaction = database.transaction();
+        let result = transaction.insert_file(&files, name, Untouched, None).await;
+        assert!(matches!(result, Err(Error::Exists)), "{result:?}");
+        assert!(files.get(name).await.unwrap().unwrap()[..] == bytes);
+
+        assert!(files.delete(name).await.unwrap());
+        assert!(!files.delete(name).await.unwrap());
+        files.insert(name, &b"new"[..], Some(3)).await.unwrap();
+        assert_eq!(files.get(name).await.unwrap().unwrap()[..], *b"new");
+    }
+    database.close().await;
+}
+
+/// Whatever is wrong with a file, the old one stays, and the new one takes no room.
+#[tokio::test]
+async fn a_file_is_saved_completely_or_not_at_all() {
+    let database = Database::open(folder("complete")).await.unwrap();
+    let files = files(&database).await;
+    let used = || database.stores()[0].used;
+    for old in [&b"old"[..], &vec![3; 600_000]] {
+        put(&files, "file", old).await;
+        let before = used();
+        for size in [100, 4_000_000] {
+            let zeros = || tokio::io::repeat(0).take(size);
+            for said in [size - 1, size + 1, 0] {
+                assert!(is_invalid(&files.put("file", zeros(), Some(said)).await));
+                assert!(is_invalid(&files.insert("new", zeros(), Some(said)).await));
+            }
+            let result = files.put("file", broken(size), None).await;
+            assert!(
+                matches!(&result, Err(Error::Input(error)) if error.to_string().contains("gone")),
+                "{result:?}"
+            );
+            let result = files.insert("new", broken(size), None).await;
+            assert!(matches!(result, Err(Error::Input(_))), "{result:?}");
+            let too_large = files.put("file", zeros(), Some(1 << 40)).await;
+            assert!(matches!(too_large, Err(Error::TooLarge(_))));
+        }
+        assert!(files.get("file").await.unwrap().unwrap()[..] == *old);
+        assert_eq!(files.get("new").await.unwrap(), None);
+        // If the input fails while something is written, the room is free once that has ended.
+        let start = Instant::now();
+        while used() >= before + (2 << 20) {
+            assert!(start.elapsed().as_secs() < 20, "{} {before}", used());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    database.close().await;
+}
+
+/// Whoever reads a file gets all of it, even if it is replaced or deleted meanwhile.
+#[tokio::test]
+async fn an_old_stream_goes_on() {
+    const SIZE: u64 = 3_000_000;
+    let database = Database::open(folder("old stream")).await.unwrap();
+    let files = files(&database).await;
+    let old: Vec<_> = (0..SIZE).map(byte_at).collect();
+    put(&files, "video", &old).await;
+    let mut first = files.get_stream("video").await.unwrap().unwrap();
+    let mut start = vec![0; 1000];
+    first.read_exact(&mut start).await.unwrap();
+    put(&files, "video", b"new").await;
+    let second = files.get_stream("video").await.unwrap().unwrap();
+    assert!(files.delete("video").await.unwrap());
+    assert!(files.get_stream("video").await.unwrap().is_none());
+    // Something else could take the place of the old one.
+    put(&files, "other", &vec![9; SIZE as usize]).await;
+    assert!([start, read(first).await].concat() == old);
+    assert_eq!(read(second).await, b"new");
+    database.close().await;
+}
+
+/// Files are listed with their keys and sizes, sorted by ID.
+#[tokio::test]
+async fn files_are_listed_with_their_sizes() {
+    let database = Database::open(folder("listed files")).await.unwrap();
+    let photos = database.files("photos", ("user", "name")).await.unwrap();
+    let names = (("day", KeyType::Number), ("hash", KeyType::Bytes));
+    let hashes = database.files("hashes", names).await.unwrap();
+    let mut expected = Vec::with_capacity(5);
+    for (name, size) in [("a", 0), ("b", 5), ("c", 300_000), ("ä", 1), ("😀", 70_000)] {
+        put_sized(&photos, ("user1", name), size).await;
+        expected.push((OwnedPart::Text(name.to_owned()), size));
+    }
+    put_sized(&photos, ("user2", "a"), 7).await;
+    put_sized(&hashes, (-5, b"\xFF\0"), 2_000_000).await;
+    put_sized(&hashes, (-5, b"\0"), 3).await;
+    put_sized(&hashes, (5, b"\0"), 4).await;
+
+    let mut found = Vec::with_capacity(5);
+    let mut all = photos.list("user1").unwrap();
+    while let Some(photo) = all.next().await.unwrap() {
+        let user = OwnedPart::Text("user1".to_owned());
+        assert_eq!(photo.partition_key, Some(user));
+        found.push((photo.id, photo.size));
+    }
+    assert_eq!(found, expected);
+    // The end stays the end.
+    assert_eq!(all.next().await.unwrap(), None);
+    assert_eq!(count(photos.list("nobody")).await, 0);
+    assert_eq!(count(photos.list_all()).await, 6);
+    assert_eq!(count(hashes.list_all()).await, 3);
+
+    let mut all = hashes.list(-5).unwrap();
+    for (hash, size) in [(&b"\0"[..], 3), (b"\xFF\0", 2_000_000)] {
+        let file = all.next().await.unwrap().unwrap();
+        assert_eq!(file.partition_key, Some(OwnedPart::Number(-5)));
+        assert_eq!((file.id, file.size), (OwnedPart::Bytes(hash.into()), size));
+    }
+    assert_eq!(all.next().await.unwrap(), None);
+    assert!(is_invalid(&hashes.list("text").map(drop)));
+    database.close().await;
+}
+
+async fn put_sized<'a>(files: &Files, address: impl Into<staticdb::Address<'a>>, size: u64) {
+    let bytes = tokio::io::repeat(1).take(size);
+    files.put(address, bytes, Some(size)).await.unwrap();
+}
+
+async fn count(list: Result<staticdb::FileList, Error>) -> usize {
+    let (mut list, mut count) = (list.unwrap(), 0);
+    while list.next().await.unwrap().is_some() {
+        count += 1;
+    }
+    count
 }

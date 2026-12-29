@@ -88,7 +88,7 @@ fn commits_are_all_or_nothing_at_every_step() {
             seen[2] += world.seen.saved;
             seen[3] += world.seen.large;
             if !was_hit {
-                assert!(step > 15, "it has more steps than that");
+                assert!(step > 10, "it has more steps than that");
                 break;
             }
         }

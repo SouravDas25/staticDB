@@ -183,6 +183,127 @@ async fn every_object_needs_its_version() {
     database.close().await;
 }
 
+/// A commit can only add an object if there is none, wherever it is and whatever was there before.
+#[tokio::test]
+async fn an_object_is_added_only_once() {
+    let disks = new_disks(2);
+    let mut database = open(&disks, some_cache(0)).await.unwrap();
+    let user = &key_in(&database, 2, 0);
+    let mut orders = collections(&database).await[0].clone();
+    for (round, value) in [vec![1; 100], vec![2; BIG], vec![3; 100]]
+        .into_iter()
+        .enumerate()
+    {
+        let add = |orders: &Collection, value: &[u8]| {
+            let mut changes = set(orders, (user, "two"), value);
+            changes.check_new(orders, (user, "one")).unwrap();
+            changes.set(orders, (user, "one"), value).unwrap();
+            // After the change, a check is too late. It is refused and leaves nothing behind.
+            let late = changes.check_new(orders, (user, "two"));
+            assert!(matches!(late, Err(Error::Invalid(_))));
+            changes
+        };
+        assert!(!orders.exists((user, "one")).await.unwrap());
+        assert!(!orders.delete((user, "one")).await.unwrap());
+        orders.commit(add(&orders, &value)).await.unwrap();
+        match round {
+            0 => {}
+            1 => database.compact().await.unwrap(),
+            _ => {
+                database.close().await;
+                database = open(&disks, some_cache(1)).await.unwrap();
+                orders = collections(&database).await[0].clone();
+            }
+        }
+        let result = orders.commit(add(&orders, b"wrong")).await;
+        assert!(matches!(result, Err(Error::Exists)), "{result:?}");
+        for id in ["one", "two"] {
+            assert_eq!(super::value(&orders, (user, id)).await.unwrap(), value);
+        }
+        assert!(orders.exists((user, "one")).await.unwrap());
+        assert!(orders.delete((user, "one")).await.unwrap());
+    }
+    // Without a check that holds, it is a version that has changed.
+    let old = version(&orders, (user, "two")).await;
+    assert!(orders.delete((user, "two")).await.unwrap());
+    let mut changes = Changes::new();
+    changes.check(&orders, (user, "two"), old).unwrap();
+    changes.check_new(&orders, (user, "one")).unwrap();
+    changes.set(&orders, (user, "one"), *b"value").unwrap();
+    assert_changed(orders.commit(changes).await);
+    assert!(!orders.exists((user, "one")).await.unwrap());
+    database.close().await;
+    for result in [
+        orders.exists((user, "one")).await,
+        orders.delete((user, "one")).await,
+    ] {
+        assert!(matches!(result, Err(Error::Unavailable)));
+    }
+}
+
+/// Many tasks add and delete the same few objects, or replace them. Each object is deleted exactly as
+/// often as it was added, or once less if it is still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_delete_is_told_the_truth() {
+    const KEYS: usize = 3;
+    let disks = new_disks(2);
+    let database = Arc::new(open(&disks, some_cache(1)).await.unwrap());
+    let plain = plain(&database).await;
+    let tasks = (0..30).map(|task| {
+        let (database, plain) = (Arc::clone(&database), plain.clone());
+        tokio::spawn(async move {
+            let mut random = Random(task);
+            let mut balance = [0_i32; KEYS];
+            let mut both = [0; 2];
+            for _ in 0..150 {
+                let at = random.below(KEYS);
+                let key = &format!("key{at}");
+                match random.below(20) {
+                    0 => database.compact().await.unwrap(),
+                    // This does not add one, but the version changes.
+                    1..5 => {
+                        if let Some((_, version)) = plain.get_with_version(key).await.unwrap() {
+                            let mut changes = Changes::new();
+                            changes.check(&plain, key, version).unwrap();
+                            changes.set(&plain, key, vec![9; 300]).unwrap();
+                            let _ = plain.commit(changes).await;
+                        }
+                    }
+                    5..12 => {
+                        let mut changes = Changes::new();
+                        changes.check_new(&plain, key).unwrap();
+                        changes.set(&plain, key, vec![task as u8; 300]).unwrap();
+                        match plain.commit(changes).await {
+                            Ok(()) => balance[at] += 1,
+                            result => assert!(matches!(result, Err(Error::Exists))),
+                        }
+                        both[0] += 1;
+                    }
+                    _ => {
+                        let was_there = plain.delete(key).await.unwrap();
+                        balance[at] -= i32::from(was_there);
+                        both[1] += usize::from(was_there);
+                    }
+                }
+            }
+            (balance, both)
+        })
+    });
+    let mut balance = [0; KEYS];
+    let mut deleted = 0;
+    for task in tasks.collect::<Vec<_>>() {
+        let (own, both) = task.await.unwrap();
+        balance = std::array::from_fn(|at| balance[at] + own[at]);
+        deleted += both[1];
+    }
+    assert!(deleted > 100, "{deleted}");
+    for (at, balance) in balance.into_iter().enumerate() {
+        let is_there = plain.exists(&format!("key{at}")).await.unwrap();
+        assert_eq!(balance, i32::from(is_there));
+    }
+    database.close().await;
+}
+
 /// A check counts like a change, only that nothing is changed.
 #[tokio::test]
 async fn a_check_is_like_a_change() {
@@ -250,9 +371,10 @@ async fn a_slow_lookup_is_done_again() {
         let plain = plain(&database).await;
         database.commit(set(&plain, "key", *b"old")).await.unwrap();
         database.compact().await.unwrap();
-        let mut changes = set(&plain, "key", *b"new");
+        let mut changes = Changes::new();
         let old = version(&plain, "key").await;
         changes.check(&plain, "key", old).unwrap();
+        changes.set(&plain, "key", *b"new").unwrap();
 
         let gate = disks[0].hold_only(&[Work::Read]);
         let mut commit = pin!(plain.commit(changes));

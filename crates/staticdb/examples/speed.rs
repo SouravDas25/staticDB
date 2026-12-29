@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use staticdb::{Changes, Database, Error, Files, Folder, Keys, Options, Record};
+use staticdb::{Database, Error, Files, Folder, KeyType, Options, Record};
 use tokio::io::AsyncReadExt;
 
 const RUN: Duration = Duration::from_secs(2);
@@ -24,26 +24,31 @@ const FILLED: u64 = 5_000_000;
 /// One of this many objects is read much more often than the others.
 const OFTEN: u64 = 100;
 
-/// Changes that are saved together. A single object has a partition key of its own. If there are more,
-/// all of them have the same one, because they could not be in one commit otherwise.
-fn objects(collections: &[Files; 2], from: u64, count: u64) -> Result<Changes, Error> {
-    let [plain, grouped] = collections;
-    let mut changes = Changes::new();
+/// Saves objects together. A single object has a partition key of its own. If there are more, all of
+/// them have the same one, because they could not be in one commit otherwise.
+async fn save(
+    database: &Database,
+    [plain, grouped]: &[Files; 2],
+    from: u64,
+    count: u64,
+) -> Result<(), Error> {
+    let (object, size) = (&[7; 100][..], Some(100));
     if count == 1 {
-        changes.set(plain, &key(from), [7; 100])?;
-        return Ok(changes);
+        return plain.put(&key(from), object, size).await;
     }
     let group = (from / count).to_le_bytes();
+    let mut transaction = database.transaction();
     for number in from..from + count {
-        changes.set(grouped, (&group, &key(number)), [7; 100])?;
+        let address = (&group, &key(number));
+        transaction.put_file(grouped, address, object, size).await?;
     }
-    Ok(changes)
+    transaction.commit().await
 }
 
 /// About as large as the other objects.
 #[derive(Serialize, Deserialize, Record)]
 struct Order {
-    #[key]
+    #[id]
     id: String,
     text: String,
     price: u32,
@@ -85,9 +90,9 @@ async fn measure(folders: &[String], options: Options) -> Result<(), Error> {
     println!("a new database: {:.0} ms", millis(start.elapsed()));
     let start = Instant::now();
     let collections = [
-        database.create_files("plain", Keys::Plain).await?,
+        database.files("plain", "name").await?,
         database
-            .create_files("grouped", Keys::WithPartition)
+            .files("grouped", (("group", KeyType::Bytes), "name"))
             .await?,
     ];
     println!(
@@ -107,7 +112,7 @@ async fn measure(folders: &[String], options: Options) -> Result<(), Error> {
                 let mut commits = 0;
                 while start.elapsed() < RUN {
                     let from = next.fetch_add(size, Ordering::Relaxed);
-                    database.commit(objects(&collections, from, size)?).await?;
+                    save(&database, &collections, from, size).await?;
                     commits += 1;
                 }
                 Ok(commits)
@@ -128,7 +133,7 @@ async fn measure(folders: &[String], options: Options) -> Result<(), Error> {
                 if from >= FILLED {
                     return Ok(count);
                 }
-                database.commit(objects(&collections, from, 1000)?).await?;
+                save(&database, &collections, from, 1000).await?;
                 count += 1000;
             }
         }
@@ -174,7 +179,7 @@ async fn measure(folders: &[String], options: Options) -> Result<(), Error> {
     }
 
     measure_structs(&database).await?;
-    measure_large_values(&database, &collections[0]).await?;
+    measure_large_values(&collections[0]).await?;
 
     Arc::into_inner(database)
         .expect("every task has finished")
@@ -193,7 +198,7 @@ async fn measure(folders: &[String], options: Options) -> Result<(), Error> {
 
 /// The same as with bytes, so the difference is what the structs cost.
 async fn measure_structs(database: &Database) -> Result<(), Error> {
-    let orders = database.create_collection::<Order>("orders").await?;
+    let orders = database.collection::<Order>("orders").await?;
     let mut rates = [0.0; 2];
     for (rate, is_put) in rates.iter_mut().zip([true, false]) {
         let start = Instant::now();
@@ -223,7 +228,7 @@ async fn measure_structs(database: &Database) -> Result<(), Error> {
 }
 
 /// Uploads and downloads values that have slots of their own.
-async fn measure_large_values(database: &Arc<Database>, plain: &Files) -> Result<(), Error> {
+async fn measure_large_values(plain: &Files) -> Result<(), Error> {
     println!("\ncallers  size of each value  uploads/s  downloads/s");
     for (callers, size, each) in [(1, 1 << 30, 1), (1, 300_000, 200), (16, 300_000, 100)] {
         let mut rates = [0.0; 2];
@@ -231,17 +236,14 @@ async fn measure_large_values(database: &Arc<Database>, plain: &Files) -> Result
             let start = Instant::now();
             let number = AtomicU64::new(0);
             let count = run(callers, || {
-                let (database, plain) = (Arc::clone(database), plain.clone());
+                let plain = plain.clone();
                 let caller = number.fetch_add(1, Ordering::Relaxed);
                 async move {
                     for value in 0..each {
                         let key = format!("large {size} {caller} {value}");
                         if is_upload {
                             let input = tokio::io::repeat(7).take(size);
-                            let value = plain.upload(&key, input, Some(size)).await?;
-                            let mut changes = Changes::new();
-                            changes.set_uploaded(&plain, &key, value)?;
-                            database.commit(changes).await?;
+                            plain.put(&key, input, Some(size)).await?;
                         } else {
                             let stream = plain.get_stream(&key).await?;
                             let mut stream = stream.expect("it was just uploaded");

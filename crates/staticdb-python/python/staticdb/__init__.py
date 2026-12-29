@@ -1,23 +1,25 @@
 """StaticDB: a key-value store that never loses a confirmed commit.
 
 Programs save the objects of a dataclass in a `Collection` and get objects back. Photos and other
-files go to `Files`. Several `Changes` can be saved together.
+files go to `Files`. A `Transaction` saves several changes together.
 
     from dataclasses import dataclass
     import staticdb
-    from staticdb import Key, PartitionKey
 
     @dataclass
     class Order:
-        user: PartitionKey[str]
-        id: Key[str]
+        user: str
+        order_id: int
         price: int
 
     with staticdb.open("my-data") as db:
-        orders = db.create_collection("orders", Order)
-        orders.put(Order("user1", "order-17", 50))
-        order = orders.get(("user1", "order-17"))
-        orders.delete(("user1", "order-17"))
+        orders = db.collection("orders", Order, partition_key="user", id="order_id")
+        orders.insert(Order("user1", 17, 50))
+        order = orders.get(user="user1", order_id=17)
+        orders.update(user="user1", order_id=17, set={"price": 60})
+        for order in orders.list(user="user1"):
+            print(order)
+        orders.delete(user="user1", order_id=17)
 
 Once a function that saves something returns, it survives a crash or power cut. Everything can be used by
 several threads at once. In async programs, use `await asyncio.to_thread(orders.put, order)`.
@@ -26,10 +28,12 @@ Everything that can go wrong in the database is an `Error`. Rust programs can us
 read the same objects.
 """
 
+import contextlib
 import dataclasses
 import io
 import os
-from typing import Annotated, Any, BinaryIO, Generic, NamedTuple, TypeVar, get_type_hints
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any, BinaryIO, Generic, NamedTuple, TypeVar, get_type_hints
 
 import msgspec
 
@@ -38,10 +42,12 @@ from ._native import (
     ChangedError,
     DamagedError,
     Error,
+    ExistsError,
     InvalidError,
     IoError,
     LockedError,
     MissingError,
+    NotFoundError,
     NotSavedError,
     ResultUnknownError,
     Status,
@@ -49,52 +55,39 @@ from ._native import (
     StructError,
     TooLargeError,
     UnavailableError,
-    Upload,
     Version,
 )
 
 __all__ = [
-    "Address",
     "ChangedError",
-    "Changes",
     "Collection",
     "DamagedError",
     "Database",
     "Error",
+    "ExistsError",
     "Files",
     "Folder",
     "InvalidError",
     "IoError",
-    "Key",
     "LockedError",
     "MissingError",
+    "NotFoundError",
     "NotSavedError",
-    "PartitionKey",
     "ResultUnknownError",
     "Status",
     "StoreFullError",
     "StructError",
     "TooLargeError",
+    "Transaction",
     "UnavailableError",
-    "Upload",
     "Version",
     "open",
 ]
 
 T = TypeVar("T")
-_Part = TypeVar("_Part", str, bytes)
-_KEY, _PARTITION_KEY = object(), object()
-
-Key = Annotated[_Part, _KEY]
-"""Marks the field of a dataclass by which its objects are found: `id: Key[str]` or `id: Key[bytes]`."""
-
-PartitionKey = Annotated[_Part, _PARTITION_KEY]
-"""Marks the partition key of a dataclass, if it has one. All objects with the same one are on the same
-SSD and can be changed together, and a `Key` only has to be unique among them."""
-
-Address = str | bytes | tuple[str | bytes, str | bytes]
-"""Where an object is. With a partition key, that is a tuple of the partition key and the key, like
-`("user1", "order-17")`. Otherwise, it is just the key."""
+_Key = str | int | bytes
+_Address = tuple[_Key | None, _Key]
+_Field = tuple[str, type[_Key]]
 
 
 class Folder(NamedTuple):
@@ -105,41 +98,37 @@ class Folder(NamedTuple):
     """How many bytes it may take, at least 4 GiB. Without a limit, it is 80% of the disk."""
 
 
+def _read(decoder: "msgspec.msgpack.Decoder[T]", data: bytes) -> T:
+    try:
+        return decoder.decode(data)
+    except (msgspec.MsgspecError, ValueError, RecursionError) as error:
+        raise StructError(str(error)) from error
+
+
 class _Objects(Generic[T]):
     """Turns the objects of a dataclass into bytes and back.
 
     They are MessagePack with the names of the fields, the same as for a struct in Rust."""
 
+    # The value of each field stays as it is, byte by byte.
+    fields = msgspec.msgpack.Decoder(dict[str, msgspec.Raw])
+
     def __init__(self, of: type[T]) -> None:
         if not (isinstance(of, type) and dataclasses.is_dataclass(of)):
             raise TypeError(f"{of!r} is not a dataclass")
-        hints = get_type_hints(of, include_extras=True)
-        fields = {field.name: hints[field.name] for field in dataclasses.fields(of)}
-
-        def find(mark: object) -> str | None:
-            found = [name for name, hint in fields.items() if mark in getattr(hint, "__metadata__", ())]
-            if len(found) > 1:
-                raise TypeError(f"{of.__name__} has several fields with the same kind of key: {found}")
-            for name in found:
-                if fields[name].__origin__ not in (str, bytes):
-                    raise TypeError(f"{of.__name__}.{name} is a key, so it has to be str or bytes")
-            return found[0] if found else None
-
-        key = find(_KEY)
-        if key is None:
-            raise TypeError(f"{of.__name__} has no Key")
+        hints = get_type_hints(of)
         self.of = of
-        self.key = key
-        self.partition_key = find(_PARTITION_KEY)
+        self.types = {field.name: hints[field.name] for field in dataclasses.fields(of)}
         self.decoder = msgspec.msgpack.Decoder(of)
 
-    def address(self, object: T) -> Address:
-        key = getattr(object, self.key)
-        return key if self.partition_key is None else (getattr(object, self.partition_key), key)
+    def key(self, name: str | None) -> tuple[str, Any] | None:
+        if name is None:
+            return None
+        if name not in self.types:
+            raise TypeError(f"{self.of.__name__} has no field {name}")
+        return name, self.types[name]
 
-    def to_bytes(self, object: T) -> bytes:
-        if type(object) is not self.of:
-            raise TypeError(f"this has to be of {self.of.__name__}, not {type(object).__name__}")
+    def to_bytes(self, object: T | dict[str, Any]) -> bytes:
         try:
             data = msgspec.msgpack.encode(object)
         except (TypeError, ValueError, OverflowError, RecursionError) as error:
@@ -149,17 +138,19 @@ class _Objects(Generic[T]):
         return data
 
     def from_bytes(self, data: bytes) -> T:
-        try:
-            return self.decoder.decode(data)
-        except (msgspec.MsgspecError, ValueError, RecursionError) as error:
-            raise StructError(str(error)) from error
+        return _read(self.decoder, data)
+
+    def change(self, data: bytes, set: Mapping[str, Any]) -> bytes:
+        """Changes only these fields. Also those that the class does not know are kept."""
+        return self.to_bytes({**_read(self.fields, data), **set})
 
 
-class _Stored:
-    """What collections of objects and files have in common."""
+class _Stored(Generic[T]):
+    """What collections of objects and of files have in common."""
 
     def __init__(self, native: _native.Collection) -> None:
         self._native = native
+        self._keys = dict(key for key in native.keys if key)
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.name!r}>"
@@ -169,15 +160,38 @@ class _Stored:
         """The name that it was created with."""
         return self._native.name
 
-    def delete(self, address: Address) -> None:
-        """Deletes what is at this address. If there is nothing, that is not an error."""
-        changes = _native.Changes()
-        changes.delete(self._native, address)
-        self._native.commit(changes)
+    def delete(self, /, **where: _Key) -> bool:
+        """Deletes the one with these keys, and says whether there was one."""
+        return self._native.delete(self._address(where))
+
+    def _ready(self, value: T, size: int | None, where: Mapping[str, Any]) -> tuple[_Address, bytes | BinaryIO]:
+        """Where a value belongs, and what the store gets for it."""
+        raise NotImplementedError
+
+    def _address(self, where: Mapping[str, Any]) -> _Address:
+        if where.keys() != self._keys.keys():
+            raise TypeError(f"{self.name} needs {' and '.join(self._keys)}")
+        *partition_key, id = (self._key(name, where[name]) for name in self._keys)
+        return (partition_key[0] if partition_key else None, id)
+
+    def _key(self, name: str, value: _Key) -> _Key:
+        type_ = self._keys[name]
+        if type(value) is not type_:
+            raise TypeError(f"{name} has to be {type_.__name__}, not {type(value).__name__}")
+        if isinstance(value, int) and not -(2**63) <= value < 2**63:
+            raise InvalidError(f"{name} has to be between -2^63 and 2^63 - 1")
+        return value
+
+    def _list(self, where: Mapping[str, Any]) -> _native.List:
+        *partition_key, _ = self._keys
+        if where and [*where] != partition_key:
+            by = f"by {partition_key[0]} or " if partition_key else ""
+            raise TypeError(f"{self.name} can only be listed {by}as a whole")
+        return self._native.list(*(self._key(name, value) for name, value in where.items()))
 
 
-class Collection(_Stored, Generic[T]):
-    """A collection of objects of one dataclass, like a table. Made with `Database.create_collection`.
+class Collection(_Stored[T]):
+    """A collection of objects of one dataclass, like a table. Made with `Database.collection`.
 
     The dataclass can change later. Fields that it does not have any more are ignored, and new ones need a
     default. If a field has another name or type, older objects give a `StructError`. `__post_init__` runs
@@ -187,30 +201,60 @@ class Collection(_Stored, Generic[T]):
         super().__init__(native)
         self._objects = objects
 
-    def get(self, address: Address) -> T | None:
-        """The object at this address, or `None` if there is none."""
-        data = self._native.get(address)
+    def get(self, /, **where: _Key) -> T | None:
+        """The object with these keys, or `None` if there is none:
+
+            order = orders.get(user="user1", order_id=17)
+        """
+        data = self._native.get(self._address(where))
         return None if data is None else self._objects.from_bytes(data)
 
-    def get_with_version(self, address: Address) -> tuple[T, Version] | None:
+    def get_with_version(self, /, **where: _Key) -> tuple[T, Version] | None:
         """The same, and which version of the object it is, for `Collection.replace`."""
-        found = self._native.get_with_version(address)
+        found = self._native.get_with_version(self._address(where))
         return None if found is None else (self._objects.from_bytes(found[0]), found[1])
 
-    def put(self, object: T) -> None:
-        """Saves an object. If there is one with the same address, it is replaced.
+    def list(self, /, **where: _Key) -> Iterator[T]:
+        """All objects with this partition key, sorted by ID: `orders.list(user="user1")`.
 
-        This is a commit of its own. To save several objects together, see `Changes`."""
-        changes = Changes()
-        changes.put(self, object)
-        self._native.commit(changes._native)
+        Without it, everything in the collection in any order. That reads the whole database.
+
+        What is saved or deleted meanwhile can be in it or not. The end only comes after everything else. After
+        an error, `next` goes on, and an object that does not fit the dataclass gives a `StructError` once."""
+        # A generator would end after the first error, and look complete.
+        return map(self._objects.from_bytes, self._list(where))
+
+    def insert(self, object: T) -> None:
+        """Saves a new object. If there is one with the same keys already, it raises `ExistsError`."""
+        with _transaction(self._native.commit) as t:
+            t.insert(self, object)
+
+    def put(self, object: T) -> None:
+        """Saves an object. If there is one with the same keys already, it is replaced."""
+        with _transaction(self._native.commit) as t:
+            t.put(self, object)
+
+    def update(self, /, *, set: Mapping[str, Any], **where: _Key) -> None:
+        """Changes some fields of an object, and leaves all others as they are:
+
+            orders.update(user="user1", order_id=17, set={"price": 60})
+
+        If somebody else changes other fields at the same time, both changes are kept. If there is no such
+        object, it raises `NotFoundError`. For a change that depends on the old value, see `replace`."""
+        while True:
+            try:
+                with _transaction(self._native.commit) as t:
+                    t.update(self, set=set, **where)
+                return
+            except ChangedError:
+                pass
 
     def replace(self, object: T, version: Version) -> None:
         """Saves an object, but only if nobody has saved or deleted it since this version was read.
 
         Otherwise, it raises `ChangedError`. Then read it again and try again:
 
-            while found := orders.get_with_version(("user1", "order-17")):
+            while found := orders.get_with_version(user="user1", order_id=17):
                 order, version = found
                 order.price += 1
                 try:
@@ -219,94 +263,138 @@ class Collection(_Stored, Generic[T]):
                 except staticdb.ChangedError:
                     pass
         """
-        changes = Changes()
-        changes.replace(self, object, version)
-        self._native.commit(changes._native)
+        with _transaction(self._native.commit) as t:
+            t.replace(self, object, version)
+
+    def _ready(self, value: T, size: int | None, where: Mapping[str, Any]) -> tuple[_Address, bytes]:
+        of = self._objects.of
+        if type(value) is not of:
+            raise TypeError(f"this has to be of {of.__name__}, not {type(value).__name__}")
+        if where or size is not None:
+            raise TypeError(f"{self.name} needs only the object, which has its keys itself")
+        address = self._address({name: getattr(value, name) for name in self._keys})
+        return address, self._objects.to_bytes(value)
 
 
-class Files(_Stored):
-    """A collection of photos, videos and other files, which are bytes. Made with `Database.create_files`.
+class Files(_Stored[bytes | BinaryIO]):
+    """A collection of photos, videos and other files, which are bytes. Made with `Database.files`.
 
     Large files can be streamed, so they never have to fit in memory."""
 
-    @property
-    def has_partition_key(self) -> bool:
-        """Whether the address of a file is a tuple of a partition key and a key, or just a key."""
-        return self._native.has_partition_key
+    def get(self, /, **where: _Key) -> bytes | None:
+        """The file with these keys, or `None` if there is none. All of it is read into memory:
 
-    def get(self, address: Address) -> bytes | None:
-        """The file at this address, or `None` if there is none. All of it is read into memory."""
-        return self._native.get(address)
+            data = photos.get(user="user1", name="beach.jpg")
+        """
+        return self._native.get(self._address(where))
 
-    def get_stream(self, address: Address) -> BinaryIO | None:
-        """The file at this address to read bit by bit, or `None` if there is none.
+    def get_stream(self, /, **where: _Key) -> BinaryIO | None:
+        """The file with these keys to read bit by bit, or `None` if there is none.
 
         It stays the same even if somebody replaces or deletes the file meanwhile. Use it with `with`,
         because an open one takes memory that others may wait for:
 
-            with videos.get_stream("beach.mp4") as video:
-                shutil.copyfileobj(video, output)
+            with photos.get_stream(user="user1", name="beach.jpg") as photo:
+                shutil.copyfileobj(photo, output)
         """
-        stream = self._native.get_stream(address)
+        stream = self._native.get_stream(self._address(where))
         return None if stream is None else io.BufferedReader(_Reader(stream), _READ)
 
-    def put(self, address: Address, data: bytes | BinaryIO) -> None:
-        """Saves a file, from bytes or from an open file. If there is one with the same address, it is
-        replaced. This is a commit of its own."""
-        changes = Changes()
-        changes.set(self, address, data if isinstance(data, bytes) else self.upload(address, data))
-        self._native.commit(changes._native)
+    def list(self, /, **where: _Key) -> Iterator[dict[str, Any]]:
+        """The keys and sizes of files, like `{"user": "user1", "name": "beach.jpg", "size": 1234}`.
+        They are not read. Everything else is the same as for `Collection.list`."""
+        names = [*self._keys, "size"]
+        return map(lambda file: dict(zip(names, file)), self._list(where))
 
-    def upload(self, address: Address, file: BinaryIO, size: int | None = None) -> Upload:
-        """Writes an open file to the disk, to save it with other changes. Nobody can see it until
-        it is committed with `Changes.set`.
+    def insert(self, file: bytes | BinaryIO, /, *, size: int | None = None, **where: _Key) -> None:
+        """Saves a new file, from bytes or from an open file:
 
-        Give the size if it is known. Then there is certain to be room for all of it, and a file that ends
-        too early is noticed."""
-        return self._native.upload(address, file, size)
+            photos.insert(file, user="user1", name="beach.jpg")
+
+        If there is one with the same keys already, it raises `ExistsError`. Give the size if it is known. Then
+        there is certain to be room for all of it, and a file that ends too early is noticed."""
+        with _transaction(self._native.commit) as t:
+            t.insert(self, file, size=size, **where)
+
+    def put(self, file: bytes | BinaryIO, /, *, size: int | None = None, **where: _Key) -> None:
+        """The same, but if there is one with the same keys already, it is replaced."""
+        with _transaction(self._native.commit) as t:
+            t.put(self, file, size=size, **where)
+
+    def _ready(
+        self, value: bytes | BinaryIO, size: int | None, where: Mapping[str, Any]
+    ) -> tuple[_Address, bytes | BinaryIO]:
+        if size is not None and isinstance(value, bytes):
+            value = io.BytesIO(value)  # The store only checks the size of what it reads.
+        return self._address(where), value
 
 
-class Changes:
-    """Changes that are saved together or not at all, with `Database.commit`.
+class Transaction:
+    """Changes that are saved together or not at all. Made with `Database.transaction`.
+
+        with db.transaction() as t:
+            t.insert(orders, order)
+            t.update(users, name="user1", set={"last_order": 17})
+            t.insert(photos, file, user="user1", name="beach.jpg")
+
+    They are saved at the end of the `with` block. After an exception in it, nothing is saved. Until then,
+    nobody can see them, and `get` gives what was there before.
 
     They can be in several collections, but all of them have to have the same partition key. In a
-    collection without partition keys, the key itself counts as one.
+    collection without partition keys, the ID itself counts as one. Each object can be changed only once."""
 
-        changes = staticdb.Changes()
-        changes.put(orders, order)
-        changes.delete(orders, ("user1", "order-16"))
-        changes.set(photos, "user1", photo)
-        db.commit(changes)
-    """
+    def __init__(self, native: _native.Changes) -> None:
+        self._native = native
 
-    def __init__(self) -> None:
-        self._native = _native.Changes()
+    def insert(self, to: _Stored[T], value: T, /, *, size: int | None = None, **where: _Key) -> None:
+        """Adds a new object or file. If there is one with the same keys already, nothing is saved, and the end
+        raises `ExistsError`. An open file is written to the disk right away, and raises it before that."""
+        address, data = to._ready(value, size, where)
+        self._native.set(to._native, address, data, size, is_new=True)
 
-    def put(self, collection: Collection[T], object: T) -> None:
-        """Adds or replaces an object."""
-        objects = collection._objects
-        data = objects.to_bytes(object)
-        self._native.set(collection._native, objects.address(object), data)
+    def put(self, to: _Stored[T], value: T, /, *, size: int | None = None, **where: _Key) -> None:
+        """Adds or replaces an object or a file."""
+        address, data = to._ready(value, size, where)
+        self._native.set(to._native, address, data, size)
 
-    def replace(self, collection: Collection[T], object: T, version: Version) -> None:
-        """Replaces an object if this is still its current version when the changes are saved. Otherwise,
-        none of them is saved, and the commit raises `ChangedError`. See `Collection.replace`."""
-        objects = collection._objects
-        data, address = objects.to_bytes(object), objects.address(object)
-        # The check comes first, so the object is never replaced without it.
-        self._native.check(collection._native, address, version)
-        self._native.set(collection._native, address, data)
+    def update(self, of: Collection[Any], /, *, set: Mapping[str, Any], **where: _Key) -> None:
+        """Changes some fields of an object, see `Collection.update`. It is read right away. If somebody else
+        changes it before the end, nothing is saved, and the end raises `ChangedError`."""
+        address, objects = of._address(where), of._objects
+        for name in set:
+            if name in of._keys:
+                raise InvalidError(f"{name} cannot change, because it says which one it is")
+            if name not in objects.types:
+                raise InvalidError(f"{objects.of.__name__} has no field {name}")
+        data, version = of._native.get_to_change(address)
+        self._native.replace(of._native, address, objects.change(data, set), version)
 
-    def set(self, files: Files, address: Address, data: bytes | Upload) -> None:
-        """Adds or replaces a file, from bytes or from `Files.upload`. An upload can be used once."""
-        if isinstance(data, Upload):
-            self._native.set_uploaded(files._native, address, data)
-        else:
-            self._native.set(files._native, address, data)
+    def replace(self, of: Collection[T], object: T, version: Version) -> None:
+        """Replaces an object. If this is not its current version at the end, nothing is saved, and the end
+        raises `ChangedError`. See `Collection.replace`."""
+        address, data = of._ready(object, None, {})
+        self._native.replace(of._native, address, data, version)
 
-    def delete(self, collection: Collection[Any] | Files, address: Address) -> None:
+    def delete(self, of: _Stored[Any], /, **where: _Key) -> None:
         """Deletes an object or a file. If there is none, that is not an error."""
-        self._native.delete(collection._native, address)
+        self._native.delete(of._native, of._address(where))
+
+
+def _other_kind(native: _native.Collection) -> InvalidError:
+    both = zip(("partition_key", "id"), native.keys)
+    keys = " and ".join(f'{which}="{key[0]}" ({key[1].__name__})' for which, key in both if key)
+    what = "files" if native.holds_files else "objects"
+    return InvalidError(f"{native.name} is there already, for {what} with {keys}")
+
+
+@contextlib.contextmanager
+def _transaction(commit: Callable[[_native.Changes], None]) -> Iterator[Transaction]:
+    changes = _native.Changes()
+    try:
+        yield Transaction(changes)
+        commit(changes)
+    finally:
+        changes.end()
 
 
 class Database:
@@ -321,45 +409,73 @@ class Database:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def create_collection(self, name: str, of: type[T]) -> Collection[T]:
-        """Creates a collection for the objects of this dataclass. If there is one already with this name
-        and the same kind of keys, this gives that one."""
+    def collection(
+        self, name: str, of: type[T], *, partition_key: str | None = None, id: str | None = None
+    ) -> Collection[T]:
+        """Finds a collection for the objects of this dataclass, or makes it:
+
+            orders = db.collection("orders", Order, partition_key="user", id="order_id")
+
+        These are the names of fields that are `str`, `int` or `bytes`, and an object is found by both of them.
+        All objects with the same partition key are on the same SSD, so they can be listed quickly and changed
+        together. Without a partition key, the ID alone has to be unique.
+
+        If the collection is there already, the names can be left out. They never change, so other ones are an
+        `InvalidError`."""
         objects = _Objects(of)
-        has_partition_key = objects.partition_key is not None
-        return Collection(self._native.create_collection(name, has_partition_key), objects)
+        native = self._open(name, False, objects.key(partition_key), objects.key(id))
+        found = Collection(native, objects)
+        if any(objects.types.get(key) is not type_ for key, type_ in found._keys.items()):
+            raise _other_kind(native)
+        return found
 
-    def create_files(self, name: str, *, partition_key: bool = False) -> Files:
-        """Creates a collection for files. It says whether they have a partition key and a key, like
-        `("user1", "beach.jpg")`, or just a key."""
-        return Files(self._native.create_collection(name, partition_key))
+    def files(
+        self,
+        name: str,
+        *,
+        partition_key: str | _Field | None = None,
+        id: str | _Field | None = None,
+    ) -> Files:
+        """Finds a collection for files, or makes it: `db.files("photos", partition_key="user", id="name")`.
 
-    def collection(self, name: str, of: type[T]) -> Collection[T] | None:
-        """The collection with this name, or `None` if there is none, or if it has another kind of keys
-        than this dataclass."""
-        objects = _Objects(of)
+        The keys are text, or have another type with `id=("photo_id", int)`. Everything else is the same as for
+        `Database.collection`."""
+        keys = ((key, str) if isinstance(key, str) else key for key in (partition_key, id))
+        return Files(self._open(name, True, *keys))
+
+    def _open(
+        self, name: str, holds_files: bool, partition_key: _Field | None, id: _Field | None
+    ) -> _native.Collection:
         native = self._native.collection(name)
-        if native is None or native.has_partition_key != (objects.partition_key is not None):
-            return None
-        return Collection(native, objects)
-
-    def files(self, name: str) -> Files | None:
-        """The files with this name, or `None` if there are none.
-
-        For a collection of objects, this gives their bytes, which are MessagePack."""
-        native = self._native.collection(name)
-        return None if native is None else Files(native)
+        for key in (partition_key, id, *(native.keys if native else ())):
+            if key and key[1] not in (str, int, bytes):
+                raise TypeError(f"{key[0]} is a key, so it has to be str, int or bytes")
+            if key and (key[0] == "set" or key[0] == "size" and holds_files):
+                raise InvalidError(f"a key cannot be called {key[0]}, because that means something else here")
+        if native is None:
+            if id is None:
+                raise InvalidError(f'there is no {name} yet. To make it, give the name of its ID: id="..."')
+            return self._native.create_collection(name, holds_files, partition_key, id)
+        if native.holds_files != holds_files or (partition_key, id) not in ((None, None), native.keys):
+            raise _other_kind(native)
+        return native
 
     def names(self) -> list[str]:
         """The names of all collections, of objects and of files, in order."""
         return self._native.names()
 
-    def delete_collection(self, name: str) -> bool:
+    def drop(self, name: str) -> bool:
         """Deletes a collection and all that is in it, for ever. Gives `False` if there is none."""
-        return self._native.delete_collection(name)
+        return self._native.drop(name)
 
-    def commit(self, changes: Changes) -> None:
-        """Saves all of these changes together or none of them. If it fails, they can be tried again."""
-        self._native.commit(changes._native)
+    def transaction(self) -> contextlib.AbstractContextManager[Transaction]:
+        """For several changes that are saved together or not at all, see `Transaction`:
+
+            with db.transaction() as t:
+                t.delete(orders, user="user1", order_id=16)
+                t.insert(orders, order)
+        """
+        return _transaction(self._native.commit)
 
     def compact(self) -> None:
         """Merges everything, so that replaced and deleted data takes no space any more. That goes on by

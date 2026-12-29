@@ -122,6 +122,12 @@ impl Changes {
         elsewhere
     }
 
+    /// Whether this key is changed.
+    #[must_use]
+    pub fn has(&self, key: &[u8]) -> bool {
+        self.by_key.contains_key(key)
+    }
+
     /// How many keys are changed.
     #[must_use]
     pub fn len(&self) -> usize {

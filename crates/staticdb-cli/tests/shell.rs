@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
-use staticdb::{Changes, Database, Record};
+use staticdb::{Database, Error, Folder, KeyType, Options, Record};
 
 /// An empty folder for one test.
 fn folder(name: &str) -> PathBuf {
@@ -232,13 +232,26 @@ fn a_damaged_file_is_not_copied_out() {
     assert!(!folder.join("new").exists());
 }
 
+/// Collections that the shell creates have these keys.
 #[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
-struct Order {
+struct Note {
     #[partition_key]
-    user: String,
-    #[key]
-    id: String,
+    partition_key: String,
+    #[id]
+    key: String,
     price: u32,
+}
+
+/// Runs this with an open database.
+fn program(folders: &[PathBuf], work: impl AsyncFnOnce(&Database)) {
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    runtime.unwrap().block_on(async {
+        let folders = folders.iter().map(Folder::new);
+        let database = Database::open_with(folders, Options::default());
+        let database = database.await.unwrap();
+        work(&database).await;
+        database.close().await;
+    });
 }
 
 /// Programs and the shell use the same objects, but not at the same time.
@@ -247,35 +260,28 @@ fn programs_read_what_the_shell_has_saved() {
     let folder = folder("programs");
     let folders = ["one", "two"].map(|name| folder.join(name));
     run(&folder, "one two new").unwrap();
-    run(&folder, "one two create orders partition-key").unwrap();
+    run(&folder, "one two create notes partition-key").unwrap();
     has(run(&folder, "one collections"), "missing");
-    let put = ["one", "two", "put", "orders", "user 1", "order-17", ORDER];
+    let note = r#"{"partition_key": "user 1", "key": "note-17", "price": 50}"#;
+    let put = ["one", "two", "put", "notes", "user 1", "note-17", note];
     typed(&folder, &put, "").unwrap();
 
-    let runtime = tokio::runtime::Builder::new_current_thread().build();
-    runtime.unwrap().block_on(async {
-        let folders = folders.iter().map(staticdb::Folder::new);
-        let database = Database::open_with(folders, staticdb::Options::default());
-        let database = database.await.unwrap();
-        let orders = database.collection::<Order>("orders").unwrap();
-        let order = orders.get(("user 1", "order-17")).await.unwrap().unwrap();
-        let (user, id) = ("user 1".to_owned(), "order-17".to_owned());
-        assert_eq!(
-            order,
-            Order {
-                user,
-                id,
-                price: 50
-            }
-        );
-        let id = "order-18".to_owned();
-        orders.put(&Order { id, ..order }).await.unwrap();
+    program(&folders, async |database| {
+        let notes = database.collection::<Note>("notes").await.unwrap();
+        let note = notes.get(("user 1", "note-17")).await.unwrap().unwrap();
+        let (partition_key, key) = ("user 1".to_owned(), "note-17".to_owned());
+        let expected = Note {
+            partition_key,
+            key,
+            price: 50,
+        };
+        assert_eq!(note, expected);
+        let key = "note-18".to_owned();
+        notes.insert(&Note { key, ..note }).await.unwrap();
         has(run(&folder, "one two collections"), "another program");
-        database.commit(Changes::new()).await.unwrap();
-        database.close().await;
     });
-    let get = ["one", "two", "get", "orders", "user 1", "order-18"];
-    let expected = ORDER.replace("17", "18");
+    let get = ["one", "two", "get", "notes", "user 1", "note-18"];
+    let expected = note.replace("17", "18");
     assert_eq!(typed(&folder, &get, "").unwrap(), expected);
 
     assert_eq!(run(&folder, "one two compact").unwrap(), "done");
@@ -284,4 +290,71 @@ fn programs_read_what_the_shell_has_saved() {
     assert!(stores[0].starts_with("store 1: 0.0 of "), "{stores:?}");
     assert!(stores[1].starts_with("store 2: 0.0 of "), "{stores:?}");
     assert_eq!(stores.len(), 2);
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
+struct Order {
+    #[partition_key]
+    user: String,
+    #[id]
+    order_id: i64,
+    price: u32,
+}
+
+/// The shell can read and change what programs have made, whatever types the keys have.
+#[test]
+fn keys_do_not_have_to_be_text() {
+    let folder = folder("numbers");
+    let folders = [folder.join("db")];
+    let order = |order_id, price| Order {
+        user: "user1".to_owned(),
+        order_id,
+        price,
+    };
+    program(&folders, async |database| {
+        let orders = database.collection("orders").await.unwrap();
+        orders.insert(&order(17, 50)).await.unwrap();
+        orders.insert(&order(-5, 50)).await.unwrap();
+        let hashes = database.files("hashes", ("hash", KeyType::Bytes)).await;
+        let hashes = hashes.unwrap();
+        hashes.insert(b"abc", &b"file"[..], None).await.unwrap();
+    });
+    let list = "hashes: a key\norders: a partition key and a key";
+    assert_eq!(run(&folder, "db collections").unwrap(), list);
+    let json = r#"{"user": "user1", "order_id": 17, "price": 50}"#;
+    assert_eq!(run(&folder, "db get orders user1 17").unwrap(), json);
+    let put = ["db", "put", "orders", "user1", "17"];
+    let new = json.replace("50", "60");
+    typed(&folder, &[&put[..], &[&new]].concat(), "").unwrap();
+    assert_eq!(run(&folder, "db get orders user1 17").unwrap(), new);
+    for wrong in [json.replace("17", "18"), json.replace("17", "\"17\"")] {
+        let result = typed(&folder, &[&put[..], &[&wrong]].concat(), "");
+        has(result, "no field of the object is 17,");
+    }
+    for word in ["order-17", "1.5", "", "9223372036854775808"] {
+        let get = ["db", "get", "orders", "user1", word];
+        let problem = format!("{word} is not a whole number");
+        assert_eq!(typed(&folder, &get, "").unwrap_err(), problem);
+    }
+    has(run(&folder, "db get orders user1 18"), "there is nothing");
+    assert_eq!(
+        run(&folder, "db delete orders user1 -5").unwrap(),
+        "deleted"
+    );
+    has(run(&folder, "db get orders user1 -5"), "there is nothing");
+    let file = run(&folder, "db get hashes abc").unwrap();
+    assert!(file.starts_with("a file with 4 bytes"), "{file}");
+    let hash = r#"db put hashes def {"hash":"def"}"#;
+    assert_eq!(run(&folder, hash).unwrap(), "saved");
+    // What the shell creates is not for these structs.
+    run(&folder, "db create others partition-key").unwrap();
+
+    program(&folders, async |database| {
+        let orders = database.collection::<Order>("orders").await.unwrap();
+        let mut all = orders.list("user1").unwrap();
+        assert_eq!(all.next().await.unwrap(), Some(order(17, 60)));
+        assert_eq!(all.next().await.unwrap(), None);
+        let others = database.collection::<Order>("others").await;
+        assert!(matches!(others, Err(Error::Invalid(_))));
+    });
 }

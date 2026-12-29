@@ -15,6 +15,9 @@ use staticdb_types::{Error, Key, Version};
 /// They can be in several collections, but all of them have to have the same partition key. So they
 /// are on the same SSD, and one flush saves them. In a collection without partition keys, the ID
 /// itself counts as one.
+///
+/// Each object can be changed only once. The second change would be based on what is saved, and not on
+/// the first one, so one of them would get lost. A check comes before the change.
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
     /// What all of them have in common. There is nothing yet as long as there are no changes.
@@ -93,6 +96,18 @@ impl Changes {
         })
     }
 
+    /// The commit is only saved if there is no object at this address. Otherwise it gives
+    /// [`Error::Exists`].
+    pub fn check_new<'a>(
+        &mut self,
+        collection: &Collection,
+        address: impl Into<Address<'a>>,
+    ) -> Result<(), Error> {
+        self.change(collection, address.into(), |all, key| {
+            all.checks.add(key, None)
+        })
+    }
+
     /// How many objects are changed.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -115,6 +130,10 @@ impl Changes {
         let key = address.key_in(entry)?;
         entry.check_exists()?;
         let partition_key = partition_key(&key);
+        if self.changes.has(&key) {
+            let problem = "one commit can change an object only once";
+            return Err(Error::Invalid(problem));
+        }
         // The hashes alone could be the same by chance.
         let is_other = |common: &Common| common.partition_key != partition_key;
         if self.common.as_ref().is_some_and(is_other) {

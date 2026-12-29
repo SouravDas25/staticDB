@@ -11,15 +11,15 @@ mod wait;
 #[pyo3::pymodule]
 mod _native {
     #[pymodule_export]
-    use crate::changes::{Changes, Upload, Version};
+    use crate::changes::{Changes, Version};
     #[pymodule_export]
-    use crate::collection::{Collection, Stream};
+    use crate::collection::{Collection, List, Stream};
     #[pymodule_export]
     use crate::database::{Database, Status, open};
     #[pymodule_export]
     use crate::errors::{
-        ChangedError, DamagedError, Error, InvalidError, IoError, LockedError, MissingError,
-        NotSavedError, ResultUnknownError, StoreFullError, StructError, TooLargeError,
-        UnavailableError,
+        ChangedError, DamagedError, Error, ExistsError, InvalidError, IoError, LockedError,
+        MissingError, NotFoundError, NotSavedError, ResultUnknownError, StoreFullError,
+        StructError, TooLargeError, UnavailableError,
     };
 }

@@ -252,19 +252,20 @@ fn judge(
     let mut now = before.clone();
     for ((changes, checks), told) in group.iter().zip(told) {
         let wanted = checks.iter().flat_map(|(wanted, _)| wanted);
-        let holds = wanted.fold(true, |holds, (key, version)| {
-            holds && version_in(&now, key) == *version
-        });
+        let mut wrong = wanted.filter(|(key, version)| version_in(&now, key) != *version);
         match told {
             Told::Saved(_) | Told::Unknown => {
-                assert!(holds, "it was based on something else");
+                assert_eq!(wrong.next(), None, "it was based on something else");
                 last.0 += 1;
                 now = versions_after(&now, std::slice::from_ref(changes), last);
                 if let Told::Saved(version) = told {
                     assert_eq!(*version, Version(last));
                 }
             }
-            Told::Changed => assert!(!holds, "nothing had changed"),
+            Told::Changed | Told::Exists => {
+                // It is about one of those that fail, but nobody may know that about the first one.
+                assert!(wrong.any(|(_, version)| *told == Told::without(*version)));
+            }
             Told::LookAgain => {
                 let (_, since) = checks.as_ref().expect("it has checks");
                 assert!(*since < last_sorted, "the writer could have known");
@@ -274,7 +275,8 @@ fn judge(
         }
     }
     let count = |wanted: fn(&Told) -> bool| told.iter().filter(|told| wanted(told)).count();
-    let is_saved = count(|told| matches!(told, Told::Saved(_) | Told::Changed)) > 0;
+    let is_saved = |told: &_| matches!(told, Told::Saved(_) | Told::Changed | Told::Exists);
+    let is_saved = count(is_saved) > 0;
     let is_unknown = count(|told| matches!(told, Told::Unknown)) > 0;
     let is_missing = count(|told| matches!(told, Told::NotSaved)) > 0;
     let outcomes = [is_saved, is_unknown, is_missing];
@@ -508,7 +510,8 @@ fn live(seed: u64) -> [u64; COUNTS] {
                             for (told, (_, checks)) in told.into_iter().zip(&group) {
                                 let is_saved = matches!(told, Told::Saved(_));
                                 held += u64::from(is_saved && checks.is_some());
-                                changed += u64::from(told == Told::Changed);
+                                let has_changed = matches!(told, Told::Changed | Told::Exists);
+                                changed += u64::from(has_changed);
                                 looked_again += u64::from(told == Told::LookAgain);
                             }
                         }
