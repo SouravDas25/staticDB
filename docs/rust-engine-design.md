@@ -411,7 +411,7 @@ Every SSD already has a small file, `STORE`, that lists all SSDs of the database
 the same list. In memory, they are sorted by name, so finding one never needs an SSD.
 
 ```rust
-let orders = db.create_collection("orders", Keys::WithPartition).await?;
+let orders = store.create_collection("orders", &kind).await?;    // objects or files, and its keys
 ```
 
 A new collection is added to the list, the list gets the next version number, and the whole file is
@@ -434,7 +434,8 @@ written to one SSD after the other, with a flush on each.
 | Writing to an SSD or a flush fails | `ResultUnknown` | It can be tried again at once, and has the same number then. Creating another one finishes this one too |
 | Power cut or crash | None | If it is on one SSD, the next opening finishes it. If not, it does not exist |
 
-Creating the same one again always gives the same number. With another kind of keys, it is an error.
+Creating the same one again always gives the same number. If anything about it is different, the names or types of its
+keys or what it holds, it is an error.
 
 **Why the whole file.** A file that only grows would write less, but it needs its own rules for entries that
 are cut off or only on some SSDs. That was built first and took more than twice as much code. Collections are
@@ -446,7 +447,7 @@ On the test machine, with one SSD:
 | What | Time |
 |---|---|
 | Creating a collection, with one folder | 3 ms |
-| The same with 10,000 collections, which are 280 KB | 5 ms |
+| The same with 10,000 collections, which were 280 KB before keys had names and types | 5 ms |
 | With two folders | 5 ms |
 | Opening a database with 10,000 collections and nothing else | 18 ms |
 
@@ -730,7 +731,8 @@ A review on 2026-12-27 left these to be decided:
 
 ## Planned: simpler commands and API
 
-Decided on 2026-12-29. Only [listing in a disk](#listing) is built yet. The first command line and API worked, but were
+Decided on 2026-12-29. The [disk and the store](#who-does-what) can do their part by now: names and types of keys, numbers, and
+[lists](#listing). The commands and the functions for programs are not built yet. The first command line and API worked, but were
 confusing: keys had to be written twice, nobody could see which value was what, and nothing could be listed. Until the rest is
 built, the sections [Structs](#structs), [Python package](#python-package), [Library API](#library-api) and [Command line](#command-line) describe what
 there is.
@@ -897,6 +899,18 @@ Most of it is there already. The new functions use the [versions](#two-saves-at-
 **Numbers as keys.** A partition key or ID can be a whole number between -2^63 and 2^63 - 1. It is saved as 8 bytes, highest byte
 first, with the top bit flipped. A larger one is refused. So the order of the bytes is the order of the numbers, and 9 comes before 10. Nothing else
 in a [key](#from-a-key-to-its-data) changes. The number 5 and the text `5` are different partition keys.
+A key of another type than its collection has is an error, also bytes instead of text. The store knows the types:
+
+```rust
+let field = |name: &str, ty| KeyField { name: name.into(), ty };
+let kind = Kind {
+    holds: Holds::Objects,                                   // or Holds::Files
+    partition_key: Some(field("user", KeyType::Text)),       // or None
+    id: field("order_id", KeyType::Number),                  // or KeyType::Bytes
+};
+let orders = store.create_collection("orders", &kind).await?;
+let order = orders.get(("user1", 17)).await?;                // bytes, or None
+```
 
 ### Listing
 
@@ -913,9 +927,14 @@ memory, and merges it like merging tables does.
   it by half.
 - **Never incomplete without saying so.** A damaged table, an object that does not fit the class, a closed database or a
   dropped collection ends the list with an error. If a folder is missing, the list of a whole collection fails before it
-  begins.
+  begins. A key on the disk that does not fit the types of its collection is damage, and so is one that no collection can have.
+- **When it was dropped or closed,** what is left of the part in memory still comes, because it was right when it was read. The
+  next part gives the error. A dropped collection is looked for after each part was read, because its objects may be cleared out
+  by then.
+- **After an error,** the next call tries the same place again. So a list can go on if a disk failed only once.
 - **Text is sorted by its bytes,** so `order-10` comes before `order-9`.
-- **Files** are listed with their size, without reading them. Objects over 256 KiB are read one by one.
+- **Files** are listed with their size, without reading them. Objects over 256 KiB are read one by one, each when it is its
+  turn. If one was deleted by then, it is left out.
 - **The cache** is not used. It does not know which objects are missing in it, so a list would have to look into the tables
   anyway. It is not filled either, so a long list does not push out what is read often.
 - **Damage** ends the list, but a list does not mark the table as damaged. Only merging does that. A step of merging that was
@@ -948,19 +967,36 @@ On the test machine, with a million objects of 100 bytes, 100 for each partition
 A list reads 16 KiB of each table at first, and twice as much each time that it needs more, up to 256 KiB. With 256 KiB from the
 start, short lists were two to six times slower.
 
+The store puts the lists of the disks together. It knows which disk has a partition key, and goes through all of them for a whole
+collection:
+
+```rust
+let mut list = orders.list(Some("user1".into()))?;           // or None for everything
+while let Some(order) = list.next().await? {
+    // order.partition_key, order.id, order.size, and order.value, which files do not have
+}
+```
+
+Between two parts, a list keeps neither the database nor its folders open. With the same million objects, all merged, one
+caller gets up to 21,000 lists of a partition key per second through the store, and 16 callers get 145,000. The disk alone gave
+up to 24,700 and 157,000 at the same time. Listing the whole collection took 0.3 s. Reading single objects is as fast as it was
+before keys had types.
+
 ### Who does what
 
 | Crate | New |
 |---|---|
-| `staticdb-disk` | `list` |
-| `staticdb-store` | Collections with the names and types of their keys, numbers in keys, lists over all disks |
+| `staticdb-disk` | `list`. Done |
+| `staticdb-store` | Collections with the names and types of their keys, numbers in keys, lists over all disks. Done |
 | `staticdb`, `staticdb-derive` | The new functions, and `#[id]` |
 | `staticdb-python` | Arguments with names, normal classes |
 | `staticdb-cli` | Reads the sentences, shows tables |
 
 **The files.** Only the list of collections in [`STORE`](#store-file) changes. For each collection, it has the number, whether it holds
-objects or files, whether it is being deleted, and for its one or two keys the name and the type: text, number or bytes. Files get
-format version 10, and databases made before cannot be opened.
+objects or files, whether it is being deleted, and for its one or two keys the name and the type: text, number or bytes. Files have
+format version 10, and databases made before cannot be opened. Until step 14, `staticdb` and the Python package call all keys
+`partition_key` and `key`, with the type bytes, and say that every collection holds objects. They let programs open structs
+as files and the other way round, so the store must not tell them apart yet.
 
 **The HTTP server** can use the same names later: `GET /orders?user=user1&order_id=17`.
 
@@ -969,8 +1005,8 @@ format version 10, and databases made before cannot be opened.
 From the bottom up, each with its own tests and pull request:
 
 12. **Listing in a disk.** Done. A list agrees with a simple model, while others save, tables are merged and the disk fails.
-13. **The store.** Names and types of keys, numbers, and lists over all disks. Format version 10. Done when the tests with random
-    databases use numbers and lists too.
+13. **The store.** Done. Names and types of keys, numbers, and lists over all disks. Files have format version 10. The tests with
+    random databases use collections of all kinds, and compare their lists with a simple model.
 14. **Rust and Python.** The new functions. Done when many threads insert and update the same objects, and no change gets lost.
 15. **The command line.** The sentences and tables, and the new README. Done when every sentence in this section is a test, the ones
     that are refused included.
@@ -1376,7 +1412,7 @@ Every file except `LOCK` starts with these 40 bytes:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Signature: `89 53 44 42 0D 0A 1A 0A` |
-| 8 | 2 | Format version, `9`. Stores with an older one cannot be opened |
+| 8 | 2 | Format version, `10`. Stores with an older one cannot be opened |
 | 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
@@ -1409,8 +1445,12 @@ After the header, `STORE` holds:
 | | 8 | Version of the list of collections. `0` means that the database is still being made |
 | | 4 | Number for the next collection. No number is used twice |
 | | 4 | Number of collections |
-| | | For each collection its number (4), its kind (1), the length of its name (1), and its name in UTF-8. The kind is `1` if it has partition keys or `0` if not, and 2 more while it is being deleted |
+| | | For each collection its number (4), its flags (1), its name, and what is known about its partition key, if it has one, and its ID |
 | | 4 | Checksum of everything after the header |
+
+The flags of a collection are `1` if it holds files, `2` while it is being deleted, and `4` if it has a partition key, added
+together. Of the partition key and the ID, the file has the type (1) and the name. The type is `0` for text, `1` for a whole number
+and `2` for bytes. Each name is its length (1) and its text in UTF-8. Any other flag or type is refused.
 
 Everything before the version is decided when the database is made, and is the same in all folders for ever.
 
@@ -1879,9 +1919,11 @@ Roughly from the top layer down:
 |---|---|---|
 | `staticdb` | `database`, `collection`, `files`, `changes` | What programs use |
 | | `record` | Structs and their bytes |
+| | `keys` | Keys and addresses as programs write them, until step 14 |
 | `staticdb-store` | `database`, `collection`, `changes` | The same for bytes |
 | | `address` | Where an object is, and the key that the disk gets for it |
-| | `collections` | The collections that can be used, by their names |
+| | `listing` | Lists over all disks |
+| | `collections` | What kinds of collections there are, and those that can be used, by their names |
 | | `partitions` | Which partition a key is in, and the table of who has which partition |
 | | `placement` | Who gets a partition in a new database |
 | | `router` | Finds the store for each partition key, and puts commits into the queues |
@@ -2241,6 +2283,15 @@ These need nothing above them:
   any moment. Afterwards the same list works.
 - **Deliberate breaks.** Thirty-two rules were broken, one at a time. The tests noticed thirty-one at once, and the last one after its
   test got larger tables. Fifteen more were chosen by somebody who did not write the code, and all of them were noticed.
+- **Over all disks.** Collections of all 24 kinds with the same partition keys, on one to three disks, with parts of every
+  size. Each list has exactly what belongs to it, in the right order, also with negative numbers. While others save, replace
+  and delete, what stays comes exactly once. The collection is deleted, the database closed or dropped, or a large object
+  replaced in the middle, a folder is missing, and each single read fails once. Keys that nobody can have saved are noticed.
+- **With random databases.** The [test of a whole database](#testing) has lists that go on while everything else happens, and lists
+  everything after each crash.
+- **Deliberate breaks of the store.** Forty-three rules about keys, kinds of collections and lists were broken, one at a
+  time. The tests noticed forty-one at once. One was missed because each disk had only partitions that come after those of the
+  disk before it, so the tests for lists mix them now. The other one was the number of the format version.
 
 **Space limits**
 
@@ -2282,8 +2333,9 @@ These need nothing above them:
 
 **Collections and addresses**
 
-- **Addresses.** Many parts that look alike are put together in every way, in several collections. No two
-  addresses give the same key, and every key can be read back. The longest and the shortest parts, empty
+- **Addresses.** Many parts that look alike are put together in every way, in several collections with keys of all types. No
+  two addresses give the same key, and every key can be read back. Numbers are in order. Every type is refused where another
+  one belongs. The longest and the shortest parts, empty
   ones, and parts that are not text. The same on a whole database, in memory and in sorted tables.
 - **Creating** a collection on one, two and three disks, with a power cut and every kind of failure at
   every step. The program tries again, wants something else or stops. Then the database is opened again,
@@ -2330,7 +2382,7 @@ These need nothing above them:
   values. At each step of each disk, the power of all disks goes off, or one disk fails in one of three
   ways, with free and with nearly full disks. Each commit is there completely or not at all, and
   everything works again afterwards.
-- **A whole database against a simple model.** Collections are created and deleted, commits change several
+- **A whole database against a simple model.** Collections of all kinds are created, deleted and listed, commits change several
   objects in several of them, large values are uploaded for one disk and used on another one, disks are nearly full or
   left out, and each life ends in a crash. Then everything on all disks is compared with the model. 120 of
   them, with six lives each, are part of the usual tests. `WORLDS=<first>..<last>` does
@@ -2362,6 +2414,8 @@ These need nothing above them:
   killed while a collection was created or deleted, or while something was cleared out. All crashes of
   these are simulated.
 - **Lists on a large disk.** The largest one had 185 MB, and everything came from the memory of the operating system.
+- **Many collections with names and types of keys.** With 10,000 of them, `STORE` is about 160 KB larger than when creating
+  one was measured.
 - **Clearing out a large disk.** The largest one had 1 GB. How long it takes with 1 TB, and how much that
   slows down reads that really come from the SSD, was not measured.
 - **A disk that cannot read a table** for another reason than damage leaves it alone until the next number
