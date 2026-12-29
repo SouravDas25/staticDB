@@ -2134,15 +2134,14 @@ two steps, but they are the hardest.
    hashed keys, with the writer thread, an async `commit` and the folder lock. Tested on Windows
    only.
 3. **Page file, sorted tables and manifest.** Done. Data can be larger than memory, and opening
-   replays only recent changes. Tested on Windows only.
+   replays only recent changes.
 4. **Compaction.** Done. Old data no longer takes up space for good, and reads look in only a few
-   tables. Tested on Windows only.
+   tables.
 5. **Large values and space limits.** Done. Large values are streamed in and out with little
    memory, each store stays under its size limit, and a full one can be emptied and used again.
-   Tested on Windows only.
 6. **Several SSDs.** Done. A database uses all SSDs that it gets. The library is split into several crates, and
    was made simpler with [collections, partition keys and structs](#planned-collections-and-partition-keys).
-   Tested on Windows only, and with only one real SSD.
+   Tested with only one real SSD.
 7. **Listing, and simpler commands and API.** Designed, see
    [Planned: simpler commands and API](#planned-simpler-commands-and-api).
    Done when all of a large collection can be listed with little memory, while others save.
@@ -2424,7 +2423,7 @@ These need nothing above them:
 - **A disk that cannot read a table** for another reason than damage leaves it alone until the next number
   or the next opening, and tells nobody.
 - **A review** of collections, opening and clearing out by somebody who did not write them.
-- **Other systems.** Nothing was tried on Linux yet, also not the Python package.
+- **Other systems.** On Linux, only the tests run, on GitHub. Nobody has used it there or measured its speed. Nothing was tried on a Mac.
 
 ## Building on Windows
 
