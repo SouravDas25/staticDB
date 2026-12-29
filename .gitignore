@@ -11,6 +11,10 @@ cmake-build-debug/*
 # Rust build output
 /target
 
+# Python package
+.venv/
+/crates/staticdb-python/python/staticdb/_native*.pyd
+
 # Compiled source #
 ###################
 *.com

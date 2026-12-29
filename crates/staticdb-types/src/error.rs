@@ -84,7 +84,7 @@ impl fmt::Display for Error {
             }
             Self::Changed => f.write_str("nothing was saved, because an object has changed since"),
             Self::Unavailable => f.write_str(
-                "a store is missing or has stopped, and the database must be opened again",
+                "the database is closed, a folder is missing, or it has to be opened again",
             ),
             Self::StoreFull(store) => write!(f, "store {store} is full"),
             Self::Missing(store) => write!(f, "store {store} is missing"),

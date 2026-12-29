@@ -25,6 +25,8 @@ fs4 = "1.1.1"
 getrandom = "0.4.4"
 mimalloc = "3.7.3"
 proc-macro2 = "1.0.112"
+# The same package works with Python 3.10 and everything newer.
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
 quote = "1.0.47"
 rmp-serde = "1.3.1"
 serde = "1.0.230"

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "staticdb"
+description = "A key-value store that never loses a confirmed commit"
+license = "GPL-3.0-only"
+requires-python = ">=3.10"
+dependencies = ["msgspec>=0.23"]
+dynamic = ["version"]
+
+[dependency-groups]
+dev = ["mypy", "pytest"]
+
+[tool.uv]
+# `uv run pytest` builds the package again if something in Rust has changed.
+cache-keys = [{ file = "pyproject.toml" }, { file = "../*/Cargo.toml" }, { file = "../*/src/**/*.rs" }]
+
+[tool.maturin]
+module-name = "staticdb._native"
+python-source = "python"
+
+[tool.mypy]
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
