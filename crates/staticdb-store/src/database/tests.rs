@@ -19,7 +19,6 @@ use staticdb_disk::Upload;
 use staticdb_disk::testing::{NO_LIMIT, SMALL, with_cache};
 use staticdb_files::Disk;
 use staticdb_files::fake::{FakeDisk, Fault};
-use staticdb_types::DataType;
 
 /// Everything small, so that much happens with little data.
 const SMALL_SIZES: Settings = Settings {
@@ -72,7 +71,7 @@ fn set<'a>(
     value: impl Into<Arc<[u8]>>,
 ) -> Changes {
     let mut changes = Changes::new();
-    let result = changes.set(collection, address, value, DataType::Block);
+    let result = changes.set(collection, address, value);
     result.unwrap();
     changes
 }
@@ -95,7 +94,7 @@ fn key_in(database: &Database, store_no: u32, number: u32) -> String {
 
 async fn value(collection: &Collection, address: impl Into<Address<'_>>) -> Option<Vec<u8>> {
     let object = collection.get(address).await.unwrap();
-    object.map(|object| object.bytes.to_vec())
+    object.map(|object| object.to_vec())
 }
 
 /// Two collections with partition keys, and one without.
@@ -122,8 +121,8 @@ async fn a_commit_is_visible_in_all_collections_at_once() {
     let commit = |number: u32| {
         let bytes = number.to_le_bytes();
         let mut changes = set(orders, ("user", "one"), bytes);
-        let note = changes.set(notes, ("user", "one"), bytes, DataType::Block);
-        let profile = changes.set(profiles, "user", bytes, DataType::Block);
+        let note = changes.set(notes, ("user", "one"), bytes);
+        let profile = changes.set(profiles, "user", bytes);
         note.and(profile).unwrap();
         changes
     };
@@ -197,8 +196,7 @@ async fn many_tasks_share_several_stores() {
                     };
                     let value = vec![(task + round) as u8; size];
                     let collection = if number % 2 == 0 { &orders } else { &notes };
-                    let result =
-                        changes.set(collection, (&user, &key), value.clone(), DataType::Block);
+                    let result = changes.set(collection, (&user, &key), value.clone());
                     result.unwrap();
                     objects.push((key, value));
                 }
@@ -294,9 +292,9 @@ async fn an_unknown_result_is_settled_later() {
         let [orders, notes, profiles] = collections(&database).await;
         let user = key_in(&database, 2, 0);
         let mut changes = set(&orders, (&user, "one"), *b"new");
-        let result = changes.set(&notes, (&user, "one"), vec![7; 2000], DataType::Block);
+        let result = changes.set(&notes, (&user, "one"), vec![7; 2000]);
         result.unwrap();
-        let result = changes.set(&profiles, &user, *b"new", DataType::Block);
+        let result = changes.set(&profiles, &user, *b"new");
         result.unwrap();
         disks[1].plan(Fault::Broken(2));
         let error = database.commit(changes).await.unwrap_err();
@@ -339,7 +337,7 @@ async fn an_upload_can_be_used_for_any_key() {
         let upload = orders.upload((&first, "x"), &bytes[..], None).await;
         let key = key_in(&database, to, from);
         let mut changes = Changes::new();
-        let result = changes.set_uploaded(&profiles, &key, upload.unwrap(), DataType::Block);
+        let result = changes.set_uploaded(&profiles, &key, upload.unwrap());
         result.unwrap();
         database.commit(changes).await.unwrap();
         keys.push(key);
@@ -366,7 +364,7 @@ async fn an_upload_can_be_used_for_any_key() {
     let there = plain(&other).await;
     let upload = there.upload("a", &bytes[..], None).await.unwrap();
     let mut changes = Changes::new();
-    let result = changes.set_uploaded(&profiles, "a", upload, DataType::Block);
+    let result = changes.set_uploaded(&profiles, "a", upload);
     result.unwrap();
     let error = database.commit(changes).await.unwrap_err();
     assert!(matches!(error, Error::Invalid(_)), "{error}");

@@ -10,7 +10,7 @@ use crate::collections::{Entry, Keys};
 use crate::problems::{VALUE_TOO_LARGE, in_store};
 use crate::router::Router;
 use staticdb_disk::{Upload, ValueStream};
-use staticdb_types::{Error, Object};
+use staticdb_types::Error;
 
 /// A collection of objects, like a table. Made with [`Database::create_collection`] or found with
 /// [`Database::collection`].
@@ -81,7 +81,7 @@ impl Collection {
     /// * [`Error::Unavailable`]: the folder that has the object is missing, or the database is
     ///   closed.
     /// * [`Error::Io`]: the disk could not be read.
-    pub async fn get(&self, address: impl Into<Address<'_>>) -> Result<Option<Object>, Error> {
+    pub async fn get(&self, address: impl Into<Address<'_>>) -> Result<Option<Arc<[u8]>>, Error> {
         let address = address.into();
         let key = address.key_in(&self.entry)?;
         let router = self.router()?;
@@ -133,12 +133,12 @@ impl Collection {
     /// # use staticdb_store as staticdb;
     /// # async fn example(database: staticdb::Database) -> Result<(), staticdb::Error> {
     /// # let video: &[u8] = &[];
-    /// use staticdb::{Changes, DataType, Keys};
+    /// use staticdb::{Changes, Keys};
     ///
     /// let videos = database.create_collection("videos", Keys::Plain).await?;
     /// let value = videos.upload("beach.mp4", video, None).await?;
     /// let mut changes = Changes::new();
-    /// changes.set_uploaded(&videos, "beach.mp4", value, DataType::label("video/mp4")?)?;
+    /// changes.set_uploaded(&videos, "beach.mp4", value)?;
     /// database.commit(changes).await?;
     /// # Ok(())
     /// # }

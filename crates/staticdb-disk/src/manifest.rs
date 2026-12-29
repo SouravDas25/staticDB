@@ -336,9 +336,9 @@ mod tests {
             })
             .collect();
         let count: u32 = slots.iter().map(|(_, count)| count).sum();
-        // The last block has 36 bytes.
+        // The last block has 32 bytes.
         let blocks = u64::from(count) * 16 - random.below(16) as u64;
-        let size = (blocks - 1) * PIECE as u64 + 36;
+        let size = (blocks - 1) * PIECE as u64 + 32;
         let objects = u32::try_from(random.below(1000)).unwrap();
         TableInfo {
             objects,
@@ -449,8 +449,8 @@ mod tests {
                     hash: KeyHash(6),
                     key: Some((*b"abc").into()),
                 },
-                // 40 blocks, the last one with 36 bytes.
-                place: place_info(OwnerId(7), 159_156, &[(3, 2), (9, 1)]),
+                // 40 blocks, the last one with 32 bytes.
+                place: place_info(OwnerId(7), 159_152, &[(3, 2), (9, 1)]),
             }),
         );
         let mut expected = vec![1, 0, 0, 0, 79, 0, 0, 0, 30, 0, 0, 0, 5, 0, 0, 0];
@@ -459,7 +459,7 @@ mod tests {
         }
         expected.extend_from_slice(b"\x02\0\x03\0\x06\0\0\0\0\0\0\0abc");
         expected.extend_from_slice(&7_u64.to_le_bytes());
-        expected.extend_from_slice(&159_156_u64.to_le_bytes());
+        expected.extend_from_slice(&159_152_u64.to_le_bytes());
         for number in [3_u32, 2, 9, 1] {
             expected.extend_from_slice(&number.to_le_bytes());
         }
@@ -649,7 +649,7 @@ mod tests {
         };
         let mut contents = Contents::new();
         contents.apply(Change::AddTable(good.clone())).unwrap();
-        let other = place_info(OwnerId(1), 36, &[(1, 1)]);
+        let other = place_info(OwnerId(1), 32, &[(1, 1)]);
         let same_place = TableInfo {
             place: other.clone(),
             ..good.clone()
@@ -702,9 +702,9 @@ mod tests {
             let is_whole = [24, 40].contains(&cut);
             assert_eq!(last.is_ok(), is_whole, "cut {cut}");
         }
-        // The last block of a table always has 36 bytes.
+        // The last block of a table always has 32 bytes.
         let wrong_size = TableInfo {
-            place: place_info(OwnerId(1), 37, &[(1, 1)]),
+            place: place_info(OwnerId(1), 33, &[(1, 1)]),
             ..good.clone()
         };
         let more_deletes = TableInfo {

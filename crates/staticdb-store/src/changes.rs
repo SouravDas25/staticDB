@@ -8,7 +8,7 @@ use crate::collection::Collection;
 use crate::collections::{CollectionNo, Entry};
 use crate::router::Router;
 use staticdb_disk::Upload;
-use staticdb_types::{DataType, Error, Key};
+use staticdb_types::{Error, Key};
 
 /// Changes that are saved together or not at all.
 ///
@@ -22,15 +22,15 @@ use staticdb_types::{DataType, Error, Key};
 /// ```no_run
 /// # use staticdb_store as staticdb;
 /// # async fn example(database: staticdb::Database) -> Result<(), staticdb::Error> {
-/// use staticdb::{Changes, DataType, Keys};
+/// use staticdb::{Changes, Keys};
 ///
 /// let orders = database.create_collection("orders", Keys::WithPartition).await?;
 /// let profiles = database.create_collection("profiles", Keys::Plain).await?;
 ///
 /// let mut changes = Changes::new();
-/// changes.set(&orders, ("user1", "order-17"), *b"2 lamps", DataType::Block)?;
+/// changes.set(&orders, ("user1", "order-17"), *b"2 lamps")?;
 /// changes.delete(&orders, ("user1", "order-16"))?;
-/// changes.set(&profiles, "user1", *b"Ana", DataType::Block)?;
+/// changes.set(&profiles, "user1", *b"Ana")?;
 /// database.commit(changes).await?;
 /// # Ok(())
 /// # }
@@ -79,11 +79,10 @@ impl Changes {
         collection: &Collection,
         address: impl Into<Address<'a>>,
         value: impl Into<Arc<[u8]>>,
-        data_type: DataType,
     ) -> Result<(), Error> {
         let value = value.into();
         self.change(collection, address.into(), |changes, key| {
-            changes.set(key, value, data_type)
+            changes.set(key, value)
         })
     }
 
@@ -97,10 +96,9 @@ impl Changes {
         collection: &Collection,
         address: impl Into<Address<'a>>,
         value: Upload,
-        data_type: DataType,
     ) -> Result<(), Error> {
         self.change(collection, address.into(), |changes, key| {
-            changes.set_uploaded(key, value, data_type)
+            changes.set_uploaded(key, value)
         })
     }
 

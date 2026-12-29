@@ -59,7 +59,7 @@ async fn an_idle_store_clears_everything_out() {
             .get(&in_group(number.to_string(), "3/x"))
             .await
             .unwrap();
-        assert_eq!(found.unwrap().bytes.len(), 1000);
+        assert_eq!(found.unwrap().len(), 1000);
     }
     assert_eq!(store.store.cleared(), ClearingNo(3));
     store.close().await;
@@ -183,7 +183,7 @@ async fn use_collections(
             let bytes = random.bytes(size);
             store.commit(set(&key, bytes.clone())).await.unwrap();
             let found = store.get(&key).await.unwrap();
-            assert_eq!(found.unwrap().bytes[..], bytes[..]);
+            assert_eq!(found.unwrap()[..], bytes[..]);
             if random.chance(30) {
                 let mut changes = Changes::new();
                 changes.delete(&key).unwrap();

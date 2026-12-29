@@ -14,7 +14,7 @@ async fn read(store: &Store, key: &str) -> Option<(Vec<u8>, Version)> {
     let found = store.store.get_with_version(key.as_bytes()).await;
     let found = found
         .unwrap()
-        .map(|(object, version)| (object.bytes.to_vec(), version));
+        .map(|(object, version)| (object.to_vec(), version));
     let stream = store
         .store
         .get_stream_with_version(key.as_bytes(), &store.buffers);
@@ -111,7 +111,7 @@ async fn raise(store: &Store, pair: usize, random: &mut Random) -> (u64, Result<
                 Err(error) => return (0, Err(error)),
             };
             if let Some((object, found)) = found {
-                (*number, *version) = (number_in(&object.bytes), Some(found));
+                (*number, *version) = (number_in(&object), Some(found));
             }
             checks.add(key, *version).unwrap();
         }
@@ -131,7 +131,7 @@ async fn raise(store: &Store, pair: usize, random: &mut Random) -> (u64, Result<
             };
             let mut bytes = vec![7; size];
             bytes[..8].copy_from_slice(&new.to_le_bytes());
-            changes.set(key, bytes, DataType::Block).unwrap();
+            changes.set(key, bytes).unwrap();
         }
         match store.save_if(changes, checks).await {
             Err(Error::Changed) => failed = Some(versions),
@@ -152,7 +152,7 @@ async fn numbers(store: &Store) -> [u64; PAIRS] {
     for (pair, number) in numbers.iter_mut().enumerate() {
         let halves = [format!("a{pair}"), format!("b{pair}")];
         let [a, b] = [store.get(&halves[0]).await, store.get(&halves[1]).await];
-        let [a, b] = [a, b].map(|half| half.unwrap().map(|object| number_in(&object.bytes)));
+        let [a, b] = [a, b].map(|half| half.unwrap().map(|object| number_in(&object)));
         assert_eq!(a, b);
         *number = a.unwrap_or(0);
     }
@@ -337,7 +337,7 @@ async fn a_slow_lookup_is_done_again() {
             assert_eq!(target, None);
         } else {
             assert_eq!(result.unwrap(), Version(CommitNo(3)));
-            assert_eq!(target.unwrap().bytes[..], [1; 2 * PART]);
+            assert_eq!(target.unwrap()[..], [1; 2 * PART]);
         }
         wait_for("free slots", || store.shared.unknown_slots() == 0).await;
         Arc::into_inner(store).unwrap().close().await;

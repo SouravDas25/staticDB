@@ -335,7 +335,7 @@ fn a_value_that_is_being_read_keeps_its_room() {
         Answer::Known(found) => found,
         Answer::OnDisk(search) => bench.shared().search(&search, &mut file).unwrap(),
     };
-    let Some((Value::Large(_, value), _)) = found else {
+    let Some((Value::Large(value), _)) = found else {
         panic!("it is large");
     };
     // This read begins before and ends after it.

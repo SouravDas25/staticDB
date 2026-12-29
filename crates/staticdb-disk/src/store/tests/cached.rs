@@ -36,7 +36,7 @@ fn finish(shared: &Shared, answer: Answer, file: &mut PageFile) -> Option<Vec<u8
         Answer::Known(found) => found,
         Answer::OnDisk(search) => shared.search(&search, file).unwrap(),
     };
-    found.map(|(value, _)| read(value, file).bytes.to_vec())
+    found.map(|(value, _)| read(value, file).to_vec())
 }
 
 fn is_cached(store: &Store, key: &str) -> bool {

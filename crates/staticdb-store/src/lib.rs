@@ -32,4 +32,4 @@ pub use collections::Keys;
 pub use database::Database;
 pub use options::{Folder, Options};
 pub use staticdb_disk::{Fill, Recovery, Status, Upload, ValueStream};
-pub use staticdb_types::{DataType, Error, Label, Object};
+pub use staticdb_types::Error;

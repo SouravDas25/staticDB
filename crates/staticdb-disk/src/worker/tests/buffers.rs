@@ -118,7 +118,7 @@ async fn small_values_do_not_wait_for_buffers() {
     assert!(store.get_stream("missing").await.unwrap().is_none());
     // These need none either, because the whole value is in memory.
     store.commit(set("set", large.clone())).await.unwrap();
-    assert!(store.get("large").await.unwrap().unwrap().bytes[..] == large);
+    assert!(store.get("large").await.unwrap().unwrap()[..] == large);
     assert_eq!(store.buffers.in_use(), 2);
 
     // The other ones wait. Nobody knows that this is a small one.
@@ -169,7 +169,7 @@ async fn nothing_old_gets_into_a_value() {
                 // Whether it has a place of its own does not depend on the buffers.
                 let is_large = store.status().large_values > 1;
                 assert_eq!(is_large, count >= PART, "{count}");
-                assert!(store.get("new").await.unwrap().unwrap().bytes[..] == bytes);
+                assert!(store.get("new").await.unwrap().unwrap()[..] == bytes);
                 let stream = store.get_stream("new").await.unwrap().unwrap();
                 assert!(read_all(stream).await.unwrap() == bytes);
             }
@@ -260,7 +260,7 @@ async fn a_buffer_stays_with_its_disk_job() {
     in_time(copy).await.unwrap();
     drop(left);
     other.commit(changes).await.unwrap();
-    assert!(other.get("copy").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(other.get("copy").await.unwrap().unwrap()[..] == bytes);
     wait_for("free slots", || other.shared.unknown_slots() == 0).await;
     other.close().await;
 }
@@ -424,7 +424,7 @@ async fn an_upload_waits_only_for_the_flush_before() {
     let value = upload.await.unwrap();
     assert_eq!(disk.flushes() - before, 4);
     store.commit(uploaded("key", value)).await.unwrap();
-    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(store.get("key").await.unwrap().unwrap()[..] == bytes);
     store.close().await;
 }
 
@@ -476,11 +476,11 @@ async fn a_flush_fails_during_an_upload() {
         assert!(matches!(error, Error::Unavailable), "{error}");
         let error = store.commit(set("other", vec![1])).await.unwrap_err();
         assert!(matches!(error, Error::Unavailable), "{error}");
-        assert!(store.get("key").await.unwrap().unwrap().bytes[..] == old);
+        assert!(store.get("key").await.unwrap().unwrap()[..] == old);
         store.close().await;
         for seed in 0..5 {
             let store = start(&disk.after_power_cut(seed), SMALL).await.unwrap();
-            assert!(store.get("key").await.unwrap().unwrap().bytes[..] == old);
+            assert!(store.get("key").await.unwrap().unwrap()[..] == old);
             assert_eq!(store.shared.unknown_slots(), 0);
             put(&store, "key", &bytes).await;
             store.close().await;

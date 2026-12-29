@@ -15,7 +15,7 @@ use crate::space::Reserve;
 use crate::stored::Stored;
 use staticdb_files::testing::SLOT;
 use staticdb_files::{Disk, OwnerId, PageFile, Place};
-use staticdb_types::{CommitNo, Error, Key, Object, Version};
+use staticdb_types::{CommitNo, Error, Key, Version};
 
 use crate::table::Cursor;
 use crate::wal::Recovery;
@@ -62,9 +62,9 @@ pub const fn with_cache(settings: Settings, seed: u64) -> Settings {
     Settings { cache, ..settings }
 }
 
-pub type Objects = BTreeMap<Key, Object>;
+pub type Objects = BTreeMap<Key, Arc<[u8]>>;
 /// The same with the version of each object.
-pub type Versioned = BTreeMap<Key, (Object, Version)>;
+pub type Versioned = BTreeMap<Key, (Arc<[u8]>, Version)>;
 
 /// The newest change to each key in some layers.
 type Newest = BTreeMap<Key, (CommitNo, Option<Stored>)>;
@@ -183,9 +183,9 @@ pub fn versioned_objects(store: &Store) -> Versioned {
     for (key, (commit_no, stored)) in newest {
         if !clearing.is_needed(&key) {
             // Its large value is gone already, or it still knows it.
-            if let Some(Stored::Large(pointer)) = &stored {
+            if let Some(Stored::Large(owner)) = stored {
                 let values = shared.large.read().unwrap();
-                let value = values.get(shared.hasher.id(&key), pointer.owner);
+                let value = values.get(shared.hasher.id(&key), owner);
                 large_values += usize::from(value.is_some());
             }
             continue;
@@ -195,7 +195,7 @@ pub fn versioned_objects(store: &Store) -> Versioned {
             .resolve(&key, stored)
             .expect("the store knows every large value that is not replaced");
         if let Some((value, version)) = found {
-            large_values += usize::from(matches!(value, Value::Large(..)));
+            large_values += usize::from(matches!(value, Value::Large(_)));
             objects.insert(key, (read(value, &mut file), version));
         }
     }
@@ -251,13 +251,10 @@ pub fn check_readers(store: &Store, keys: impl IntoIterator<Item = Key>) {
 }
 
 /// The whole value.
-pub fn read(value: Value, file: &mut PageFile) -> Object {
+pub fn read(value: Value, file: &mut PageFile) -> Arc<[u8]> {
     match value {
-        Value::Small(object) => object,
-        Value::Large(data_type, large) => Object {
-            data_type,
-            bytes: read_large(&large, file).into(),
-        },
+        Value::Small(bytes) => bytes,
+        Value::Large(large) => read_large(&large, file).into(),
     }
 }
 
@@ -296,7 +293,7 @@ pub fn everything(shared: &Shared) -> Vec<(Key, Option<OwnerId>)> {
     let mut file = shared.open_file().unwrap();
     let mut found = Vec::new();
     let owner = |stored: Option<&Stored>| match stored {
-        Some(Stored::Large(pointer)) => Some(pointer.owner),
+        Some(Stored::Large(owner)) => Some(*owner),
         _ => None,
     };
     let parts = layers.tables.all();

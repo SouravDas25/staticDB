@@ -61,11 +61,11 @@ async fn a_deleted_collection_is_gone_and_all_others_stay() {
     for user in &users {
         let mut changes = set(&orders, (user, "one"), *b"order");
         for (address, value) in [("two", &large[..]), ("three", b"last")] {
-            let result = changes.set(&orders, (user, address), value, DataType::Block);
+            let result = changes.set(&orders, (user, address), value);
             result.unwrap();
         }
-        let note = changes.set(&notes, (user, "one"), *b"note", DataType::Block);
-        let profile = changes.set(&profiles, user, &large[1..], DataType::Block);
+        let note = changes.set(&notes, (user, "one"), *b"note");
+        let profile = changes.set(&profiles, user, &large[1..]);
         note.and(profile).unwrap();
         database.commit(changes).await.unwrap();
     }
@@ -93,8 +93,8 @@ async fn a_deleted_collection_is_gone_and_all_others_stay() {
             let upload = notes.upload((user, "one"), &b"new"[..], None).await;
             let mut changes = Changes::new();
             let address = (user, "one");
-            assert_deleted(changes.set(orders, address, *b"new", DataType::Block));
-            assert_deleted(changes.set_uploaded(orders, address, upload.unwrap(), DataType::Block));
+            assert_deleted(changes.set(orders, address, *b"new"));
+            assert_deleted(changes.set_uploaded(orders, address, upload.unwrap()));
             assert_deleted(changes.delete(orders, address));
             assert!(changes.is_empty());
         }
@@ -214,7 +214,7 @@ async fn commits_wait_until_it_is_decided() {
         let gate = disks[1].hold_only(&[Work::Write]);
         let mut delete = pin!(database.delete_collection("orders"));
         let mut both = set(&notes, (&user, "both"), *b"new");
-        let result = both.set(&orders, (&user, "one"), *b"new", DataType::Block);
+        let result = both.set(&orders, (&user, "one"), *b"new");
         result.unwrap();
         go_on_until_held(delete.as_mut(), &disks[1]).await;
         let mut commit = pin!(database.commit(both));
@@ -347,7 +347,7 @@ async fn nothing_is_confirmed_that_a_missing_disk_could_delete() {
         let [orders, notes, _] = collections(&database).await;
         let user = key_in(&database, 2, 0);
         let mut both = set(&orders, (&user, "one"), *b"value");
-        let result = both.set(&notes, (&user, "one"), *b"value", DataType::Block);
+        let result = both.set(&notes, (&user, "one"), *b"value");
         result.unwrap();
         database.commit(both.clone()).await.unwrap();
         disks[bad].plan(Fault::Fail(step));
@@ -375,7 +375,7 @@ async fn nothing_is_confirmed_that_a_missing_disk_could_delete() {
         let [orders, notes] = ["orders", "notes"].map(|name| database.collection(name).unwrap());
         assert_eq!(value(&orders, (&user, "one")).await.unwrap(), b"value");
         let mut both = set(&notes, (&user, "one"), *b"new");
-        let result = both.set(&orders, (&user, "one"), *b"new", DataType::Block);
+        let result = both.set(&orders, (&user, "one"), *b"new");
         result.unwrap();
         for changes in [both, set(&orders, (&user, "two"), *b"new")] {
             let result = database.commit(changes).await;
@@ -546,14 +546,14 @@ async fn commits_and_deletes_at_the_same_time() {
                 let mut bytes = number.to_le_bytes().to_vec();
                 bytes.resize(size, task as u8);
                 let mut changes = Changes::new();
-                let result = changes.set(&made, &key, bytes, DataType::Block);
+                let result = changes.set(&made, &key, bytes);
                 if result.is_err() {
                     assert_deleted(result);
                     continue;
                 }
                 let before = set(&stays, &key, number.to_le_bytes());
                 database.commit(before).await.unwrap();
-                let result = changes.set(&stays, &key, round.to_le_bytes(), DataType::Block);
+                let result = changes.set(&stays, &key, round.to_le_bytes());
                 result.unwrap();
                 let result = database.commit(changes).await;
                 let is_saved = result.is_ok();
@@ -567,7 +567,7 @@ async fn commits_and_deletes_at_the_same_time() {
                     Ok(found) => {
                         assert!(is_saved, "the collection is there after all");
                         let found = found.expect("it was saved, and nobody has deleted it");
-                        assert_eq!(found.bytes[..4], number.to_le_bytes());
+                        assert_eq!(found[..4], number.to_le_bytes());
                     }
                     result => assert_deleted(result),
                 }

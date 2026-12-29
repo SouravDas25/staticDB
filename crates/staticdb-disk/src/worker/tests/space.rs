@@ -97,7 +97,7 @@ async fn a_full_store_can_be_emptied_and_used_again() {
         assert!(status.refused > 0);
         for number in first..end {
             let object = store.get(&format!("key{number}")).await.unwrap().unwrap();
-            assert!(object.bytes[..] == value(number));
+            assert!(object[..] == value(number));
         }
 
         // A crash changes nothing about that.
@@ -164,7 +164,7 @@ async fn large_values_free_their_space_at_once() {
             Ok(value) => {
                 let mut changes = Changes::new();
                 let key = format!("large{count}");
-                changes.set_uploaded(&key, value, DataType::Block).unwrap();
+                changes.set_uploaded(&key, value).unwrap();
                 store.commit(changes).await.unwrap();
                 count += 1;
             }
@@ -268,7 +268,7 @@ async fn a_disk_filled_by_others_loses_nothing() {
         store.compact().await.unwrap();
         for number in 0..saved {
             let object = store.get(&format!("key{number}")).await.unwrap().unwrap();
-            assert!(object.bytes[..] == value(number));
+            assert!(object[..] == value(number));
         }
     }
     assert!(!store.status().is_stopped);

@@ -229,7 +229,7 @@ impl Store {
             return Vec::new();
         }
         let new = |change: &KeyChange| match change {
-            KeyChange::SetLarge(_, large) => Some(Arc::clone(large)),
+            KeyChange::SetLarge(large) => Some(Arc::clone(large)),
             KeyChange::Set(_) | KeyChange::Delete => None,
         };
         let changes = changes().flat_map(Changes::iter);

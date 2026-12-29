@@ -261,7 +261,7 @@ fn one_of_a_hundred_is_saved() {
         let flushes = disk.flushes();
         let group = (0..100_u8).map(|number| {
             let mut changes = new.map_or_else(|| delete("key"), |new| set("key", new));
-            changes.set("winner", [number], DataType::Block).unwrap();
+            changes.set("winner", [number]).unwrap();
             send(changes, Some(look_up(&store, &[("key", base)])))
         });
         let group = group.collect();
@@ -271,7 +271,7 @@ fn one_of_a_hundred_is_saved() {
         assert!(told[1..].iter().all(|told| *told == Some(Told::Changed)));
         assert_eq!((store.last_saved(), disk.flushes()), (first, flushes + 1));
         let all = versioned_objects(&store);
-        assert_eq!(all[&b"winner"[..]].0.bytes[..], [0]);
+        assert_eq!(all[&b"winner"[..]].0[..], [0]);
         // A gap between the numbers would look like damage now.
         commit(&mut store, &[set("later", b"1")]).unwrap();
         let (store, _) = open(&disk.after_power_cut(1), LARGE).unwrap();

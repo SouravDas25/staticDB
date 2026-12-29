@@ -207,7 +207,7 @@ impl Newest {
             if let Some(last) = self.group.get_mut(key) {
                 *last = Some(Last(match change {
                     Change::Delete => None,
-                    Change::Set(_) | Change::SetLarge(..) => Some(Version(number)),
+                    Change::Set(_) | Change::SetLarge(_) => Some(Version(number)),
                 }));
             }
         }

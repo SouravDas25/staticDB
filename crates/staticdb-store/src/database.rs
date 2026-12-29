@@ -31,7 +31,7 @@ use staticdb_types::Error;
 /// ```no_run
 /// # use staticdb_store as staticdb;
 /// # async fn example() -> Result<(), staticdb::Error> {
-/// use staticdb::{Changes, Database, DataType, Keys};
+/// use staticdb::{Changes, Database, Keys};
 ///
 /// let database = Database::open("my-data").await?;
 /// let users = database.create_collection("users", Keys::Plain).await?;
@@ -39,12 +39,12 @@ use staticdb_types::Error;
 ///
 /// // Both have the partition key `user1`, so they can be saved together.
 /// let mut changes = Changes::new();
-/// changes.set(&users, "user1", *b"Ana", DataType::label("text/plain")?)?;
-/// changes.set(&orders, ("user1", "order-17"), *b"2 lamps", DataType::Block)?;
+/// changes.set(&users, "user1", *b"Ana")?;
+/// changes.set(&orders, ("user1", "order-17"), *b"2 lamps")?;
 /// database.commit(changes).await?;
 ///
 /// let user = users.get("user1").await?.expect("it was just saved");
-/// assert_eq!(&user.bytes[..], b"Ana");
+/// assert_eq!(&user[..], b"Ana");
 /// database.close().await;
 /// # Ok(())
 /// # }

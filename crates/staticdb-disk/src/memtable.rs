@@ -11,8 +11,8 @@ use staticdb_types::{CommitNo, Key, KeyHash, Version};
 
 /// How many changes are added before readers get a turn.
 const TURN: usize = 256;
-/// About how much memory a change takes on top of its key, value and data type. A third of the
-/// tree is empty, and each of its blocks of memory takes a few more bytes than it holds.
+/// About how much memory a change takes on top of its key and value. A third of the tree is empty,
+/// and each of its blocks of memory takes a few more bytes than it holds.
 const CHANGE_MEMORY: usize = (size_of::<Place>() + size_of::<Option<Stored>>()) * 3 / 2 + 40;
 
 /// Where a change is sorted: by hash, then key, then newest first.
@@ -169,13 +169,9 @@ impl Memtable {
 mod tests {
     use super::*;
     use staticdb_types::testing::all_kinds_of_keys;
-    use staticdb_types::{DataType, Object};
 
     fn object(text: &str) -> Option<Stored> {
-        Some(Stored::Small(Object {
-            data_type: DataType::Block,
-            bytes: text.as_bytes().into(),
-        }))
+        Some(Stored::Small(text.as_bytes().into()))
     }
 
     /// An object that was saved by this commit.

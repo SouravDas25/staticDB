@@ -31,7 +31,7 @@ use crate::store::{
 use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
-use staticdb_types::{ClearingNo, CommitNo, Error, Object, Version};
+use staticdb_types::{ClearingNo, CommitNo, Error, Version};
 
 /// How many commits can wait, and how many reads. Past that, callers wait for a place in the
 /// queue.
@@ -347,29 +347,28 @@ impl Store {
     }
 
     /// The object of this key. The whole value is read into memory.
-    pub async fn get(&self, key: &[u8]) -> Result<Option<Object>, Error> {
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Arc<[u8]>>, Error> {
         let found = self.get_with_version(key).await?;
-        Ok(found.map(|(object, _)| object))
+        Ok(found.map(|(bytes, _)| bytes))
     }
 
     /// The same, and which version of the object it is. A save can be based on that, see
     /// [`Store::save_if`].
-    pub async fn get_with_version(&self, key: &[u8]) -> Result<Option<(Object, Version)>, Error> {
-        let Some((value, version)) = self.find(key).await? else {
-            return Ok(None);
-        };
-        let (data_type, value) = match value {
-            Value::Small(object) => return Ok(Some((object, version))),
-            Value::Large(data_type, value) => (data_type, value),
+    pub async fn get_with_version(
+        &self,
+        key: &[u8],
+    ) -> Result<Option<(Arc<[u8]>, Version)>, Error> {
+        let (value, version) = match self.find(key).await? {
+            None => return Ok(None),
+            Some((Value::Small(bytes), version)) => return Ok(Some((bytes, version))),
+            Some((Value::Large(value), version)) => (value, version),
         };
         let read = move |_: &Shared, file: &mut PageFile| {
             let mut bytes = Vec::new();
             file.read_into(&value, 0, usize::MAX, &mut bytes)?;
             Ok(bytes.into())
         };
-        let bytes = self.on_disk(read).await?;
-        let object = Object { data_type, bytes };
-        Ok(Some((object, version)))
+        Ok(Some((self.on_disk(read).await?, version)))
     }
 
     /// The same as a stream. A large value first waits for two of these buffers.
@@ -390,18 +389,15 @@ impl Store {
     ) -> Result<Option<(ValueStream, Version)>, Error> {
         let mut pair = None;
         loop {
-            let Some((value, version)) = self.find(key).await? else {
-                return Ok(None);
-            };
-            let (data_type, value) = match value {
-                Value::Small(object) => {
-                    let stream = ValueStream::small(object);
-                    return Ok(Some((stream, version)));
+            let (value, version) = match self.find(key).await? {
+                None => return Ok(None),
+                Some((Value::Small(bytes), version)) => {
+                    return Ok(Some((ValueStream::small(bytes), version)));
                 }
-                Value::Large(data_type, value) => (data_type, value),
+                Some((Value::Large(value), version)) => (value, version),
             };
             if let Some(pair) = pair {
-                let stream = ValueStream::large(data_type, value, self.disk.clone(), pair);
+                let stream = ValueStream::large(value, self.disk.clone(), pair);
                 return Ok(Some((stream, version)));
             }
             // It is looked up again after waiting. Until then, its room can be used again.

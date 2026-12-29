@@ -2,9 +2,9 @@
 //! design document.
 
 use crate::changes::{Change, Changes, MAX_CHANGES};
-use crate::stored::{Pointer, Stored};
+use crate::stored::Stored;
 use staticdb_files::{Group, PlaceInfo};
-use staticdb_types::{CommitNo, DataType, Input, Key, Object, Problem};
+use staticdb_types::{CommitNo, Input, Key, Problem};
 
 /// The most that the entries of one group can take. One commit always fits.
 pub const MAX_ENTRIES: usize = MAX_CHANGES + ENTRY_HEAD;
@@ -36,25 +36,19 @@ pub fn write_commits<'a>(
 
 fn write_change(out: &mut Vec<u8>, key: &[u8], change: &Change) {
     let mut place = Vec::new();
-    let (kind, data_type, value) = match change {
-        Change::Delete => (DELETE, &DataType::Block, &[][..]),
-        Change::Set(object) => (PUT, &object.data_type, &object.bytes[..]),
-        Change::SetLarge(data_type, large) => {
+    let (kind, value) = match change {
+        Change::Delete => (DELETE, &[][..]),
+        Change::Set(bytes) => (PUT, &bytes[..]),
+        Change::SetLarge(large) => {
             large.info().write(&mut place);
-            (PUT_LARGE, data_type, &place[..])
+            (PUT_LARGE, &place[..])
         }
     };
-    let label = match data_type {
-        DataType::Block => "",
-        label @ DataType::Label(_) => label.as_str(),
-    };
     out.push(kind);
-    out.push(u8::try_from(label.len()).expect("labels are checked when they are made"));
     let key_length = u16::try_from(key.len()).expect("keys are checked by Changes");
     out.extend_from_slice(&key_length.to_le_bytes());
     out.extend_from_slice(&length(value.len()));
     out.extend_from_slice(key);
-    out.extend_from_slice(label.as_bytes());
     out.extend_from_slice(value);
 }
 
@@ -95,38 +89,22 @@ fn read_commit(input: &mut Input<'_>) -> Result<Commit, Problem> {
 /// Gives the key, what is saved for it, and the place of a large value.
 fn read_change(input: &mut Input<'_>) -> Result<(Key, Option<Stored>, Option<PlaceInfo>), Problem> {
     const SHORT: Problem = "a change is cut off";
-    let [kind, label_length] = input.array().ok_or(SHORT)?;
+    let [kind] = input.array().ok_or(SHORT)?;
     let key_length = u16::from_le_bytes(input.array().ok_or(SHORT)?);
     let value_length = input.u32().ok_or(SHORT)? as usize;
     let key = input.take(key_length.into()).ok_or(SHORT)?;
-    let label = input.take(label_length.into()).ok_or(SHORT)?;
     let value = input.take(value_length).ok_or(SHORT)?;
 
     if key.is_empty() {
         return Err("a key is empty");
     }
-    let data_type = if label.is_empty() {
-        DataType::Block
-    } else {
-        str::from_utf8(label)
-            .ok()
-            .and_then(|label| DataType::label(label).ok())
-            .ok_or("a data type is not printable ASCII")?
-    };
     let mut place = None;
     let stored = match kind {
-        PUT => Some(Stored::Small(Object {
-            data_type,
-            bytes: value.into(),
-        })),
-        DELETE if label.is_empty() && value.is_empty() => None,
+        PUT => Some(Stored::Small(value.into())),
+        DELETE if value.is_empty() => None,
         PUT_LARGE => {
             let info = place.insert(PlaceInfo::read(&mut Input(value))?);
-            Some(Stored::Large(Pointer {
-                data_type,
-                owner: info.owner(),
-                size: info.size(),
-            }))
+            Some(Stored::Large(info.owner()))
         }
         _ => return Err("a change is of an unknown kind"),
     };
@@ -152,9 +130,8 @@ mod tests {
 
     fn sample() -> Changes {
         let mut changes = Changes::new();
-        changes.set("empty", *b"", DataType::Block).unwrap();
-        let png = DataType::label("image/png").unwrap();
-        changes.set("photo", *b"\x89PNG", png).unwrap();
+        changes.set("empty", *b"").unwrap();
+        changes.set("photo", *b"\x89PNG").unwrap();
         changes.delete("schlüssel").unwrap();
         changes
     }
@@ -171,26 +148,21 @@ mod tests {
         let info = place_info(OwnerId(77), 200_000, &[(2, 3), (9, 1)]);
         let large = pages.claim(&info).unwrap();
         let mut changes = Changes::new();
-        let text = DataType::label("text").unwrap();
         let upload = Upload(Uploaded::Large(large.into()));
-        changes.set_uploaded("ab", upload, text.clone()).unwrap();
+        changes.set_uploaded("ab", upload).unwrap();
         let mut out = Vec::new();
         write_commit_group(&mut out, 7, [(CommitNo(9), &changes)]);
         // The change follows the heads of the group and the entry.
-        assert_eq!(out.len(), 40 + 8 + 2 + 4 + 32);
-        assert_eq!(out[40..48], [3, 4, 2, 0, 32, 0, 0, 0]);
-        assert_eq!(&out[48..54], b"abtext");
-        assert_eq!(out[54..62], 77_u64.to_le_bytes());
-        assert_eq!(out[62..70], 200_000_u64.to_le_bytes());
+        assert_eq!(out.len(), 40 + 7 + 2 + 32);
+        assert_eq!(out[40..47], [3, 2, 0, 32, 0, 0, 0]);
+        assert_eq!(&out[47..49], b"ab");
+        assert_eq!(out[49..57], 77_u64.to_le_bytes());
+        assert_eq!(out[57..65], 200_000_u64.to_le_bytes());
         let numbers = [2_u32, 3, 9, 1].map(u32::to_le_bytes).concat();
-        assert_eq!(out[70..], numbers);
+        assert_eq!(out[65..], numbers);
 
         let commits = read_commits(&Group::read(&out, MARKER).unwrap()).unwrap();
-        let expected = Stored::Large(Pointer {
-            data_type: text,
-            owner: OwnerId(77),
-            size: 200_000,
-        });
+        let expected = Stored::Large(OwnerId(77));
         let change = ((*b"ab").into(), Some(expected), Some(info));
         assert_eq!(commits[0].changes, [change]);
     }
@@ -206,22 +178,21 @@ mod tests {
     #[test]
     fn the_layout_matches_the_design() {
         let mut changes = Changes::new();
-        let text = DataType::label("text").unwrap();
-        changes.set("ab", *b"xyz", text).unwrap();
+        changes.set("ab", *b"xyz").unwrap();
         let mut out = Vec::new();
         write_commit_group(&mut out, 7, [(CommitNo(9), &changes)]);
 
-        assert_eq!(out.len(), 24 + 16 + 8 + 2 + 4 + 3);
+        assert_eq!(out.len(), 24 + 16 + 7 + 2 + 3);
         assert_eq!(out[0..8], MARKER);
-        assert_eq!(out[12..16], 33_u32.to_le_bytes());
+        assert_eq!(out[12..16], 28_u32.to_le_bytes());
         assert_eq!(out[16..24], 7_u64.to_le_bytes());
         // The entry.
         assert_eq!(out[24..32], 9_u64.to_le_bytes());
         assert_eq!(out[32..36], [1, 0, 0, 0]);
-        assert_eq!(out[36..40], 17_u32.to_le_bytes());
+        assert_eq!(out[36..40], 12_u32.to_le_bytes());
         // The change.
-        assert_eq!(out[40..48], [1, 4, 2, 0, 3, 0, 0, 0]);
-        assert_eq!(&out[48..], b"abtextxyz");
+        assert_eq!(out[40..47], [1, 2, 0, 3, 0, 0, 0]);
+        assert_eq!(&out[47..], b"abxyz");
     }
 
     #[test]
@@ -252,7 +223,7 @@ mod tests {
         for (number, key) in keys.iter().enumerate() {
             match number % 3 {
                 0 => changes.delete(key).unwrap(),
-                _ => changes.set(key, &key[1..], DataType::Block).unwrap(),
+                _ => changes.set(key, &key[1..]).unwrap(),
             }
         }
         let mut out = Vec::new();
@@ -282,7 +253,7 @@ mod tests {
         // The key is the last byte. Now it is cut off, and both lengths say so.
         out.pop();
         out[12] -= 1;
-        out[ENTRY_HEAD + 2] = 0;
+        out[ENTRY_HEAD + 1] = 0;
         assert_eq!(read(&out), Err("a key is empty"));
     }
 

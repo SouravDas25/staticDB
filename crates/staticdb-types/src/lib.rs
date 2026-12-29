@@ -1,4 +1,4 @@
-//! What all parts of StaticDB talk about: keys and their hashes, objects, and errors.
+//! What all parts of StaticDB talk about: keys and their hashes, versions, and errors.
 //!
 //! Nothing here touches a file. Only `staticdb` is meant for programs. This crate can change at
 //! any time.
@@ -21,5 +21,5 @@ pub use error::Error;
 pub use hash::{
     Bound, HashedKey, KeyHash, KeyHasher, KeyId, key_with_field, read_bound, split_key, write_bound,
 };
-pub use object::{ClearingNo, CommitNo, DataType, Key, Label, MAX_KEY, Object, Version, check_key};
+pub use object::{ClearingNo, CommitNo, Key, MAX_KEY, Version, check_key};
 pub use partition::Partition;

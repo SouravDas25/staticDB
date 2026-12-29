@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::buffers::Buffer;
 use crate::store::Shared;
 use staticdb_files::{PageFile, Place};
-use staticdb_types::{DataType, Error, Object};
+use staticdb_types::Error;
 
 /// Work for a disk thread.
 pub type DiskJob = Box<dyn FnOnce(&Shared, &mut PageFile) + Send>;
@@ -53,7 +53,6 @@ pub const fn no_answer(_: oneshot::error::RecvError) -> Error {
 /// meanwhile. Everything before that was right.
 #[derive(Debug)]
 pub struct ValueStream {
-    data_type: DataType,
     size: u64,
     /// What is in memory, and how much of it has been passed on.
     part: Part,
@@ -81,18 +80,16 @@ struct Rest {
 }
 
 impl ValueStream {
-    pub fn small(object: Object) -> Self {
+    pub fn small(bytes: Arc<[u8]>) -> Self {
         Self {
-            size: object.bytes.len() as u64,
-            data_type: object.data_type,
-            part: Part::Whole(object.bytes),
+            size: bytes.len() as u64,
+            part: Part::Whole(bytes),
             at: 0,
             rest: None,
         }
     }
 
     pub fn large(
-        data_type: DataType,
         value: Arc<Place>,
         jobs: mpsc::WeakUnboundedSender<DiskJob>,
         [first, second]: [Buffer; 2],
@@ -107,17 +104,10 @@ impl ValueStream {
         rest.request(first);
         Self {
             size: rest.value.size(),
-            data_type,
             part: Part::Loaded(second),
             at: 0,
             rest: Some(rest),
         }
-    }
-
-    /// What the bytes are.
-    #[must_use]
-    pub const fn data_type(&self) -> &DataType {
-        &self.data_type
     }
 
     /// How many bytes the whole value has.

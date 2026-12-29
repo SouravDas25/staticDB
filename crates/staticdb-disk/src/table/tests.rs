@@ -76,7 +76,6 @@ fn scan(table: &Arc<Table>, start: &Bound, file: &mut PageFile) -> Vec<(Key, Fou
 
 fn random_objects(random: &mut Random, count: usize, sizes: Sizes) -> Objects {
     let hasher = hasher();
-    let labels = ["block", "text/plain", "image/png", "x"];
     let mut objects = Objects::new();
     for number in 0..count {
         let (key, value) = sizes(random);
@@ -88,18 +87,10 @@ fn random_objects(random: &mut Random, count: usize, sizes: Sizes) -> Objects {
             2 => joined(&[&odd, &b"\xFE".repeat(key)]),
             _ => joined(&[&text, &b"k".repeat(key)]),
         };
-        let data_type = DataType::label(labels[random.below(4)]).unwrap();
         let stored = match random.below(20) {
             0 | 1 => None,
-            2 => Some(Stored::Large(Pointer {
-                data_type,
-                owner: OwnerId(random.next()),
-                size: random.next(),
-            })),
-            _ => Some(Stored::Small(Object {
-                data_type,
-                bytes: random.bytes(value).into(),
-            })),
+            2 => Some(Stored::Large(OwnerId(random.next()))),
+            _ => Some(Stored::Small(random.bytes(value).into())),
         };
         let commit_no = CommitNo(FIRST.0 + random.below(1_000_000) as u64);
         objects.insert((hasher.hash(&key), key), Found { commit_no, stored });
@@ -203,12 +194,8 @@ fn any_bytes_can_be_a_key() {
     let objects: Objects = all_kinds_of_keys()
         .into_iter()
         .map(|key| {
-            let stored = random.chance(80).then(|| {
-                Stored::Small(Object {
-                    data_type: DataType::Block,
-                    bytes: random.bytes(20).into(),
-                })
-            });
+            let is_there = random.chance(80);
+            let stored = is_there.then(|| Stored::Small(random.bytes(20).into()));
             let commit_no = FIRST;
             ((hasher.hash(&key), key), Found { commit_no, stored })
         })
@@ -219,6 +206,52 @@ fn any_bytes_can_be_a_key() {
     check(&disk, &table, &objects);
 }
 
+#[test]
+fn the_layout_matches_the_design() {
+    let value = Stored::Small(b"xyz"[..].into());
+    let all = [
+        // The kind, the length of the key, the distance from the first commit, and for a value its
+        // length.
+        ("a", Some(value), &b"\x01\x01\x05\x03axyz"[..]),
+        ("bc", None, b"\x02\x02\x05bc"),
+        (
+            "d",
+            Some(Stored::Large(OwnerId(77))),
+            b"\x03\x01\x05d\x4D\0\0\0\0\0\0\0",
+        ),
+    ];
+    let hash = |key: &str| hasher().hash(key.as_bytes());
+    let (mut objects, mut sorted) = (Objects::new(), BTreeMap::new());
+    for (key, stored, bytes) in all {
+        let commit_no = CommitNo(FIRST.0 + 5);
+        objects.insert((hash(key), key.into()), Found { commit_no, stored });
+        sorted.insert(hash(key), bytes);
+    }
+    let disk = FakeDisk::new(1);
+    let table = build(&new_pages(&disk), &objects).unwrap();
+    let (first, bytes) = (sorted.keys().next().unwrap(), sorted.values());
+    let mut expected = [&[0, 0], &bytes.copied().collect::<Vec<_>>().concat()[..]].concat();
+    let size = expected.len() as u64 - 2;
+    expected.resize(BLOCK, 0);
+    // The index has one block, without a key. The filter has 10 bits for each key.
+    expected.extend_from_slice(&[1, 0]);
+    expected.extend_from_slice(&first.0.to_le_bytes());
+    let hashes: Vec<_> = objects
+        .keys()
+        .map(|(_, key)| hasher().with_hashes(key).whole)
+        .collect();
+    expected.extend_from_slice(&Filter::new(&hashes).0);
+    expected.resize(2 * BLOCK, 0);
+    expected.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+    expected.extend_from_slice(&size.to_le_bytes());
+    expected.extend_from_slice(&FIRST.0.to_le_bytes());
+    expected.extend_from_slice(&[10, 0, 0, 0, 4, 0, 0, 0]);
+    let mut found = Vec::new();
+    let result = disk_file(&disk).read_into(&table.place, 0, usize::MAX, &mut found);
+    result.unwrap();
+    assert!(found == expected);
+}
+
 /// A small object costs few bytes on top of its key and value.
 #[test]
 fn small_objects_take_little_space() {
@@ -227,11 +260,7 @@ fn small_objects_take_little_space() {
     let mut objects = Objects::new();
     for number in 0..100_000_u64 {
         let key = Key::from(format!("key{number:017}").as_bytes());
-        let data_type = DataType::label("application/json").unwrap();
-        let stored = Some(Stored::Small(Object {
-            data_type,
-            bytes: Arc::clone(&bytes),
-        }));
+        let stored = Some(Stored::Small(Arc::clone(&bytes)));
         let commit_no = CommitNo(FIRST.0 + number);
         objects.insert((hasher.hash(&key), key), Found { commit_no, stored });
     }

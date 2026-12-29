@@ -7,7 +7,7 @@ use staticdb_types::testing::Random;
 
 fn uploaded(collection: &Collection, key: &str, value: Upload) -> Changes {
     let mut changes = Changes::new();
-    let result = changes.set_uploaded(collection, key, value, DataType::Block);
+    let result = changes.set_uploaded(collection, key, value);
     result.unwrap();
     changes
 }

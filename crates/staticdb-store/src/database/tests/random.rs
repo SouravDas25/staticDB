@@ -226,9 +226,9 @@ impl World {
                 if here != there && value.len() >= SMALL.most_small {
                     copied.insert(key.clone());
                 }
-                changes.set_uploaded(collection, address, upload, DataType::Block)
+                changes.set_uploaded(collection, address, upload)
             } else {
-                changes.set(collection, address, value.clone(), DataType::Block)
+                changes.set(collection, address, value.clone())
             };
             result.unwrap();
             changed.insert(key, Some(value));
@@ -282,7 +282,7 @@ impl World {
             let address = address_in(&collection, &first, &second);
             let key = address.key_in(collection.entry()).unwrap();
             let found = match collection.get(address).await {
-                Ok(found) => found.map(|object| object.bytes.to_vec()),
+                Ok(found) => found.map(|object| object.to_vec()),
                 Err(Error::Unavailable) if can_be_missing => continue,
                 Err(error) => panic!("{error}"),
             };
@@ -318,7 +318,7 @@ impl World {
                 assert!(numbers.contains(&number), "a collection is not in the list");
                 let expected = quiet.table.find(address.partition_key()).unwrap();
                 assert_eq!(at, expected, "an object is on the wrong disk");
-                found.insert(key, object.bytes.to_vec());
+                found.insert(key, object.to_vec());
             }
         }
         for changed in std::mem::take(&mut self.maybe) {
