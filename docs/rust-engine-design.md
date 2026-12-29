@@ -730,9 +730,9 @@ A review on 2026-12-27 left these to be decided:
 
 ## Planned: simpler commands and API
 
-Decided on 2026-12-29, and not built yet. The first command line and API worked, but were confusing: keys had to be
-written twice, nobody could see which value was what, and nothing could be listed. Until this is built, the sections
-[Structs](#structs), [Python package](#python-package), [Library API](#library-api) and [Command line](#command-line) describe what
+Decided on 2026-12-29. Only [listing in a disk](#listing) is built yet. The first command line and API worked, but were
+confusing: keys had to be written twice, nobody could see which value was what, and nothing could be listed. Until the rest is
+built, the sections [Structs](#structs), [Python package](#python-package), [Library API](#library-api) and [Command line](#command-line) describe what
 there is.
 
 **Every command is one sentence:** what to do, on which collection, which one, and what changes.
@@ -906,26 +906,47 @@ memory, and merges it like merging tables does.
 
 - **In parts.** Each part has up to 1,000 objects or 256 KiB. It is read by a disk thread and copied, and then nothing is held
   any more. The next part starts after the last ID. So a slow reader keeps no table and no memory busy, and a list of any
-  length needs little memory.
+  length needs little memory. A part also ends after it went through 8 MiB, because very many deleted objects can lie between
+  two others. So a part can be empty although there is more. In a test with a million tiny deletes, none took over 30 ms.
 - **What a list promises.** Everything that is there all the time comes exactly once. What is saved or deleted meanwhile can be
-  in it or not. It is not a picture of one moment, so a transaction can be in it by half.
+  in it or not, always with a value that it had during the list. It is not a picture of one moment, so a transaction can be in
+  it by half.
 - **Never incomplete without saying so.** A damaged table, an object that does not fit the class, a closed database or a
   dropped collection ends the list with an error. If a folder is missing, the list of a whole collection fails before it
   begins.
 - **Text is sorted by its bytes,** so `order-10` comes before `order-9`.
 - **Files** are listed with their size, without reading them. Objects over 256 KiB are read one by one.
-- **The cache** is used, but not filled, so a long list does not push out what is read often.
+- **The cache** is not used. It does not know which objects are missing in it, so a list would have to look into the tables
+  anyway. It is not filled either, so a long list does not push out what is read often.
+- **Damage** ends the list, but a list does not mark the table as damaged. Only merging does that. A step of merging that was
+  chosen just before would otherwise put the table into a level where it hides other objects.
 - **A whole collection** has no such place, because the partition keys of all collections are mixed. So `get orders` reads
   everything on every SSD, one after the other, and leaves out what belongs to others. With 1 TB, that takes many
   minutes. It is fine for small databases, for the shell and for copying everything, and nothing that a program should
   do for each request.
 
-The layer of the disk gets one new function. It still knows only bytes:
+The layer of the disk has one new function. It still knows only bytes:
 
 ```rust
-// Everything that begins with these bytes, or everything at all, after this key.
-disk.list(start, after).await?;      // one part: keys with their values, or with the size of large ones
+Listing::Prefix(bytes)               // everything that begins with these bytes, which have the whole partition key
+Listing::Only(function)              // everything on the disk for which this function gives true
+
+let part = disk.list(&listing, after).await?;
+part.objects                         // keys with their values, or with the size of large ones
+part.next                            // the next part comes after this key, or there is none
 ```
+
+On the test machine, with a million objects of 100 bytes, 100 for each partition key. All files were in the memory of Windows:
+
+| What | All merged | With 10 new tables |
+|---|---|---|
+| Lists of one partition key per second, one caller | 25,000 | 7,400 |
+| The same with 16 callers | 145,000 | 22,000 |
+| The first list after opening | 0.9 ms | 1.9 ms |
+| Going through everything for one object of 100 | 1,500 MB/s | 550 MB/s |
+
+A list reads 16 KiB of each table at first, and twice as much each time that it needs more, up to 256 KiB. With 256 KiB from the
+start, short lists were two to six times slower.
 
 ### Who does what
 
@@ -947,7 +968,7 @@ format version 10, and databases made before cannot be opened.
 
 From the bottom up, each with its own tests and pull request:
 
-12. **Listing in a disk.** Done when a list agrees with a simple model, while others save, tables are merged and the disk fails.
+12. **Listing in a disk.** Done. A list agrees with a simple model, while others save, tables are merged and the disk fails.
 13. **The store.** Names and types of keys, numbers, and lists over all disks. Format version 10. Done when the tests with random
     databases use numbers and lists too.
 14. **Rust and Python.** The new functions. Done when many threads insert and update the same objects, and no change gets lost.
@@ -1869,7 +1890,7 @@ Roughly from the top layer down:
 | `staticdb-disk` | `worker` | A store's threads and queues. This is the store that others use |
 | | `stream` | Values as streams, for upload and download |
 | | `buffers` | The pool of buffers for streams |
-| | `store` | A store's logic: `opening` and recovery, `commits`, their `checks`, `clearing`, and in `shared` reading, saving tables and merging |
+| | `store` | A store's logic: `opening` and recovery, `commits`, their `checks`, `clearing`, `listing`, and in `shared` reading, saving tables and merging |
 | | `clearing` | Asks for keys whether they are still needed, and what is known about each table |
 | | `compaction` | Chooses and merges sorted tables |
 | | `levels` | Which sorted tables there are, and which of them can hold a key |
@@ -1901,7 +1922,7 @@ and one writer can save many commits with one flush.
 | HTTP, traffic between machines, Raft, timeouts | Tokio |
 | Waiting for a commit or a read | Tokio |
 | WAL | 1 writer thread per store |
-| Reading slots, and writing uploads | 16 disk threads per store, each with `pages.dat` opened for itself |
+| Reading slots, lists, and writing uploads | 16 disk threads per store, each with `pages.dat` opened for itself |
 | Flushing uploads | 1 thread per store. All uploads that wait at the same time share one flush |
 | Saving full memory tables | 1 thread per store. A second one puts the objects in the cache meanwhile |
 | Merging sorted tables | 1 thread per store, which uses up to 4 more during a step |
@@ -2206,6 +2227,21 @@ These need nothing above them:
 - **Deliberate breaks.** Forty-one rules were broken, one at a time. The tests noticed thirty-four at once,
   and the other seven after tests for them were added or made stricter.
 
+**[Listing](#listing)**
+
+- **Every kind of key,** in one and two memory tables, new tables and levels, with older values and deletes below them. All of it,
+  some of it, each first field and longer beginnings, with parts of every size. Parts that end exactly at the end, and empty ones.
+- **While everything changes.** The random test of a disk always has some lists that go on. Between two of their parts, objects are
+  saved and deleted, tables are saved, merged and cleared out, and the disk fails. Each list is compared with all that was there
+  since it began. By hand, 60,000 lives were done, in which something changed during 164,000 lists.
+- **With threads.** Many tasks list while others replace and delete small and large values. What stays is always there exactly
+  once, and everything else has a value that it had during the list.
+- **A large value goes** right after its key was found: replaced, deleted, or not needed any more.
+- **Never short without an error.** A wrong bit in every block of every table, a disk that fails at each single read, and closing at
+  any moment. Afterwards the same list works.
+- **Deliberate breaks.** Thirty-two rules were broken, one at a time. The tests noticed thirty-one at once, and the last one after its
+  test got larger tables.
+
 **Space limits**
 
 - **Fill it up.** Write until refused. The limit must never be passed, and reads and deletes must
@@ -2325,6 +2361,7 @@ These need nothing above them:
 - **Real crashes of the newer parts.** A test in Python kills a real program while it commits. But none was
   killed while a collection was created or deleted, or while something was cleared out. All crashes of
   these are simulated.
+- **Lists on a large disk.** The largest one had 185 MB, and everything came from the memory of the operating system.
 - **Clearing out a large disk.** The largest one had 1 GB. How long it takes with 1 TB, and how much that
   slows down reads that really come from the SSD, was not measured.
 - **A disk that cannot read a table** for another reason than damage leaves it alone until the next number
