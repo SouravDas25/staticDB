@@ -1,8 +1,9 @@
 //! Structs that can be saved, and their bytes.
 
+use crate::keys::{Address, Keys};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use staticdb_store::{Address, Error, Keys};
+use staticdb_store::Error;
 
 /// A struct that can be saved in a [`Collection`](crate::Collection).
 ///

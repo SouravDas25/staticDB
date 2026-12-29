@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 
 use crate::changes::Changes;
 use crate::collection::Collection;
-use crate::collections::Keys;
+use crate::collections::Kind;
 use crate::opening::{Source, open_stores};
 use crate::router::Router;
 use staticdb_disk::{BufferPool, Recovery, Status};
@@ -108,15 +108,15 @@ impl Database {
         result.await.map_err(stopped)?
     }
 
-    /// Creates a collection with this name. If there is one already with the same kind of keys,
-    /// this gives that one.
+    /// Creates a collection with this name. If there is one already of exactly this kind, this gives
+    /// that one, and any other one is an [`Error::Invalid`].
     ///
     /// Once this returns `Ok`, the collection is on every SSD. If the caller stops waiting, it is
     /// created all the same. After [`Error::ResultUnknown`], it is not there now, but it can be
     /// there once another one was created or deleted, or the database was opened again. Creating
     /// the same one again finishes it.
-    pub async fn create_collection(&self, name: &str, keys: Keys) -> Result<Collection, Error> {
-        let entry = self.router.create_collection(name, keys).await?;
+    pub async fn create_collection(&self, name: &str, kind: &Kind) -> Result<Collection, Error> {
+        let entry = self.router.create_collection(name, kind).await?;
         Ok(Collection::new(&self.router, entry))
     }
 

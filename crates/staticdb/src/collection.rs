@@ -4,8 +4,9 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use crate::changes::Changes;
+use crate::keys::Address;
 use crate::record::{Record, from_bytes};
-use staticdb_store::{Address, Error, Version};
+use staticdb_store::{Error, Version};
 
 /// A collection of structs, like a table. Made with [`Database::create_collection`] or found with
 /// [`Database::collection`].
@@ -52,7 +53,7 @@ impl<T: Record> Collection<T> {
     /// * [`Error::Unavailable`]: the folder that has the struct is missing, or the database is closed.
     /// * [`Error::Io`]: the disk could not be read.
     pub async fn get(&self, address: impl Into<Address<'_>>) -> Result<Option<T>, Error> {
-        let bytes = self.store.get(address).await?;
+        let bytes = self.store.get(address.into()).await?;
         bytes.map(|bytes| from_bytes(&bytes)).transpose()
     }
 
@@ -65,7 +66,7 @@ impl<T: Record> Collection<T> {
         &self,
         address: impl Into<Address<'_>>,
     ) -> Result<Option<(T, Version)>, Error> {
-        let Some((bytes, version)) = self.store.get_with_version(address).await? else {
+        let Some((bytes, version)) = self.store.get_with_version(address.into()).await? else {
             return Ok(None);
         };
         Ok(Some((from_bytes(&bytes)?, version)))

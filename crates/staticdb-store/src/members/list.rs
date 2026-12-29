@@ -4,8 +4,8 @@ use std::io;
 use std::sync::Arc;
 
 use super::{StoreFile, write};
-use crate::address::read_back;
-use crate::collections::{CollectionNo, Entry, Keys};
+use crate::address::split;
+use crate::collections::{CollectionNo, Entry, Kind};
 use staticdb_disk::IsNeeded;
 use staticdb_files::Disk;
 use staticdb_types::{ClearingNo, Error};
@@ -66,9 +66,9 @@ impl List {
         let collections = self.file.collections.iter();
         let there: Vec<_> = collections.map(|one| one.number).collect();
         let next = self.file.next_collection;
-        let is_needed = move |key: &[u8]| match read_back(key) {
+        let is_needed = move |key: &[u8]| match split(key) {
             // The disks still ask this after others were created.
-            Some((number, _)) => number >= next || there.binary_search(&number).is_ok(),
+            Some((_, number, _)) => number >= next || there.binary_search(&number).is_ok(),
             // Nobody knows what this is.
             None => true,
         };
@@ -96,11 +96,11 @@ impl List {
 
     /// Creates a collection. If this works, all in the list can be used. There can be others that
     /// were not finished before.
-    pub fn create(&mut self, name: &str, keys: Keys) -> Result<(), Error> {
+    pub fn create(&mut self, name: &str, kind: &Kind) -> Result<(), Error> {
         self.check_disks()?;
         if let Some(known) = self.find(name) {
             // It was not finished before, but some disks can have it.
-            known.check_keys(keys)?;
+            known.check_kind(kind)?;
         } else {
             let file = &mut self.file;
             if file.collections.len() >= MOST_COLLECTIONS {
@@ -111,7 +111,8 @@ impl List {
             let next = number.0.checked_add(1).map(CollectionNo);
             let problem = "there are no more numbers for collections";
             file.next_collection = next.ok_or(Error::TooLarge(problem))?;
-            file.collections.push(Entry::new(number, keys, name));
+            file.collections
+                .push(Entry::new(number, kind.clone(), name));
         }
         self.save().map_err(Error::ResultUnknown)
     }

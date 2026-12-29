@@ -1,13 +1,15 @@
-//! A whole database against a simple model: collections are created and deleted, commits change
-//! several objects in several of them, disks are left out or nearly full, and every life ends in a
-//! crash. In most of them, a disk fails before that.
+//! A whole database against a simple model: collections of all kinds are created, deleted and listed,
+//! commits change several objects in several of them, disks are left out or nearly full, and every life
+//! ends in a crash. In most of them, a disk fails before that.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::collections::{Quiet, Story};
+use super::deleting::assert_deleted;
 use super::*;
-use crate::address::read_back;
-use crate::collections::CollectionNo;
+use crate::address::{read_back, split};
+use crate::collections::{CollectionNo, Holds};
+use staticdb_disk::ListLimits;
 use staticdb_disk::testing::{Reserve, check_slots, everything, objects};
 use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
 use staticdb_types::{Key, Version};
@@ -57,10 +59,13 @@ pub(super) struct Seen {
     /// Commits with a check that were saved, and those whose object had changed.
     checked: usize,
     changed: usize,
+    /// Lists that went to their end, and those of them during which something changed.
+    listed: usize,
+    moved: usize,
 }
 
 impl Seen {
-    const fn all(self) -> [usize; 14] {
+    const fn all(self) -> [usize; 16] {
         [
             self.saved,
             self.refused,
@@ -76,6 +81,8 @@ impl Seen {
             self.full_lives,
             self.checked,
             self.changed,
+            self.listed,
+            self.moved,
         ]
     }
 }
@@ -92,6 +99,8 @@ pub(super) struct World {
     maybe: Vec<Changed>,
     /// Versions that somebody has read once, and the values that belong to them.
     versions: BTreeMap<Key, (Version, Vec<u8>)>,
+    /// Lists that have begun.
+    lists: Vec<Going>,
     /// Goes into every value, so that no two are the same.
     count: u64,
     pub(super) seen: Seen,
@@ -118,16 +127,110 @@ pub(super) fn pull_the_plug(disks: &[FakeDisk], random: &mut Random) -> Vec<Fake
     disks.iter().map(cut).collect()
 }
 
+/// The bytes of a partition key, or of an ID without one. Most of them fit several types.
 pub(super) fn partition_key(number: usize) -> Key {
     match number {
-        0..12 => format!("user{number}").into_bytes(),
-        12 => ODD_GROUP.into(),
-        _ => odd_key(number - 13),
+        0..4 => format!("user{number}").into_bytes(),
+        // These are as long as numbers.
+        4..12 => format!("user{number:04}").into_bytes(),
+        12..18 => {
+            let number = [i64::MIN, -1, 0, 1, 300, i64::MAX][number - 12];
+            (number ^ i64::MIN).to_be_bytes().into()
+        }
+        18 => ODD_GROUP.into(),
+        _ => odd_key(number - 19),
     }
 }
 
 pub(super) const GROUPS: usize = 24;
 const NAMES: usize = 6;
+
+/// An ID below a partition key.
+fn id(ty: KeyType, number: usize) -> Part<'static> {
+    match ty {
+        KeyType::Text => ["\0", "10", "9", "a", "é"][number].into(),
+        KeyType::Number => [i64::MIN, -1, 0, 9, 10][number].into(),
+        KeyType::Bytes => [&b"\0"[..], b"\0\xFF", b"\x01", b"\xC3", b"\xFF"][number].into(),
+    }
+}
+const IDS: usize = 5;
+
+/// Where something with this partition key is in the collection. There is no such place if it has
+/// another type there.
+fn address_in<'a>(collection: &Collection, first: &'a Key, number: usize) -> Option<Address<'a>> {
+    let kind = collection.kind();
+    Some(match &kind.partition_key {
+        Some(field) => (Part::read(first, field.ty)?, id(kind.id.ty, number)).into(),
+        None => Part::read(first, kind.id.ty)?.into(),
+    })
+}
+
+/// A list that goes on while other things happen.
+struct Going {
+    list: List,
+    collection: Collection,
+    /// The partition key, if it is not a list of everything.
+    first: Option<Key>,
+    /// What each object had since the list began. `None` means that it was not there.
+    values: BTreeMap<Key, Vec<Option<Vec<u8>>>>,
+    found: Vec<Key>,
+}
+
+impl Going {
+    fn has(&self, key: &[u8]) -> bool {
+        let (first, number, _) = split(key).unwrap();
+        let is_first = |expected: &Key| expected == first;
+        number == self.collection.entry().number && self.first.as_ref().is_none_or(is_first)
+    }
+
+    fn change(&mut self, changed: &Changed) {
+        for (key, value) in changed {
+            if self.has(key) {
+                let values = self.values.entry(key.clone());
+                values.or_insert_with(|| vec![None]).push(value.clone());
+            }
+        }
+    }
+
+    /// Gives up to this many objects, and whether it has ended. With an error, it is not at its end.
+    async fn go_on(&mut self, count: usize) -> Result<bool, Error> {
+        for _ in 0..count {
+            let Some(listed) = self.list.next().await? else {
+                self.check_end();
+                return Ok(true);
+            };
+            let key = address_of(&listed).key_in(self.collection.entry()).unwrap();
+            let is_file = self.collection.kind().holds == Holds::Files;
+            let is_right = |value: &Vec<u8>| {
+                let expected = (!is_file).then_some(&value[..]);
+                listed.size == value.len() as u64 && listed.value.as_deref() == expected
+            };
+            let mut values = self.values.get(&key).into_iter().flatten().flatten();
+            assert!(
+                values.any(is_right),
+                "{} {}",
+                key.escape_ascii(),
+                listed.size
+            );
+            if self.first.is_some() {
+                let last = self.found.last();
+                assert!(last.is_none_or(|last| *last < key), "it is not sorted");
+            }
+            self.found.push(key);
+        }
+        Ok(false)
+    }
+
+    /// What was there all the time came exactly once, and nothing came twice.
+    fn check_end(&self) {
+        let found: BTreeSet<_> = self.found.iter().collect();
+        assert_eq!(found.len(), self.found.len(), "something came twice");
+        for (key, values) in &self.values {
+            let was_gone = values.iter().any(Option::is_none);
+            assert!(was_gone || found.contains(key), "{}", key.escape_ascii());
+        }
+    }
+}
 
 impl World {
     /// In every second one, the disks are nearly full.
@@ -148,6 +251,7 @@ impl World {
             sure: Model::new(),
             maybe: Vec::new(),
             versions: BTreeMap::new(),
+            lists: Vec::new(),
             count: 0,
             seen: Seen::default(),
         }
@@ -163,6 +267,7 @@ impl World {
             sure: self.sure.clone(),
             maybe: self.maybe.clone(),
             versions: self.versions.clone(),
+            lists: Vec::new(),
             seen: Seen::default(),
             ..*self
         }
@@ -170,8 +275,31 @@ impl World {
 
     pub(super) async fn open(&self) -> Database {
         let options = some_cache(self.seed);
-        let database = open_with(&self.disks, &self.limits, WITH_RESERVE, options).await;
+        let database = open_with(&self.disks, &self.limits, self.settings(), options).await;
         database.unwrap()
+    }
+
+    /// The parts of lists are normal, or so small that every list needs several.
+    fn settings(&self) -> Settings {
+        let list = match self.seed / 6 % 3 {
+            0 => SMALL.list,
+            1 => ListLimits {
+                objects: 3,
+                ..SMALL.list
+            },
+            _ => ListLimits {
+                read: 2000,
+                ..SMALL.list
+            },
+        };
+        let disk = staticdb_disk::Settings {
+            list,
+            ..WITH_RESERVE.disk
+        };
+        Settings {
+            disk,
+            ..WITH_RESERVE
+        }
     }
 
     fn name(&mut self) -> String {
@@ -180,8 +308,8 @@ impl World {
 
     pub(super) async fn create(&mut self, database: &Database) {
         let name = self.name();
-        let keys = [Keys::Plain, Keys::WithPartition, Keys::WithPartition][self.random.below(3)];
-        let result = self.collections.create_in(database, &name, keys).await;
+        let kind = self.collections.some_kind(&name, &mut self.random);
+        let result = self.collections.create_in(database, &name, &kind).await;
         self.seen.created += usize::from(result.is_ok());
     }
 
@@ -192,7 +320,7 @@ impl World {
         result
     }
 
-    /// One commit with one partition key, in all of the collections that there are.
+    /// One commit with one partition key, in all of the collections where it has the right type.
     pub(super) async fn commit(&mut self, database: &Database) {
         let group = self.random.below(GROUPS);
         self.commit_to(database, group).await;
@@ -200,18 +328,19 @@ impl World {
 
     /// The same with the partition key that has this number.
     pub(super) async fn commit_to(&mut self, database: &Database, group: usize) {
-        let all = database.collections();
+        let first = partition_key(group);
+        let mut all = database.collections();
+        all.retain(|one| address_in(one, &first, 0).is_some());
         if all.is_empty() {
             return;
         }
-        let first = partition_key(group);
         let mut changes = Changes::new();
         let mut changed = Changed::new();
         let mut copied = BTreeSet::new();
         for _ in 0..=self.random.below(6) {
             let collection = &all[self.random.below(all.len())];
-            let second = odd_key(self.random.below(5));
-            let address = address_in(collection, &first, &second);
+            let number = self.random.below(IDS);
+            let address = address_in(collection, &first, number).unwrap();
             let key = address.key_in(collection.entry()).unwrap();
             copied.remove(&key);
             if self.random.chance(25) {
@@ -226,8 +355,11 @@ impl World {
             value.resize(value.len().max(size), self.count as u8);
             let result = if self.random.chance(25) {
                 // It can be uploaded for another address first, which may be on another disk.
-                let other = partition_key(self.random.below(GROUPS));
-                let for_other = address_in(collection, &other, &second);
+                let mut other = partition_key(self.random.below(GROUPS));
+                if address_in(collection, &other, number).is_none() {
+                    other.clone_from(&first);
+                }
+                let for_other = address_in(collection, &other, number).unwrap();
                 let Ok(upload) = collection.upload(for_other, &value[..], None).await else {
                     continue;
                 };
@@ -272,6 +404,9 @@ impl World {
                 let values = changed.values().flatten();
                 let large = values.filter(|value| value.len() >= SMALL.most_small);
                 self.seen.large += large.count();
+                for list in &mut self.lists {
+                    list.change(&changed);
+                }
                 apply(&mut self.sure, changed);
             }
             Err(Error::ResultUnknown(_)) => {
@@ -302,9 +437,10 @@ impl World {
         changes: &mut Changes,
     ) -> Option<(Key, bool)> {
         let known = self.versions.iter().filter_map(|(key, seen)| {
-            let (number, address) = read_back(key)?;
+            let (own, number, _) = split(key)?;
             let collection = all.iter().find(|one| one.entry().number == number)?;
-            (address.partition_key() == *first).then_some((collection, address, key, seen))
+            let address = read_back(key, collection.kind())?;
+            (own == *first).then_some((collection, address, key, seen))
         });
         let known: Vec<_> = known.collect();
         if known.is_empty() {
@@ -329,9 +465,11 @@ impl World {
     /// Reads one object. A commit that is not certain cannot be seen.
     pub(super) async fn read(&mut self, database: &Database, can_be_missing: bool) {
         let first = partition_key(self.random.below(GROUPS));
-        let second = odd_key(self.random.below(5));
+        let number = self.random.below(IDS);
         for collection in database.collections() {
-            let address = address_in(&collection, &first, &second);
+            let Some(address) = address_in(&collection, &first, number) else {
+                continue;
+            };
             let key = address.key_in(collection.entry()).unwrap();
             let found = match collection.get_with_version(address).await {
                 Ok(Some((value, version))) => {
@@ -356,24 +494,120 @@ impl World {
         }
     }
 
+    /// Begins a list of this partition key, or of everything.
+    fn begin(&self, collection: &Collection, first: Option<Key>) -> Result<Going, Error> {
+        let ty = collection.kind().partition_key.as_ref().map(|one| one.ty);
+        let part = first.as_ref().map(|first| Part::read(first, ty.unwrap()));
+        let mut going = Going {
+            list: collection.list(part.map(Option::unwrap))?,
+            collection: collection.clone(),
+            first,
+            values: BTreeMap::new(),
+            found: Vec::new(),
+        };
+        let there = self.sure.iter().filter(|(key, _)| going.has(key));
+        let there = there.map(|(key, value)| (key.clone(), vec![Some(value.clone())]));
+        going.values = there.collect();
+        Ok(going)
+    }
+
+    /// Which partition keys could be listed in this collection.
+    fn firsts(collection: &Collection) -> Vec<Key> {
+        let has_any = collection.kind().partition_key.is_some();
+        let mut all: Vec<_> = (0..GROUPS).map(partition_key).collect();
+        all.retain(|first| has_any && address_in(collection, first, 0).is_some());
+        all
+    }
+
+    /// Begins a list, or goes on with one. One that has ended for whatever reason is gone.
+    async fn list(&mut self, database: &Database) {
+        let all = database.collections();
+        if self.lists.len() < 4 && !all.is_empty() {
+            let collection = &all[self.random.below(all.len())];
+            let mut firsts = Self::firsts(collection);
+            let is_whole = firsts.is_empty() || self.random.chance(70);
+            let first = (!is_whole).then(|| firsts.swap_remove(self.random.below(firsts.len())));
+            let list = self.begin(collection, first).unwrap();
+            self.lists.push(list);
+        }
+        if !self.lists.is_empty() {
+            let at = self.random.below(self.lists.len());
+            let count = self.random.below(12);
+            match self.lists[at].go_on(count).await {
+                Ok(false) => return,
+                Ok(true) => {
+                    self.seen.listed += 1;
+                    let mut values = self.lists[at].values.values();
+                    self.seen.moved += usize::from(values.any(|values| values.len() > 1));
+                }
+                error => {
+                    assert!(self.lists[at].collection.entry().check_exists().is_err());
+                    assert_deleted(error);
+                }
+            }
+            self.lists.swap_remove(at);
+        }
+    }
+
+    /// Lists everything in all ways. As long as a disk is missing, some of that is impossible, and
+    /// commits that are not certain can be there or not.
+    async fn list_all(&self, database: &Database) {
+        let is_missing = !database.missing().is_empty();
+        for collection in database.collections() {
+            let firsts = Self::firsts(&collection).into_iter().map(Some);
+            for first in firsts.chain([None]) {
+                let can_work = match &first {
+                    Some(first) => store_of(database, first).is_ok(),
+                    None => !is_missing,
+                };
+                let mut list = match self.begin(&collection, first) {
+                    Ok(list) => list,
+                    Err(error) => {
+                        assert!(matches!(error, Error::Unavailable) && !can_work, "{error}");
+                        continue;
+                    }
+                };
+                assert!(can_work, "nobody knows whether that is all");
+                for changed in &self.maybe {
+                    list.change(changed);
+                }
+                assert!(list.go_on(usize::MAX).await.unwrap());
+            }
+        }
+    }
+
+    /// The database is gone. Whatever a list still gives is right, and it does not end too early.
+    async fn end_lists(&mut self) {
+        for mut list in std::mem::take(&mut self.lists) {
+            match list.go_on(usize::MAX).await {
+                Ok(is_over) => assert!(is_over),
+                Err(Error::Unavailable) => {}
+                error => assert_deleted(error),
+            }
+        }
+    }
+
     /// Opens the database without threads and compares everything that is on the disks with the
     /// model.
     pub(super) fn inspect(&mut self) {
         let quiet = Quiet::open(&self.disks, false).unwrap();
         self.collections.after_opening(&quiet.collections());
-        let numbers: BTreeSet<_> = quiet.collections().iter().map(|one| one.number).collect();
+        let kinds = quiet.collections().into_iter();
+        let kinds: BTreeMap<_, _> = kinds.map(|one| (one.number, one.kind)).collect();
         // Only what was deleted is gone. The list was compared before.
-        self.sure.retain(|key, _| numbers.contains(&number_in(key)));
+        self.sure
+            .retain(|key, _| kinds.contains_key(&number_in(key)));
         for changed in &mut self.maybe {
-            changed.retain(|key, _| numbers.contains(&number_in(key)));
+            changed.retain(|key, _| kinds.contains_key(&number_in(key)));
         }
         let mut found = Model::new();
         for (at, (store, _)) in quiet.stores.iter().enumerate() {
             check_slots(store);
             for (key, object) in objects(store) {
-                let (number, address) = read_back(&key).expect("only addresses are saved");
-                assert!(numbers.contains(&number), "a collection is not in the list");
-                let expected = quiet.table.find(address.partition_key()).unwrap();
+                let (first, number, _) = split(&key).expect("only addresses are saved");
+                let kind = kinds.get(&number).expect("a collection is not in the list");
+                assert!(read_back(&key, kind).is_some(), "a key of another kind");
+                let expected = quiet.table.find(first).unwrap();
                 assert_eq!(at, expected, "an object is on the wrong disk");
                 found.insert(key, object.to_vec());
             }
@@ -417,12 +651,13 @@ impl World {
             without_missing: true,
             ..some_cache(self.seed)
         };
-        let database = open_with(&some, &limits, WITH_RESERVE, options).await;
+        let database = open_with(&some, &limits, self.settings(), options).await;
         let database = database.unwrap();
         self.seen.left_out += 1;
         assert_eq!(database.missing().len(), 1);
         self.collections
             .after_opening_some(&database.router.collections().all());
+        self.list_all(&database).await;
         for _ in 0..10 {
             self.read(&database, true).await;
             // What is not certain can be there or not, so nothing is changed on top of it.
@@ -430,7 +665,7 @@ impl World {
                 self.commit(&database).await;
             }
         }
-        let result = database.create_collection("too early", Keys::Plain).await;
+        let result = database.create_collection("too early", &PLAIN).await;
         assert!(matches!(result, Err(Error::Missing(_))));
         let result = self.delete(&database).await;
         assert!(matches!(result, Err(Error::Missing(_))));
@@ -466,16 +701,18 @@ impl World {
         let database = self.open().await;
         self.collections
             .after_opening(&database.router.collections().all());
+        self.list_all(&database).await;
         if self.random.chance(80) {
             self.plan_fault(400);
         }
         let before = self.seen.full;
-        for _ in 0..self.random.below(90) {
+        for _ in 0..self.random.below(110) {
             match self.random.below(100) {
                 0..8 => self.create(&database).await,
                 8..11 => drop(self.delete(&database).await),
                 11..70 => self.commit(&database).await,
-                70..94 => self.read(&database, false).await,
+                70..85 => self.read(&database, false).await,
+                85..94 => self.list(&database).await,
                 94..97 => tokio::time::sleep(Duration::from_millis(3)).await,
                 _ => drop(database.compact().await),
             }
@@ -498,20 +735,14 @@ impl World {
                 pull_the_plug(&self.disks, &mut self.random)
             }
         };
+        self.end_lists().await;
     }
 }
 
 /// The number of the collection in a key.
 fn number_in(key: &[u8]) -> CollectionNo {
-    let (number, _) = read_back(key).expect("only addresses are saved");
+    let (_, number, _) = split(key).expect("only addresses are saved");
     number
-}
-
-fn address_in<'a>(collection: &Collection, first: &'a Key, second: &'a Key) -> Address<'a> {
-    match collection.keys() {
-        Keys::Plain => first.into(),
-        Keys::WithPartition => (first, second).into(),
-    }
 }
 
 fn apply(model: &mut Model, changed: Changed) {
@@ -552,7 +783,7 @@ fn a_database_is_the_same_as_a_simple_model() {
     };
     let start = |thread: u64| {
         let seeds = seeds.clone().filter(|seed| seed % THREADS == thread);
-        seeds.fold([0; 14], |sum, seed| {
+        seeds.fold([0; 16], |sum, seed| {
             let seen = std::panic::catch_unwind(|| run(seed));
             let seen = seen.unwrap_or_else(|_| panic!("seed {seed} failed, see above"));
             std::array::from_fn(|at| sum[at] + seen.all()[at])
@@ -563,16 +794,27 @@ fn a_database_is_the_same_as_a_simple_model() {
             .map(|thread| scope.spawn(move || start(thread)))
             .collect();
         let seen = threads.into_iter().map(|thread| thread.join().unwrap());
-        seen.fold([0; 14], |a, b| std::array::from_fn(|at| a[at] + b[at]))
+        seen.fold([0; 16], |a, b| std::array::from_fn(|at| a[at] + b[at]))
     });
     println!(
         "saved, refused, unknown, but there, created, deleted, left out, unclear, large, copied, \
-         full, lives, checked, changed:\n{seen:?}"
+         full, lives, checked, changed, listed, moved:\n{seen:?}"
     );
     // All of this has to happen, but not always equally often.
     assert!(seen.iter().all(|&count| count > 2), "{seen:?}");
-    let [.., large, copied, full, full_lives, checked, changed] = seen;
+    let [
+        ..,
+        large,
+        copied,
+        full,
+        full_lives,
+        checked,
+        changed,
+        listed,
+        moved,
+    ] = seen;
     let lives = 6 * (seeds.end - seeds.start) as usize;
     assert!(large > 4 * lives && copied > lives / 3 && full > 3 * lives && full_lives > lives / 6);
     assert!(checked > lives && changed > lives / 4);
+    assert!(listed > lives && moved > lives / 4);
 }

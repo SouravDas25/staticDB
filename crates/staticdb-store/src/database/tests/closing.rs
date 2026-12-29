@@ -117,7 +117,7 @@ async fn it_can_be_closed_while_others_have_it() {
         let created = tokio::spawn(async move {
             for number in 0.. {
                 let name = number.to_string();
-                let result = creator.create_collection(&name, Keys::Plain).await;
+                let result = creator.create_collection(&name, &PLAIN).await;
                 if result.is_err() {
                     assert_unavailable(result);
                     return number;
@@ -145,7 +145,7 @@ async fn it_can_be_closed_while_others_have_it() {
         }
         let changes = set(&plain, "key", *b"value");
         assert_unavailable(database.commit(changes).await);
-        assert_unavailable(database.create_collection("plain", Keys::Plain).await);
+        assert_unavailable(database.create_collection("plain", &PLAIN).await);
         assert_unavailable(database.delete_collection("0").await);
         database.close().await;
         let plain = super::plain(&next).await;

@@ -4,7 +4,6 @@
 use super::collections::Quiet;
 use super::random::{pull_the_plug, store_no};
 use super::*;
-use crate::collections::Keys;
 use crate::members::StoreFile;
 use crate::placement::Placement;
 use crate::placement::tests::{Rendezvous, RoundRobin};
@@ -31,7 +30,7 @@ async fn fill(disks: Vec<FakeDisk>) -> (Vec<FakeDisk>, Vec<String>) {
         .map(|store_no| key_in(&database, store_no, 0))
         .collect();
     let plain = plain(&database).await;
-    let orders = database.create_collection("orders", Keys::WithPartition);
+    let orders = database.create_collection("orders", &GROUPED);
     let orders = orders.await.unwrap();
     for key in &keys {
         let mut changes = set(&plain, key, key.as_bytes());
@@ -42,6 +41,11 @@ async fn fill(disks: Vec<FakeDisk>) -> (Vec<FakeDisk>, Vec<String>) {
     }
     database.close().await;
     (disks, keys)
+}
+
+async fn plain_bytes(database: &Database) -> Collection {
+    let kind = kind(None, KeyType::Bytes);
+    database.create_collection("plain", &kind).await.unwrap()
 }
 
 /// These keys are there, and both collections have the numbers that they have always had.
@@ -127,7 +131,7 @@ async fn folders_that_do_not_belong_together_are_refused() {
             assert_eq!(error.to_string(), "a folder belongs to another database");
         }
         let database = open(&others, Options::default()).await.unwrap();
-        let created = database.create_collection("new", Keys::Plain).await;
+        let created = database.create_collection("new", &PLAIN).await;
         created.unwrap();
         database.close().await;
     }
@@ -141,7 +145,7 @@ async fn folders_that_do_not_belong_together_are_refused() {
     let copies = [disks[0].after_kill(), disks[1].after_kill()];
     for (disks, name) in [(&disks[..], "here"), (&copies, "there")] {
         let database = open(disks, Options::default()).await.unwrap();
-        let created = database.create_collection(name, Keys::Plain).await;
+        let created = database.create_collection(name, &PLAIN).await;
         created.unwrap();
         database.close().await;
     }
@@ -181,7 +185,7 @@ async fn the_newest_list_of_collections_is_right() {
         let (disks, _) = filled(3).await;
         let old = disks[behind].read(STORE);
         let database = open(&disks, Options::default()).await.unwrap();
-        let created = database.create_collection("new", Keys::Plain).await;
+        let created = database.create_collection("new", &PLAIN).await;
         created.unwrap();
         database.close().await;
         disks[behind].overwrite(STORE, &old);
@@ -296,7 +300,7 @@ async fn folders_share_the_data_by_their_limits() {
     let options = Options::default;
     let database = open_with(&disks, &limits, SMALL_SIZES, options()).await;
     let database = database.unwrap();
-    let plain = plain(&database).await;
+    let plain = plain_bytes(&database).await;
     let mut stores = Vec::with_capacity(4000);
     for number in 0..4000 {
         let key = odd_key(number);
@@ -355,7 +359,7 @@ async fn any_placement_works() {
             settings.placement = placement;
             let database = open_with(&disks, &limits, settings, Options::default()).await;
             let database = database.unwrap();
-            let plain = plain(&database).await;
+            let plain = plain_bytes(&database).await;
             for number in 0..300 {
                 let key = odd_key(number);
                 if round == 0 {

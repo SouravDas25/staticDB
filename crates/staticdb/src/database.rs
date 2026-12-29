@@ -5,8 +5,9 @@ use std::path::Path;
 use crate::changes::Changes;
 use crate::collection::Collection;
 use crate::files::Files;
+use crate::keys::Keys;
 use crate::record::Record;
-use staticdb_store::{Error, Folder, Keys, Options, Recovery, Status};
+use staticdb_store::{Error, Folder, Options, Recovery, Status};
 
 /// An open database.
 ///
@@ -72,7 +73,7 @@ impl Database {
     ///   has to be opened again.
     /// * [`Error::TooLarge`]: there are 10,000 collections already.
     pub async fn create_collection<T: Record>(&self, name: &str) -> Result<Collection<T>, Error> {
-        let collection = self.0.create_collection(name, T::KEYS).await?;
+        let collection = self.0.create_collection(name, &T::KEYS.kind()).await?;
         Ok(Collection::new(collection))
     }
 
@@ -82,7 +83,10 @@ impl Database {
     ///
     /// The same as for [`Database::create_collection`].
     pub async fn create_files(&self, name: &str, keys: Keys) -> Result<Files, Error> {
-        self.0.create_collection(name, keys).await.map(Files)
+        self.0
+            .create_collection(name, &keys.kind())
+            .await
+            .map(Files)
     }
 
     /// The collection with this name, or `None` if there is none, or if it has another kind of keys
@@ -90,7 +94,7 @@ impl Database {
     #[must_use]
     pub fn collection<T: Record>(&self, name: &str) -> Option<Collection<T>> {
         let collection = self.0.collection(name)?;
-        (collection.keys() == T::KEYS).then(|| Collection::new(collection))
+        (Keys::of(&collection) == T::KEYS).then(|| Collection::new(collection))
     }
 
     /// The files with this name, or `None` if there are none. It only looks in memory.

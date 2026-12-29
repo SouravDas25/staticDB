@@ -52,9 +52,10 @@ impl FromPyObject<'_, '_> for Address {
 
 impl<'a> From<&'a Address> for staticdb_store::Address<'a> {
     fn from(Address(first, second): &'a Address) -> Self {
+        let part = |part: &'a Part| staticdb_store::Part::Bytes(part.as_ref());
         match second {
-            Some(second) => (first, second).into(),
-            None => first.into(),
+            Some(second) => (part(first), part(second)).into(),
+            None => part(first).into(),
         }
     }
 }

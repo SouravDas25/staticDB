@@ -27,6 +27,15 @@ async fn start(mut seed: u64) -> World {
         database.close().await;
         seed += 2;
     };
+    // These two can have every partition key.
+    for (name, first, id) in [
+        ("collection 0", Some(KeyType::Bytes), KeyType::Number),
+        ("collection 1", None, KeyType::Bytes),
+    ] {
+        let kind = kind(first, id);
+        let created = world.collections.create_in(&database, name, &kind);
+        created.await.unwrap();
+    }
     for _ in 0..8 {
         world.create(&database).await;
     }
@@ -60,7 +69,7 @@ async fn fail_once(world: &mut World, bad: usize, fault: Fault, step: u64) -> bo
 fn commits_are_all_or_nothing_at_every_step() {
     let faults = [Fault::PowerCut, Fault::Fail, Fault::Forget, Fault::Broken];
     // The disks of the second one are nearly full.
-    let worlds = &[2, 13].map(|seed| block_on(start(seed)));
+    let worlds = &[2, 25].map(|seed| block_on(start(seed)));
     let run = |full: usize, bad: usize, fault: fn(u64) -> Fault| {
         let mut seen = [0; 4];
         for step in 1.. {

@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
-use staticdb_store::{Keys, ValueStream};
+use staticdb_store::ValueStream;
 use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::address::Address;
@@ -31,7 +31,7 @@ impl Collection {
 
     #[getter]
     fn has_partition_key(&self) -> bool {
-        self.0.keys() == Keys::WithPartition
+        self.0.kind().partition_key.is_some()
     }
 
     fn get<'py>(&self, py: Python<'py>, address: Address) -> PyResult<Option<Bound<'py, PyBytes>>> {

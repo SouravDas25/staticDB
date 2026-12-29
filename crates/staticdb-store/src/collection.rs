@@ -5,9 +5,10 @@ use std::sync::{Arc, Weak};
 
 use tokio::io::AsyncRead;
 
-use crate::address::Address;
+use crate::address::{Address, Part, partition_key};
 use crate::changes::Changes;
-use crate::collections::{Entry, Keys};
+use crate::collections::{Entry, Kind};
+use crate::listing::List;
 use crate::problems::{VALUE_TOO_LARGE, in_store};
 use crate::router::Router;
 use staticdb_disk::{Upload, ValueStream};
@@ -41,7 +42,7 @@ impl Collection {
         &self.router
     }
 
-    fn router(&self) -> Result<Arc<Router>, Error> {
+    pub(crate) fn router(&self) -> Result<Arc<Router>, Error> {
         self.entry.check_exists()?;
         self.router.upgrade().ok_or(Error::Unavailable)
     }
@@ -52,10 +53,10 @@ impl Collection {
         &self.entry.name
     }
 
-    /// What its keys are made of.
+    /// What was decided when it was created.
     #[must_use]
-    pub const fn keys(&self) -> Keys {
-        self.entry.keys
+    pub const fn kind(&self) -> &Kind {
+        &self.entry.kind
     }
 
     /// The object at this address, or `None` if there is none. The whole value is read into memory.
@@ -69,10 +70,9 @@ impl Collection {
         &self,
         address: impl Into<Address<'_>>,
     ) -> Result<Option<(Arc<[u8]>, Version)>, Error> {
-        let address = address.into();
-        let key = address.key_in(&self.entry)?;
+        let key = address.into().key_in(&self.entry)?;
         let router = self.router()?;
-        let store = router.store_for(address.partition_key())?;
+        let store = router.store_for(partition_key(&key))?;
         let found = store.get_with_version(&key).await;
         // If it was deleted meanwhile, the object can be gone although it was never deleted itself.
         self.entry.check_exists()?;
@@ -85,10 +85,9 @@ impl Collection {
         &self,
         address: impl Into<Address<'_>>,
     ) -> Result<Option<ValueStream>, Error> {
-        let address = address.into();
-        let key = address.key_in(&self.entry)?;
+        let key = address.into().key_in(&self.entry)?;
         let router = self.router()?;
-        let store = router.store_for(address.partition_key())?;
+        let store = router.store_for(partition_key(&key))?;
         let found = store.get_stream(&key, router.buffers()).await;
         self.entry.check_exists()?;
         found.map_err(|error| in_store(error, store.number()))
@@ -109,15 +108,34 @@ impl Collection {
         input: impl AsyncRead,
         size: Option<u64>,
     ) -> Result<Upload, Error> {
-        let address = address.into();
-        address.key_in(&self.entry)?;
+        let key = address.into().key_in(&self.entry)?;
         let router = self.router()?;
         if size.is_some_and(|size| size > router.largest_value()) {
             return Err(VALUE_TOO_LARGE);
         }
-        let store = router.store_for(address.partition_key())?;
+        let store = router.store_for(partition_key(&key))?;
         let upload = store.upload(input, size, router.largest_value(), router.buffers());
         router.count_refused(upload.await)
+    }
+
+    /// Everything with this partition key, sorted by ID, or everything in the collection.
+    ///
+    /// What is there all the time comes exactly once. What is saved or deleted meanwhile can be in the
+    /// list or not, always with a value that it had during the list. Text and bytes are sorted by their
+    /// bytes. Without a partition key, all of the database is read, one folder after the other, and
+    /// the order means nothing.
+    ///
+    /// Nothing is read before the first [`List::next`].
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::Invalid`]: the collection has no partition keys, or this is not one that it can have, or
+    ///   the collection was deleted.
+    /// * [`Error::TooLarge`]: the partition key is too long.
+    /// * [`Error::Unavailable`]: the folder with this partition key is missing, or any folder for
+    ///   everything, or the database is closed.
+    pub fn list(&self, partition_key: Option<Part<'_>>) -> Result<List, Error> {
+        List::new(self, partition_key)
     }
 
     /// The same as [`Database::commit`](crate::Database::commit), also for changes in other
@@ -131,7 +149,7 @@ impl Collection {
 impl fmt::Debug for Collection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = f.debug_struct("Collection");
-        out.field("name", &self.name()).field("keys", &self.keys());
+        out.field("name", &self.name()).field("kind", self.kind());
         out.finish_non_exhaustive()
     }
 }

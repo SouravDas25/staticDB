@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use staticdb_store::{Address, Collection, Error, Keys, Upload, ValueStream};
+use crate::keys::{Address, Keys};
+use staticdb_store::{Collection, Error, Upload, ValueStream};
 use tokio::io::AsyncRead;
 
 /// A collection of photos, videos and other files, which are plain bytes. Made with
@@ -29,7 +30,7 @@ impl Files {
     /// What its keys are made of.
     #[must_use]
     pub const fn keys(&self) -> Keys {
-        self.0.keys()
+        Keys::of(&self.0)
     }
 
     /// The file at this address, or `None` if there is none. All of it is read into memory. It never
@@ -44,7 +45,7 @@ impl Files {
     /// * [`Error::Unavailable`]: the folder that has the file is missing, or the database is closed.
     /// * [`Error::Io`]: the disk could not be read.
     pub async fn get(&self, address: impl Into<Address<'_>>) -> Result<Option<Arc<[u8]>>, Error> {
-        self.0.get(address).await
+        self.0.get(address.into()).await
     }
 
     /// The file at this address as a stream, or `None` if there is none. Large ones are read bit by
@@ -60,7 +61,7 @@ impl Files {
         &self,
         address: impl Into<Address<'_>>,
     ) -> Result<Option<ValueStream>, Error> {
-        self.0.get_stream(address).await
+        self.0.get_stream(address.into()).await
     }
 
     /// Reads a file from this stream and writes it to the disk while it arrives. Nobody can see it
@@ -106,6 +107,6 @@ impl Files {
         input: impl AsyncRead,
         size: Option<u64>,
     ) -> Result<Upload, Error> {
-        self.0.upload(address, input, size).await
+        self.0.upload(address.into(), input, size).await
     }
 }
