@@ -83,6 +83,7 @@ impl Router {
         change: impl FnOnce(&Self, &mut List) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let mut list = Arc::clone(&self.list).lock_owned().await;
+        self.check_running()?;
         let router = Arc::clone(self);
         let (reply, result) = oneshot::channel();
         let work = move || {
@@ -108,6 +109,7 @@ impl Router {
         keys: Keys,
     ) -> Result<Entry, Error> {
         check_name(name).map_err(Error::Invalid)?;
+        self.check_running()?;
         if let Some(entry) = self.collections.find(name) {
             return entry.check_keys(keys).map(|()| entry);
         }
@@ -162,9 +164,10 @@ impl Router {
         }
     }
 
-    /// Waits until no collection is being created or deleted any more.
-    pub async fn finish_list(&self) {
-        drop(self.list.lock().await);
+    /// Waits until no collection is being created or deleted any more, and then ends.
+    pub async fn finish(&self) {
+        let _list = self.list.lock().await;
+        self.end();
     }
 
     /// From now on, nothing begins any more. Every commit is in the queue of its store by now, or never

@@ -105,6 +105,55 @@ async fn every_commit_is_saved_or_refused() {
     assert!(all > 1000, "{all}");
 }
 
+/// Others still use the database while two close it. When one of them is done, the folders are free, all
+/// that was confirmed is there, and the closed database does nothing any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_can_be_closed_while_others_have_it() {
+    for round in 0..60 {
+        let disks = new_disks(2);
+        let database = Arc::new(open(&disks, some_cache(round)).await.unwrap());
+        let plain = plain(&database).await;
+        let creator = Arc::clone(&database);
+        let created = tokio::spawn(async move {
+            for number in 0.. {
+                let name = number.to_string();
+                let result = creator.create_collection(&name, Keys::Plain).await;
+                if result.is_err() {
+                    assert_unavailable(result);
+                    return number;
+                }
+            }
+            unreachable!("it ends some time");
+        });
+        let compacting = Arc::clone(&database);
+        let compacted = tokio::spawn(async move {
+            while compacting.compact().await.is_ok() {}
+            assert_unavailable(compacting.compact().await);
+        });
+        while database.collections().len() < round as usize % 8 {
+            sleep(Duration::from_micros(100)).await;
+        }
+        let other = Arc::clone(&database);
+        let other = tokio::spawn(async move { other.close().await });
+        timeout(LIMIT, database.close()).await.unwrap();
+
+        let next = open(&disks, some_cache(0)).await.unwrap();
+        let created: usize = timeout(LIMIT, created).await.unwrap().unwrap();
+        assert_eq!(next.collections().len(), created + 1, "round {round}");
+        for task in [other, compacted] {
+            timeout(LIMIT, task).await.unwrap().unwrap();
+        }
+        let changes = set(&plain, "key", *b"value");
+        assert_unavailable(database.commit(changes).await);
+        assert_unavailable(database.create_collection("plain", Keys::Plain).await);
+        assert_unavailable(database.delete_collection("0").await);
+        database.close().await;
+        let plain = super::plain(&next).await;
+        next.commit(set(&plain, "key", *b"value")).await.unwrap();
+        next.close().await;
+    }
+}
+
 /// Somebody is just about to send a commit. Ending waits for that, so the commit is still in time.
 #[tokio::test]
 async fn ending_waits_for_whoever_sends_right_now() {

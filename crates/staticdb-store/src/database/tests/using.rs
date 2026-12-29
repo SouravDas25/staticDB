@@ -236,10 +236,10 @@ async fn a_collection_can_be_kept_after_closing() {
         let kept = [plain.clone(), database.collection("plain").unwrap()];
         let changes = set(&plain, "key", *b"new");
         let shared = Arc::downgrade(&database.shared(1));
-        match is_dropped {
-            true => drop(database),
-            false => database.close().await,
+        if !is_dropped {
+            database.close().await;
         }
+        drop(database);
         let start = std::time::Instant::now();
         while shared.upgrade().is_some() {
             assert!(is_dropped && start.elapsed() < Duration::from_secs(10));

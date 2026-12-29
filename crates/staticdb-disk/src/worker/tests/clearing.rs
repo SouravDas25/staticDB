@@ -123,9 +123,8 @@ async fn closing_ends_a_pass_and_opening_goes_on() {
     wait_for("the end", || store.cleared() == ClearingNo(1)).await;
     assert_eq!(unneeded(store.shared(), 1), 0);
     assert_eq!(store.shared().unknown_slots(), 0);
-    let closed = store.close();
-    drop(store);
-    let _ = closed.unwrap().await;
+    store.close();
+    store.closed().await;
 }
 
 /// After reading a table, the thread rests as long as that took. If somebody needs it, it goes on at

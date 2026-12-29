@@ -561,9 +561,8 @@ async fn a_value_can_be_uploaded_to_another_store() {
     assert!(first.get_with_version(b"key").await.unwrap().is_none());
     for store in stores {
         assert_eq!(store.shared().unknown_slots(), 0);
-        let closed = store.close().unwrap();
-        drop(store);
-        let _ = closed.await;
+        store.close();
+        store.closed().await;
     }
     let store = start(&disks[1].after_power_cut(1), SMALL).await.unwrap();
     assert!(store.get("key").await.unwrap().unwrap()[..] == bytes);
@@ -589,11 +588,15 @@ async fn closing_waits_for_nobody() {
     // A commit that is in the queue is still saved.
     let place = store.place().await.unwrap();
     let result = store.send(set("key", vec![7; 100]), Looked::default(), place);
-    let closed = store.close().expect("nobody has closed it before");
+    store.close();
+    // One stops waiting at once, and two wait at the same time.
+    let _ = tokio::time::timeout(Duration::ZERO, store.closed()).await;
+    let both = async { tokio::join!(store.closed(), store.closed()) };
     let limit = Duration::from_secs(10);
-    tokio::time::timeout(limit, closed).await.unwrap().unwrap();
+    tokio::time::timeout(limit, both).await.unwrap();
     result.await.unwrap().unwrap();
-    assert!(store.close().is_none());
+    store.close();
+    store.closed().await;
 
     let steps = disk.steps();
     // The upload may have noticed it already.
