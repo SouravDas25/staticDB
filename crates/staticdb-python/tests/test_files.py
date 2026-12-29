@@ -11,38 +11,85 @@ from typing import Any
 import pytest
 
 import staticdb
-from staticdb import Changes, Database
+from staticdb import Database, Files
 
 # More than fits in one buffer of a stream.
 LARGE = random.Random(1).randbytes(3_000_001)
 
 
-def test_files_come_back_as_they_were(db: Database) -> None:
-    photos = db.create_files("photos", partition_key=True)
-    assert photos.has_partition_key and not db.create_files("others").has_partition_key
+@pytest.fixture
+def photos(db: Database) -> Files:
+    return db.files("photos", partition_key="user", id="name")
+
+
+class Untouched(io.BytesIO):
+    """Nobody may read this."""
+
+    def read(self, size: int | None = -1) -> bytes:
+        raise AssertionError("it was read")
+
+
+class Broken(io.BytesIO):
+    def read(self, size: int | None = -1) -> bytes:
+        if self.tell() > 1_000_000:
+            raise ConnectionResetError("the client is gone")
+        return super().read(size)
+
+
+def test_files_come_back_as_they_were(photos: Files) -> None:
+    where: Any
     for number, data in enumerate((b"", b"\x89PNG", LARGE)):
-        address = ("user1", f"{number}.jpg")
-        photos.put(address, data)
-        assert photos.get(address) == data
-        photos.put(address, io.BytesIO(data))
-        assert photos.get(address) == data
-        stream = photos.get_stream(address)
-        assert stream
-        with stream:
-            assert stream.read() == data
-        photos.delete(address)
-        assert photos.get(address) is None and photos.get_stream(address) is None
+        where = {"user": "user1", "name": f"{number}.jpg"}
+        for file in (data, io.BytesIO(data)):
+            for size in (None, len(data)):
+                if isinstance(file, io.BytesIO):
+                    file.seek(0)
+                photos.insert(file, **where, size=size)
+                assert photos.get(**where) == data
+                assert [*photos.list(user="user1")] == [{**where, "size": len(data)}]
+                stream = photos.get_stream(**where)
+                assert stream
+                with stream:
+                    assert stream.read() == data
+                photos.put(b"other", **where)
+                if isinstance(file, io.BytesIO):
+                    file.seek(0)
+                photos.put(file, **where, size=size)
+                assert photos.get(**where) == data
+                assert photos.delete(**where) and not photos.delete(**where)
+                assert photos.get(**where) is None and photos.get_stream(**where) is None
+
+
+def test_a_file_is_inserted_only_once(photos: Files, db: Database) -> None:
+    photos.insert(b"old", user="user1", name="a")
+    for data in (b"new", LARGE, Untouched(LARGE)):
+        with pytest.raises(staticdb.ExistsError, match="there is one with the same keys already"):
+            photos.insert(data, user="user1", name="a")
+
+    class Slow(io.BytesIO):
+        """Somebody else is faster while it is read."""
+
+        def read(self, size: int | None = -1) -> bytes:
+            photos.put(b"faster", user="user1", name="b")
+            return super().read(size)
+
+    with pytest.raises(staticdb.ExistsError):
+        photos.insert(Slow(LARGE), user="user1", name="b")
+    assert photos.get(user="user1", name="a") == b"old" and photos.get(user="user1", name="b") == b"faster"
+    assert db.stores()[0].large_values == 0
+    photos.put(Slow(LARGE), user="user1", name="b")
+    assert photos.get(user="user1", name="b") == LARGE
 
 
 def test_a_stream_is_like_any_other_file(db: Database, tmp_path: Path) -> None:
-    videos = db.create_files("videos")
+    videos = db.files("videos", id="name")
     (tmp_path / "in").write_bytes(LARGE)
     with open(tmp_path / "in", "rb") as file:
-        videos.put("beach.mp4", file)
-    stream = videos.get_stream("beach.mp4")
+        videos.insert(file, name="beach.mp4")
+    stream = videos.get_stream(name="beach.mp4")
     assert stream
     # It stays the same, whatever happens meanwhile.
-    videos.put("beach.mp4", b"new")
+    videos.put(b"new", name="beach.mp4")
     with stream, open(tmp_path / "out", "wb") as output:
         assert stream.read(10) == LARGE[:10]
         assert stream.read(1_000_000) == LARGE[10:1_000_010]
@@ -51,65 +98,77 @@ def test_a_stream_is_like_any_other_file(db: Database, tmp_path: Path) -> None:
     assert (tmp_path / "out").read_bytes() == LARGE[1_000_010:]
     with pytest.raises(ValueError, match="closed"):
         stream.read(1)
-    assert videos.get("beach.mp4") == b"new"
+    assert videos.get(name="beach.mp4") == b"new"
 
 
-def test_nobody_sees_an_upload_before_the_commit(db: Database) -> None:
-    videos = db.create_files("videos")
+def test_nobody_sees_a_file_before_the_end(db: Database) -> None:
+    videos = db.files("videos", id="name")
     for data in (b"small", LARGE):
-        upload = videos.upload("beach.mp4", io.BytesIO(data), len(data))
-        assert videos.get("beach.mp4") is None
-        changes = Changes()
-        changes.set(videos, "beach.mp4", upload)
-        db.commit(changes)
-        assert videos.get("beach.mp4") == data
-        with pytest.raises(staticdb.InvalidError, match="used before"):
-            changes.set(videos, "beach.mp4", upload)
-        videos.delete("beach.mp4")
+        for size in (None, len(data)):
+            with db.transaction() as t:
+                t.insert(videos, io.BytesIO(data), name="beach.mp4", size=size)
+                assert videos.get(name="beach.mp4") is None and [*videos.list()] == []
+            assert videos.get(name="beach.mp4") == data
+            assert videos.delete(name="beach.mp4")
 
 
-def test_an_upload_that_fails_leaves_nothing_behind(db: Database) -> None:
-    class Broken(io.BytesIO):
-        def read(self, size: int | None = -1) -> bytes:
-            if self.tell() > 1_000_000:
-                raise ConnectionResetError("the client is gone")
-            return super().read(size)
-
+def test_a_file_that_fails_leaves_nothing_behind(db: Database) -> None:
     class TooMuch(io.BytesIO):
         def read(self, size: int | None = -1) -> bytes:
             return super().read()
 
-    videos = db.create_files("videos")
-    videos.put("beach.mp4", b"old")
-    with pytest.raises(ConnectionResetError, match="the client is gone"):
-        videos.put("beach.mp4", Broken(LARGE))
-    text: Any = io.StringIO("text")
-    with pytest.raises(TypeError, match="binary mode"):
-        videos.put("beach.mp4", text)
-    with pytest.raises(ValueError, match="more than was asked for"):
-        videos.put("beach.mp4", TooMuch(LARGE))
-    for size in (len(LARGE) - 1, len(LARGE) + 1):
-        with pytest.raises(staticdb.InvalidError):
-            videos.upload("beach.mp4", io.BytesIO(LARGE), size)
-    assert videos.get("beach.mp4") == b"old"
+    videos = db.files("videos", id="name")
+    videos.put(b"old", name="beach.mp4")
+    for save, name in ((videos.put, "beach.mp4"), (videos.insert, "new.mp4")):
+        with pytest.raises(ConnectionResetError, match="the client is gone"):
+            save(Broken(LARGE), name=name)
+        text: Any = io.StringIO("text")
+        with pytest.raises(TypeError, match="binary mode"):
+            save(text, name=name)
+        path: Any = "beach.mp4"
+        with pytest.raises(AttributeError, match="read"):
+            save(path, name=name)
+        with pytest.raises(ValueError, match="more than was asked for"):
+            save(TooMuch(LARGE), name=name)
+        for data in (b"small", LARGE):
+            for size in (len(data) - 1, len(data) + 1):
+                for file in (data, io.BytesIO(data)):
+                    with pytest.raises(staticdb.InvalidError, match="size"):
+                        save(file, name=name, size=size)
+    assert [*videos.list()] == [{"name": "beach.mp4", "size": 3}] and videos.get(name="beach.mp4") == b"old"
     assert db.stores()[0].large_values == 0
+
+
+def test_large_files_are_listed_with_their_size(photos: Files) -> None:
+    sizes = {"a": 0, "b": 1, "c": 300_000, "d": len(LARGE)}
+    for name, size in sizes.items():
+        photos.insert(LARGE[:size], user="user1", name=name)
+    expected = [{"user": "user1", "name": name, "size": size} for name, size in sizes.items()]
+    assert [*photos.list(user="user1")] == [*photos.list()] == expected
+    assert [*photos.list(user="user2")] == []
 
 
 def test_waiting_can_be_interrupted(tmp_path: Path) -> None:
     """With hardly any memory for streams, the second one waits for the first. Ctrl+C ends that, and other
     threads go on meanwhile."""
     with staticdb.open(tmp_path / "db", stream_memory=0) as db:
-        videos = db.create_files("videos")
-        videos.put("beach.mp4", LARGE)
-        first = videos.get_stream("beach.mp4")
+        videos = db.files("videos", id="name")
+        videos.put(LARGE, name="beach.mp4")
+        first = videos.get_stream(name="beach.mp4")
         assert first
         timer = threading.Timer(0.3, _thread.interrupt_main)
         timer.start()
         with pytest.raises(KeyboardInterrupt):
-            videos.get_stream("beach.mp4")
+            videos.get_stream(name="beach.mp4")
+        timer.join()
+        # The same in a transaction. Nothing of it is saved.
+        timer = threading.Timer(0.3, _thread.interrupt_main)
+        timer.start()
+        with pytest.raises(KeyboardInterrupt), db.transaction() as t:
+            t.put(videos, io.BytesIO(LARGE), name="beach.mp4")
         timer.join()
         first.close()
-        second = videos.get_stream("beach.mp4")
+        second = videos.get_stream(name="beach.mp4")
         assert second
         with second:
             assert second.read() == LARGE

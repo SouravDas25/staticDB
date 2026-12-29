@@ -71,40 +71,44 @@ pip install "staticdb @ git+https://github.com/SouravDas25/staticDB#subdirectory
 from dataclasses import dataclass
 
 import staticdb
-from staticdb import Key, PartitionKey
 
 
 @dataclass
 class Order:
-    user: PartitionKey[str]  # Optional. All orders of a user are on one SSD.
-    id: Key[str]
+    user: str
+    order_id: int
     price: int
 
 
 with staticdb.open("my-data") as db:
-    orders = db.create_collection("orders", Order)
-    orders.put(Order("user1", "order-17", 50))
-    order = orders.get(("user1", "order-17"))  # None if there is none
-    orders.delete(("user1", "order-16"))
+    # This finds the collection or makes it. The partition key is optional. All orders of a user are on one SSD.
+    orders = db.collection("orders", Order, partition_key="user", id="order_id")
+    orders.insert(Order("user1", 17, 50))  # An `ExistsError` if there is one already. `put` replaces it.
+    order = orders.get(user="user1", order_id=17)  # None if there is none
+    orders.update(user="user1", order_id=17, set={"price": 60})
+    for order in orders.list(user="user1"):  # Without a user, it lists everything.
+        print(order)
+    was_there = orders.delete(user="user1", order_id=16)
 
     # Only if nobody has saved it since. Otherwise, this raises `ChangedError`.
-    if found := orders.get_with_version(("user1", "order-17")):
+    if found := orders.get_with_version(user="user1", order_id=17):
         order, version = found
         order.price += 1
         orders.replace(order, version)
 
-    # Photos and other files are plain bytes, and can be streamed.
-    photos = db.create_files("photos", partition_key=True)
+    # Photos and other files are bytes or open files, and can be streamed.
+    photos = db.files("photos", partition_key="user", id="name")
     with open("beach.jpg", "rb") as file:
-        upload = photos.upload(("user1", "beach.jpg"), file)
-
-    # Several changes with the same partition key are saved together or not at all.
-    changes = staticdb.Changes()
-    changes.put(orders, order)
-    changes.set(photos, ("user1", "beach.jpg"), upload)
-    db.commit(changes)
-    with photos.get_stream(("user1", "beach.jpg")) as photo:
+        photos.insert(file, user="user1", name="beach.jpg")
+    with photos.get_stream(user="user1", name="beach.jpg") as photo:
         start = photo.read(1000)
+    for photo in photos.list(user="user1"):
+        print(photo)  # {"user": "user1", "name": "beach.jpg", "size": 1234}
+
+    # Several changes with the same partition key are saved together at the end, or not at all.
+    with db.transaction() as t:
+        t.insert(orders, Order("user1", 18, 20))
+        t.delete(photos, user="user1", name="old.jpg")
 ```
 
 For several SSDs, give one folder on each: `staticdb.open("D:/data", "E:/data")`. Several threads can use
