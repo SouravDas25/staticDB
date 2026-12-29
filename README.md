@@ -1,8 +1,8 @@
 # StaticDB
 
-StaticDB saves objects and files of any size on your own computer, in collections, which are like tables. What it
-has saved survives crashes and power cuts, and it can be more than fits in memory, spread over several SSDs. You can
-use it from the command line, from Python and from Rust, and each of them reads what the others have saved.
+StaticDB saves objects and files on your own computer, in collections, which are like tables. What it has saved
+survives crashes and power cuts, and it can be more than fits in memory, spread over several SSDs. You can use it from
+the command line, from Python and from Rust, and each of them reads what the others have saved.
 
 How it works, and what comes next, is in the [design and plan](./docs/rust-engine-design.md).
 
