@@ -2030,7 +2030,8 @@ These need nothing above them:
 - **Python.** Objects with all kinds of fields, wrong types, versions, streams, errors, many threads, and closing
   while others save. The example in the README is run as it is. A real program is killed, or ends without
   closing, while eight threads save. Then everything it had confirmed is there. All of it runs with
-  Python 3.10, 3.12 and 3.14.
+  Python 3.10, 3.12 and 3.14. Twenty-five rules about the package and about closing were broken, one at a
+  time. The tests noticed twenty-four at once, and the last one after its test was made stricter.
 - **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
   kept after closing. Closing while uploads stand still and tasks commit and read.
 
