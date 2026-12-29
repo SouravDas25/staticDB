@@ -4,6 +4,8 @@ mod common;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Debug;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::folder;
 use serde::{Deserialize, Serialize};
@@ -206,10 +208,11 @@ async fn lists_go_on_while_others_save() {
         }
     }
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let changes = Arc::new(AtomicUsize::new(0));
     let others = (0..4).map(|task| {
         let (readings, stopped) = (readings.clone(), stopped.clone());
+        let changes = Arc::clone(&changes);
         tokio::spawn(async move {
-            let mut changes = 0;
             for round in 0.. {
                 if *stopped.borrow() {
                     break;
@@ -227,9 +230,8 @@ async fn lists_go_on_while_others_save() {
                         Err(error) => panic!("{error}"),
                     },
                 }
-                changes += 1;
+                changes.fetch_add(1, Ordering::Relaxed);
             }
-            changes
         })
     });
     let others: Vec<_> = others.collect();
@@ -251,7 +253,9 @@ async fn lists_go_on_while_others_save() {
                 .eq(expected.iter().map(|(time, value)| (*time, value)))
         );
     };
-    for _ in 0..10 {
+    let mut lists = 0;
+    while lists < 10 || changes.load(Ordering::Relaxed) < 200 {
+        lists += 1;
         for sensor in [1, 2] {
             let all = all(readings.list(sensor)).await;
             assert!(all.is_sorted_by(|a, b| a.time < b.time));
@@ -267,7 +271,7 @@ async fn lists_go_on_while_others_save() {
     }
     stop.send(true).unwrap();
     for task in others {
-        assert!(task.await.unwrap() > 10);
+        task.await.unwrap();
     }
     database.close().await;
 }
