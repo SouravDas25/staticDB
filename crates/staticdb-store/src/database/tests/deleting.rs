@@ -332,7 +332,7 @@ async fn nobody_has_to_wait_for_deleting() {
     drop(gate);
     timeout(LIMIT, close).await.unwrap();
     for file in disks.iter().map(file_of) {
-        assert_eq!((file.collections.len(), file.deleted), (2, 1));
+        assert_eq!((file.collections.len(), file.deleted()), (2, 1));
     }
 }
 
@@ -438,7 +438,7 @@ async fn an_unknown_result_can_be_finished() {
         }
         for file in disks.iter().map(file_of) {
             assert!(file.collections.iter().all(|one| one.number.0 != 1));
-            assert_eq!(file.deleted, if next == 1 { 2 } else { 1 });
+            assert_eq!(file.deleted(), if next == 1 { 2 } else { 1 });
         }
         let start = Instant::now();
         while has_any(&database, &orders) {
@@ -472,7 +472,7 @@ async fn a_collection_that_was_not_finished_can_be_deleted() {
         assert_eq!(made.await.unwrap().entry().number.0, 2);
         database.close().await;
         for file in disks.iter().map(file_of) {
-            assert_eq!((file.collections.len(), file.deleted), (1, 1));
+            assert_eq!((file.collections.len(), file.deleted()), (1, 1));
         }
     }
 }

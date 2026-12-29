@@ -72,7 +72,7 @@ impl List {
             // Nobody knows what this is.
             None => true,
         };
-        (ClearingNo(self.file.deleted), Arc::new(is_needed))
+        (ClearingNo(self.file.deleted()), Arc::new(is_needed))
     }
 
     fn save(&mut self) -> Result<(), Arc<io::Error>> {
@@ -129,7 +129,6 @@ impl List {
             self.file.collections[at].is_closing = false;
             result.map_err(Error::NotSaved)?;
             self.file.collections.remove(at);
-            self.file.deleted += 1;
         } else if self.is_saved {
             return Ok(false);
         }

@@ -17,8 +17,6 @@ pub(crate) struct StoreFile {
     pub version: u64,
     /// The number of the next collection.
     pub next_collection: CollectionNo,
-    /// How many collections were ever deleted. They are not in the list any more.
-    pub deleted: u64,
     /// In the order of their numbers.
     pub collections: Vec<Entry>,
 }
@@ -38,6 +36,12 @@ pub(crate) struct Layout {
 }
 
 impl StoreFile {
+    /// How many collections were ever deleted. The first one had the number 1, and whichever is not in
+    /// the list any more was deleted.
+    pub fn deleted(&self) -> u64 {
+        u64::from(self.next_collection.0) - 1 - self.collections.len() as u64
+    }
+
     pub fn encode(&self, store_no: u32) -> Vec<u8> {
         let header = FileHeader {
             kind: FileKind::Store,
@@ -57,7 +61,6 @@ impl StoreFile {
         }
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.next_collection.0.to_le_bytes());
-        out.extend_from_slice(&self.deleted.to_le_bytes());
         write_count(&mut out, self.collections.len());
         for collection in &self.collections {
             out.extend_from_slice(&collection.number.0.to_le_bytes());
@@ -98,7 +101,6 @@ impl StoreFile {
         }
         let version = input.u64().ok_or(SHORT)?;
         let next_collection = CollectionNo(input.u32().ok_or(SHORT)?);
-        let deleted = input.u64().ok_or(SHORT)?;
         let mut collections = Vec::new();
         for _ in 0..input.u32().ok_or(SHORT)? {
             let number = CollectionNo(input.u32().ok_or(SHORT)?);
@@ -129,15 +131,14 @@ impl StoreFile {
         {
             return Err("it makes no sense who has which partitions");
         }
-        // Every number that was given out is in the list, or its collection was deleted.
-        let others = u64::from(next_collection.0).checked_sub(collections.len() as u64 + 1);
         let names: HashSet<_> = collections.iter().map(|one| &one.name).collect();
         if !collections.is_sorted_by(|a, b| a.number < b.number)
             || collections
                 .last()
                 .is_some_and(|last| last.number >= next_collection)
             || names.len() < collections.len()
-            || others != Some(deleted)
+            // There cannot be more of them than numbers that were given out.
+            || collections.len() >= next_collection.0 as usize
         {
             return Err("the list of collections makes no sense");
         }
@@ -151,7 +152,6 @@ impl StoreFile {
             },
             version,
             next_collection,
-            deleted,
             collections,
         };
         Ok((store_no, file))
@@ -202,7 +202,6 @@ mod tests {
             },
             version: 3,
             next_collection: CollectionNo(8),
-            deleted: 3,
             collections: vec![
                 collection(2, Keys::Plain, &("é".repeat(127) + "a")),
                 closing(collection(4, Keys::Plain, "a")),
@@ -218,7 +217,7 @@ mod tests {
         let bytes = store.encode(4);
         let layout = 32 + (1 + 4) + 4 + (4 + 3 * 8);
         let names = 255 + 1 + 19 + 1;
-        let collections = 8 + 4 + 8 + 4 + 4 * (4 + 1 + 1) + names;
+        let collections = 8 + 4 + 4 + 4 * (4 + 1 + 1) + names;
         assert_eq!(bytes.len(), HEADER + layout + collections + 4);
         assert_eq!(StoreFile::read(&bytes), Ok((4, store)));
         for bit in 0..bytes.len() * 8 {
@@ -282,24 +281,20 @@ mod tests {
         ] {
             let mut store = example();
             store.collections = vec![one.clone(), other];
-            store.deleted = 5;
             assert_eq!(StoreFile::read(&store.encode(4)).is_ok(), is_good);
         }
-        // Each number was given to a collection that is there or was deleted.
-        for (next, deleted, is_good) in [
-            (8, 3, true),
-            (9, 4, true),
-            (8, 2, false),
-            (8, 4, false),
-            (7, 3, false),
-            (8, u64::MAX, false),
-            (0, 0, false),
-            (0, u64::MAX, false),
+        // The next number says how many were deleted.
+        for (next, deleted) in [
+            (0, None),
+            (4, None),
+            (7, Some(2)),
+            (8, Some(3)),
+            (9, Some(4)),
         ] {
             let mut store = example();
-            (store.next_collection, store.deleted) = (CollectionNo(next), deleted);
-            let result = StoreFile::read(&store.encode(4));
-            assert_eq!(result.is_ok(), is_good, "{next} {deleted}");
+            store.next_collection = CollectionNo(next);
+            let read = StoreFile::read(&store.encode(4)).ok();
+            assert_eq!(read.map(|(_, file)| file.deleted()), deleted, "{next}");
         }
     }
 
@@ -308,7 +303,6 @@ mod tests {
     fn collections_that_nobody_knows_are_refused() {
         let mut store = example();
         store.collections = vec![collection(1, Keys::Plain, "ab")];
-        store.deleted = 6;
         let good = store.encode(1);
         let keys = good.len() - 4 - 2 - 1 - 1;
         for (at, byte, is_good) in [

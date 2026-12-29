@@ -843,7 +843,6 @@ fn numbers_can_run_out() {
     drop(Quiet::open(&disks, false).unwrap());
     let mut file = file_of(&disks[0]);
     file.next_collection = CollectionNo(u32::MAX - 1);
-    file.deleted = u64::from(u32::MAX) - 2;
     write(&disks[0], 1, &file).unwrap();
     let mut database = Quiet::open(&disks, false).unwrap();
     let last = database.create("last", Keys::Plain).unwrap();
