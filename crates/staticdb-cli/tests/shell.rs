@@ -296,7 +296,7 @@ fn files_are_copied_in_and_out() {
             &folder,
             &format!("get photos where name = '{name}' to '{name}'"),
         );
-        assert!(problem.starts_with(&format!("{name}: ")), "{problem}");
+        assert_eq!(problem, format!("There is a file {name} already."));
         assert_eq!(fs::read(folder.join(name)).unwrap(), b"other");
     }
     let list = say(&folder, "get photos");
@@ -314,7 +314,9 @@ fn files_are_copied_in_and_out() {
     assert_eq!(missing, "There is none with name = none.");
     assert!(!folder.join("new").exists());
     let missing = problem(&folder, "insert photos name = new from none");
-    assert!(missing.starts_with("none: "), "{missing}");
+    assert_eq!(missing, "There is no file none.");
+    let no_folder = problem(&folder, "get photos where name = small to no/new");
+    assert_eq!(no_folder, "The folder of no/new does not exist.");
     assert_eq!(
         say(&folder, "get photos where name = new"),
         "Nothing found."

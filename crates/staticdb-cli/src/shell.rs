@@ -7,7 +7,7 @@ use std::mem;
 use rmpv::Value;
 use staticdb_store::{Changes, Collection, Database, Error, Fill, Holds, KeyField, KeyType};
 use tokio::fs::{self, File};
-use tokio::io::{self, BufReader};
+use tokio::io::{self, BufReader, ErrorKind};
 
 use crate::Result;
 use crate::place::Place;
@@ -74,6 +74,16 @@ fn letters_apart(one: &str, other: &str) -> usize {
         }
     }
     row[other.len()]
+}
+
+/// Why a file of this computer cannot be read or made.
+fn about_file(path: &str, is_new: bool, error: &io::Error) -> String {
+    match error.kind() {
+        ErrorKind::NotFound if is_new => format!("The folder of {path} does not exist."),
+        ErrorKind::NotFound => format!("There is no file {path}."),
+        ErrorKind::AlreadyExists => format!("There is a file {path} already."),
+        _ => format!("{path}: {error}"),
+    }
 }
 
 impl Shell<'_> {
@@ -314,7 +324,7 @@ impl Shell<'_> {
         let mut upload = None;
         if let Some(path) = from {
             let file = File::open(&path).await;
-            let file = file.map_err(|error| format!("{path}: {error}"))?;
+            let file = file.map_err(|error| about_file(&path, false, &error))?;
             let size = file.metadata().await?.len();
             upload = Some(collection.upload(address, file, Some(size)).await?);
         }
@@ -400,7 +410,7 @@ impl Shell<'_> {
         let stream = stream.ok_or_else(|| one.none())?;
         let mut stream = BufReader::with_capacity(256 << 10, stream);
         let file = File::create_new(path).await;
-        let mut file = file.map_err(|error| format!("{path}: {error}"))?;
+        let mut file = file.map_err(|error| about_file(path, true, &error))?;
         let copied = io::copy_buf(&mut stream, &mut file).await;
         drop(file);
         if copied.is_err() {

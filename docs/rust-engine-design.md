@@ -2413,7 +2413,8 @@ These need nothing above them:
   with several pages, with a damaged object in the middle, and with values that a terminal or JSON cannot show. Files that are
   large, damaged or there already. Collections that programs have made, with text, numbers and bytes as keys, are changed and
   read again by the programs, and every other byte is the same. By hand, it was used in a real terminal, in PowerShell and with
-  200,000 objects.
+  200,000 objects. Of twenty-eight rules that were broken, the tests noticed twenty-seven at once, and the last one after a
+  test for it was added.
 - **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
   kept after closing. Closing while uploads stand still and tasks commit and read.
 

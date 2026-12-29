@@ -147,6 +147,9 @@ fn names_and_values_can_be_almost_anything() {
             assert_eq!(keys(&format!("{word} = {value}, x = 1")), expected);
             assert_eq!(keys(&format!("{word}={value} and x=1")), expected);
             assert_eq!(keys(&format!("{word} = {value}, and x = 1")), expected);
+            let expected = fields([("x", plain("1")), (word, plain(value))]);
+            assert_eq!(keys(&format!("x = 1, {word} = {value}")), expected);
+            assert_eq!(keys(&format!("x = 1 and {word} = {value}")), expected);
         }
         let expected = Sentence::Update(
             word.to_owned(),
