@@ -563,14 +563,22 @@ async fn transactions_are_tried_again() {
             for _ in 0..EACH {
                 let at = random.below(2) as usize;
                 let amount = random.below(1000) as i64;
-                loop {
+                for tries in 0.. {
+                    // If a change got lost, the two do not fit together, and it would never end.
+                    assert!(
+                        tries < 10_000,
+                        "an account and its payments do not fit together"
+                    );
                     let user = &users[at];
                     let result = match amount % 3 {
                         0 => take_back(&database, &accounts, &payments, user).await,
                         _ => pay(&database, &accounts, &payments, user, amount).await,
                     };
                     match result {
-                        Ok(more) => break sums[at] += more,
+                        Ok(more) => {
+                            sums[at] += more;
+                            break;
+                        }
                         Err(Error::Changed) => changed += 1,
                         Err(Error::Exists) => there += 1,
                         Err(error) => panic!("{error}"),
