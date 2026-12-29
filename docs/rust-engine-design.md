@@ -2,8 +2,8 @@
 
 Status: steps 1 to 8 are done. That is a complete database for one machine, for Rust, Python and the command line. Some of
 its tests were put off, see [Still to test](#still-to-test). It was made simpler on the way, see
-[Planned: collections and partition keys](#planned-collections-and-partition-keys) and
-[Planned: simpler commands and API](#planned-simpler-commands-and-api). The HTTP server and several machines are only
+[Collections and partition keys](#collections-and-partition-keys) and
+[Simpler commands and API](#simpler-commands-and-api). The HTTP server and several machines are only
 proposed. Written 2026-12-26, last changed 2026-12-29.
 
 ## Goal
@@ -84,7 +84,7 @@ CockroachDB also gives each store its own LSM engine and never puts two copies o
 the same data on one machine
 ([storage layer](https://www.cockroachlabs.com/docs/stable/architecture/storage-layer)).
 
-## Planned: collections and partition keys
+## Collections and partition keys
 
 Decided on 2026-12-27 and built by now, see [Order of work](#order-of-work). The goal was the simplest logic that is still safe,
 with little CPU and memory.
@@ -732,7 +732,7 @@ A review on 2026-12-27 left these to be decided:
   the queue of commits is limited by number and not by size, and each large value takes about 150
   bytes of memory.
 
-## Planned: simpler commands and API
+## Simpler commands and API
 
 Decided on 2026-12-29, and all of it is built by now: names and types of keys, numbers, and [lists](#listing) in the
 [disk and the store](#who-does-what), the functions for Rust and Python, and the commands. The first command line and API
@@ -1467,8 +1467,7 @@ Every file except `LOCK` starts with these 40 bytes:
 | 36 | 4 | Checksum of the 36 bytes before it |
 
 A file with an unknown version or flag, or the wrong number for its name or store, is refused.
-From step 7 on, a file starting with the old `staticDB V1.0` signature gets a clear "old format"
-error. Until then, it counts as damaged. New files are written under a temporary name, flushed
+So is a file of the C++ version, which starts with `staticDB V1.0`: it is not a StaticDB file. New files are written under a temporary name, flushed
 and then renamed.
 
 Owner numbers have 64 bits. Each time a store is opened, they start at a random place, so none is
@@ -1939,7 +1938,7 @@ The license stays GPL v3.
 
 ## Rust structure
 
-The modules up to step 6 exist. The others are planned, and the code samples are sketches.
+All of these modules exist. The code samples are sketches.
 
 ### Modules
 
@@ -2176,10 +2175,10 @@ two steps, but they are the hardest.
 5. **Large values and space limits.** Done. Large values are streamed in and out with little
    memory, each store stays under its size limit, and a full one can be emptied and used again.
 6. **Several SSDs.** Done. A database uses all SSDs that it gets. The library is split into several crates, and
-   was made simpler with [collections, partition keys and structs](#planned-collections-and-partition-keys).
+   was made simpler with [collections, partition keys and structs](#collections-and-partition-keys).
    Tested with only one real SSD.
 7. **Listing, and simpler commands and API.** Done, see
-   [Planned: simpler commands and API](#planned-simpler-commands-and-api).
+   [Simpler commands and API](#simpler-commands-and-api).
    All of a large collection can be listed with little memory, while others save.
 8. **Command-line shell.** Done. Every command is a sentence.
 9. **HTTP server.** The requests above, with login and encrypted connections.
