@@ -54,8 +54,10 @@ staticdb my-data < commands.txt
 ```
 
 `--json` is for other programs, with one object in each line. PowerShell does not know `<`. There, write
-`Get-Content commands.txt | staticdb my-data`. For several SSDs, give a folder on each of them, every time:
-`staticdb D:/data E:/data new`.
+`Get-Content commands.txt | staticdb my-data`. But the PowerShell of Windows itself makes a `?` out of letters like `é`
+on the way, so for them it has to be `cmd /c "staticdb my-data < commands.txt"`.
+
+For several SSDs, give a folder on each of them, every time: `staticdb D:/data E:/data new`.
 
 ## Python
 
