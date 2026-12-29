@@ -2125,6 +2125,9 @@ back with the HTTP server, but nothing of the code can be used.
 
 ## Testing
 
+GitHub runs all tests for every pull request to `master`, on Linux and on Windows, with Python 3.10 and 3.14, and with other random
+databases each time. It cannot be merged before they pass. See `.github/workflows/tests.yml`.
+
 `cargo test` runs everything. `cargo run --release --example speed -- <new folder>` measures
 the disk that the folder is on.
 
