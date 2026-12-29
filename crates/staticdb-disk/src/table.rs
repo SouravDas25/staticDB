@@ -194,7 +194,8 @@ impl Table {
         end: Option<&Bound>,
         file: &mut PageFile,
     ) -> Result<u32, Error> {
-        let head = self.head(file)?;
+        let head = self.head(file);
+        let head = head.inspect_err(|error| self.mark_damaged(error))?;
         let block = |bound: &Bound| {
             let key = bound.key.as_deref().unwrap_or_default();
             head.index.find(bound.hash, key).unwrap_or(0)
@@ -209,12 +210,12 @@ impl Table {
         if let Some(head) = heads::loaded(self) {
             return Ok(head);
         }
-        let head = Head::read(self, file);
-        head.map(Arc::new)
-            .inspect_err(|error| self.mark_damaged(error))
+        Head::read(self, file).map(Arc::new)
     }
 
-    /// Notes that something in it could not be read back.
+    /// Notes that something in it could not be read back, so no step of merging uses it any more. Reads
+    /// do not do that. A step that was chosen just before would take it for a table that was damaged
+    /// already, and put it into a level in which others have the same keys.
     fn mark_damaged(&self, error: &Error) {
         if matches!(error, Error::Damaged { .. }) {
             self.is_damaged.store(true, Ordering::Relaxed);

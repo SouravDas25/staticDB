@@ -4,6 +4,7 @@
 mod cached;
 mod checks;
 mod clearing;
+mod listing;
 mod versions;
 
 use super::commits::*;
@@ -25,6 +26,7 @@ use staticdb_types::{ClearingNo, CommitNo, Error, Key, MAX_KEY, Version};
 
 use checks::{Told, look_up, send, told};
 use clearing::{Gone, check_cleared};
+use listing::{Lists, check_lists, with_parts};
 
 use crate::entries::write_commits;
 use crate::table::TableInfo;
@@ -319,7 +321,7 @@ fn change_in(collections: [u64; 2], random: &mut Random, changes: &mut Changes) 
 }
 
 /// What is counted in [`live`].
-const COUNTS: usize = 13;
+const COUNTS: usize = 14;
 
 /// One store that lives through many faults, crashes and restarts. Now and then, a collection is
 /// deleted, and the store is told about it later.
@@ -329,13 +331,13 @@ const COUNTS: usize = 13;
 fn live(seed: u64) -> [u64; COUNTS] {
     let mut random = Random(seed);
     let mut disk = FakeDisk::new(seed);
-    let settings = with_cache(SMALL, seed);
+    let settings = with_parts(with_cache(SMALL, seed), seed / 3);
     let mut possible = vec![Versioned::new()];
     let [mut saved, mut not_saved, mut unknown, mut failed_opens] = [0; 4];
     let [mut saved_tables, mut failed_tables] = [0; 2];
     let [mut merges, mut failed_merges] = [0; 2];
     let [mut held, mut changed, mut looked_again] = [0; 3];
-    let [mut deleted, mut forgotten] = [0; 2];
+    let [mut deleted, mut forgotten, mut listed] = [0; 3];
     let mut gone = Gone::default();
     let mut said = ClearingNo(0);
     let mut collections = [0, 1];
@@ -369,6 +371,8 @@ fn live(seed: u64) -> [u64; COUNTS] {
                 let mut slow: Vec<(Search, Vec<Seen>)> = Vec::new();
                 // What was looked up for commits that come later.
                 let mut early: Vec<(Looked, Wanted, CommitNo)> = Vec::new();
+                let mut lists = Lists::default();
+                check_lists(store.shared(), &now, |key| gone.is_needed(key));
                 for _ in 0..random.below(20) {
                     if random.chance(15) {
                         let size = random.chance(50).then(|| 1 + random.below(200_000) as u64);
@@ -439,11 +443,14 @@ fn live(seed: u64) -> [u64; COUNTS] {
                             // It can find what was there when it began, or nothing.
                             values.push(now.get(&search.key).cloned());
                         }
+                        lists.changed(&now);
                         deleted += 1;
                     }
                     if random.chance(20) {
                         gone.tell_store(&mut store);
                     }
+                    let is_needed = |key: &[u8]| gone.is_needed(key);
+                    lists.go_on(&mut random, store.shared(), &mut file, &now, is_needed);
                     if store.shared().should_save_early() && random.chance(50) {
                         let _ = store.save_early();
                     }
@@ -495,6 +502,7 @@ fn live(seed: u64) -> [u64; COUNTS] {
                                 for (search, values) in &mut slow {
                                     values.push(now.get(&search.key).cloned());
                                 }
+                                lists.changed(&now);
                                 saved += 1;
                             }
                             for (told, (_, checks)) in told.into_iter().zip(&group) {
@@ -523,6 +531,9 @@ fn live(seed: u64) -> [u64; COUNTS] {
                         assert!(pages.reserve(&mut pages.start(), Room::For(1)).is_err());
                     }
                 }
+                listed += lists.ended;
+                lists.end(store.shared(), &mut file, |key| gone.is_needed(key));
+                check_lists(store.shared(), &now, |key| gone.is_needed(key));
             }
             Err(Error::Io(_)) => failed_opens += 1,
             Err(error) => panic!("{error}"),
@@ -547,6 +558,7 @@ fn live(seed: u64) -> [u64; COUNTS] {
         looked_again,
         deleted,
         forgotten,
+        listed,
     ]
 }
 
@@ -562,7 +574,8 @@ fn random_lives() {
     });
     println!(
         "commits saved, not saved, unknown, failed opens, tables saved, failed, merges, failed, \
-         checks held, failed, looked up again, collections deleted, forgotten: {totals:?}"
+         checks held, failed, looked up again, collections deleted, forgotten, \
+         lists: {totals:?}"
     );
     assert!(totals.iter().all(|&total| total > 500), "{totals:?}");
 }

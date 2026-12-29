@@ -1,6 +1,7 @@
 mod buffers;
 mod clearing;
 mod full;
+mod listing;
 mod space;
 mod streams;
 mod versions;
@@ -39,6 +40,7 @@ const SMALL: Settings = Settings {
         new_together: 200,
         step: 100,
     },
+    list: Settings::NORMAL.list,
     most_small: 10 * 4080,
     most_unflushed: 3 * 10 * 4080,
     reserve: Reserve {

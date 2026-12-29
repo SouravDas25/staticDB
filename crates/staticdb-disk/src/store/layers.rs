@@ -30,9 +30,14 @@ impl Layers {
         key: &[u8],
         limit: CommitNo,
     ) -> Option<Option<(Stored, Version)>> {
+        self.memory()
+            .find_map(|recent| recent.memory.get(hash, key, limit))
+    }
+
+    /// All memory tables, newest first.
+    pub(super) fn memory(&self) -> impl Iterator<Item = &Arc<Recent>> {
         let full = self.full.iter().rev().map(|full| &full.recent);
-        let mut newest_first = std::iter::once(&self.recent).chain(full);
-        newest_first.find_map(|recent| recent.memory.get(hash, key, limit))
+        std::iter::once(&self.recent).chain(full)
     }
 }
 

@@ -74,6 +74,24 @@ fn scan(table: &Arc<Table>, start: &Bound, file: &mut PageFile) -> Vec<(Key, Fou
     all
 }
 
+/// A cursor for a list reads less at once, and has to give the same.
+fn check_list(table: &Arc<Table>, start: &Bound, all: &[(Key, Found)], file: &mut PageFile) {
+    let (hasher, heads) = (hasher(), Heads::new(NO_LIMIT));
+    let mut cursor = Cursor::open_for_list(table, start, &heads, &hasher, file).unwrap();
+    for (key, found) in all {
+        let now = cursor.as_mut().expect("there is more");
+        assert_eq!(
+            (now.key().key, now.commit_no()),
+            (&key[..], found.commit_no)
+        );
+        assert_eq!(now.entry().stored(), found.stored);
+        if !now.advance(&hasher, file).unwrap() {
+            cursor = None;
+        }
+    }
+    assert!(cursor.is_none());
+}
+
 fn random_objects(random: &mut Random, count: usize, sizes: Sizes) -> Objects {
     let hasher = hasher();
     let mut objects = Objects::new();
@@ -146,6 +164,7 @@ fn check_scans(disk: &FakeDisk, table: &Arc<Table>, objects: &Objects) {
             .map(|((_, key), found)| (key, found));
         let all = scan(table, &start, &mut file);
         assert!(all.iter().map(|(key, found)| (key, found)).eq(expected));
+        check_list(table, &start, &all, &mut file);
     }
 }
 

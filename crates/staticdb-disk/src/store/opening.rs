@@ -201,6 +201,7 @@ impl Opening {
             saving: Mutex::default(),
             merging: Mutex::default(),
             limits: self.settings.merging,
+            list_limits: self.settings.list,
             clearing: RwLock::new(Arc::new(clearing)),
             stopped: AtomicBool::new(false),
             closing: AtomicBool::new(false),

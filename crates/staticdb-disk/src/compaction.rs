@@ -10,7 +10,6 @@
 #[cfg(test)]
 mod tests;
 
-use std::cmp::Ordering;
 use std::io;
 use std::ops::Range;
 use std::panic::resume_unwind;
@@ -23,7 +22,8 @@ use crate::clearing::{Clearing, Marks, Questions};
 use crate::large::LargeId;
 use crate::levels::{Part, Tables};
 use crate::manifest::Change;
-use crate::table::{BLOCK, Builder, Cursor, Kind, UnflushedTable};
+use crate::memtable::Target;
+use crate::table::{BLOCK, Builder, Cursor, Heads, Kind, UnflushedTable};
 use staticdb_files::{PageFile, Pages, WriteError, room_for};
 use staticdb_types::{Bound, CommitNo, Error, KeyHash, KeyHasher};
 
@@ -385,7 +385,7 @@ fn make_step(
 }
 
 /// The parts of a level that hold something between `start` and `end`.
-fn overlap(level: &[Part], start: &Bound, end: Option<&Bound>) -> Range<usize> {
+pub fn overlap(level: &[Part], start: &Bound, end: Option<&Bound>) -> Range<usize> {
     let first = level.partition_point(|part| part.start <= *start);
     let first = first.saturating_sub(1);
     let last = end.map_or(level.len(), |end| {
@@ -562,9 +562,9 @@ impl Step {
         let mut runs = Vec::with_capacity(self.from.len() + 1);
         let from = self.from.iter().map(slice::from_ref);
         for parts in from.chain([self.deeper_in(slice)]) {
-            runs.push(Run::open(parts, &slice.start, hasher, file)?);
+            runs.push(Run::open(parts, &slice.start, None, hasher, file)?);
         }
-        while let Some(newest) = next_object(&runs) {
+        while let Some(newest) = next_object(runs.iter().map(Run::target)) {
             let cursor = runs[newest].cursor.as_ref().expect("it has an object");
             let key = cursor.key();
             if let Some(end) = &slice.end
@@ -736,24 +736,28 @@ impl Slice {
 }
 
 /// Tables that follow each other in the sort order, read one after another.
-struct Run<'a> {
+pub struct Run<'a> {
     later: slice::Iter<'a, Part>,
     /// Nothing before this is read.
     start: &'a Bound,
+    /// Only for a list. See [`Cursor::open_for_list`].
+    heads: Option<&'a Heads>,
     /// It is `None` at the end.
-    cursor: Option<Cursor>,
+    pub cursor: Option<Cursor>,
 }
 
 impl<'a> Run<'a> {
-    fn open(
+    pub fn open(
         parts: &'a [Part],
         start: &'a Bound,
+        heads: Option<&'a Heads>,
         hasher: &KeyHasher,
         file: &mut PageFile,
     ) -> Result<Self, Error> {
         let mut run = Self {
             later: parts.iter(),
             start,
+            heads,
             cursor: None,
         };
         run.next_table(hasher, file)?;
@@ -766,12 +770,15 @@ impl<'a> Run<'a> {
             && let Some(part) = self.later.next()
         {
             let start = self.start.max(&part.start);
-            self.cursor = Cursor::open(&part.table, start, hasher, file)?;
+            self.cursor = match self.heads {
+                None => Cursor::open(&part.table, start, hasher, file)?,
+                Some(heads) => Cursor::open_for_list(&part.table, start, heads, hasher, file)?,
+            };
         }
         Ok(())
     }
 
-    fn advance(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<(), Error> {
+    pub fn advance(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<(), Error> {
         if let Some(cursor) = &mut self.cursor
             && !cursor.advance(hasher, file)?
         {
@@ -780,30 +787,24 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
+    /// Where its next object is sorted, or `None` at the end.
+    pub fn target(&self) -> Option<Target<'_>> {
+        self.cursor.as_ref().map(Cursor::target)
+    }
+
     fn is_at_same_key(&self, other: &Self) -> bool {
-        match (&self.cursor, &other.cursor) {
-            (Some(a), Some(b)) => a.compare(b) == Ordering::Equal,
-            _ => false,
-        }
+        let targets = (self.target(), other.target());
+        matches!(targets, (Some(a), Some(b)) if (a.0, a.1) == (b.0, b.1))
     }
 }
 
-/// The run with the next key, or `None` at the end of all of them. If several have the
+/// Which of several runs has the next key, or `None` at the end of all of them. If several have the
 /// same key, it is the one with the newest change.
-fn next_object(runs: &[Run<'_>]) -> Option<usize> {
-    let mut best: Option<(usize, &Cursor)> = None;
-    for (at, run) in runs.iter().enumerate() {
-        let Some(cursor) = &run.cursor else { continue };
-        let is_better = best.is_none_or(|(_, best)| match cursor.compare(best) {
-            Ordering::Less => true,
-            Ordering::Equal => cursor.commit_no() > best.commit_no(),
-            Ordering::Greater => false,
-        });
-        if is_better {
-            best = Some((at, cursor));
-        }
-    }
-    best.map(|(at, _)| at)
+pub fn next_object<'a>(runs: impl Iterator<Item = Option<Target<'a>>>) -> Option<usize> {
+    let targets = runs
+        .enumerate()
+        .filter_map(|(at, target)| Some((target?, at)));
+    targets.min().map(|(_, at)| at)
 }
 
 /// Writes the merged objects to new tables.

@@ -46,6 +46,7 @@ pub use clearing::IsNeeded;
 pub use queue::QueuePlace;
 pub use space::Fill;
 pub use store::{Checks, Looked, Opening, Settings, Store as OpenStore, Tried, create};
+pub use store::{ListLimits, ListPart, ListedValue, Listing};
 pub use stream::ValueStream;
 pub use wal::Recovery;
 pub use worker::{Status, Store};

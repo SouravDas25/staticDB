@@ -59,6 +59,8 @@ struct State {
     waiting: usize,
     /// Files cannot be made longer with `set_size`, as on a full disk.
     is_full: bool,
+    /// How many reads still work, if not all of them do.
+    reads_left: Option<u64>,
     /// How much fits on the disk.
     capacity: usize,
     steps: u64,
@@ -167,6 +169,7 @@ impl FakeDisk {
             held: Vec::new(),
             waiting: 0,
             is_full: false,
+            reads_left: None,
             capacity: usize::MAX / 2,
             steps: 0,
             flushes: 0,
@@ -192,6 +195,11 @@ impl FakeDisk {
 
     pub fn fail_growth(&self, is_full: bool) {
         self.state().is_full = is_full;
+    }
+
+    /// This many reads still work, and all others fail. With `None`, all of them work again.
+    pub fn fail_reads_after(&self, count: Option<u64>) {
+        self.state().reads_left = count;
     }
 
     /// Lets this many bytes fit on the disk.
@@ -275,6 +283,7 @@ impl FakeDisk {
             held: Vec::new(),
             waiting: 0,
             is_full: false,
+            reads_left: None,
             capacity: state.capacity,
             steps: 0,
             flushes: 0,
@@ -318,6 +327,7 @@ impl FakeDisk {
             held: Vec::new(),
             waiting: 0,
             is_full: false,
+            reads_left: None,
             capacity: state.capacity,
             steps: 0,
             flushes: 0,
@@ -577,7 +587,11 @@ struct FakeFile {
 
 impl DiskFile for FakeFile {
     fn read_at(&self, buffer: &mut [u8], position: u64) -> io::Result<usize> {
-        let state = self.disk.state_for(Work::Read);
+        let mut state = self.disk.state_for(Work::Read);
+        if let Some(left) = &mut state.reads_left {
+            let rest = left.checked_sub(1);
+            *left = rest.ok_or_else(|| io::Error::other("the test disk cannot read"))?;
+        }
         let position = usize::try_from(position).unwrap();
         Ok(state.files[self.file].now.read(buffer, position))
     }

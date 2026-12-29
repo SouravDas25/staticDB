@@ -25,11 +25,13 @@ use crate::entries::{ENTRY_HEAD, MAX_ENTRIES};
 use crate::queue::{Queue, QueuePlace};
 use crate::space::Fill;
 use crate::store;
-use crate::store::{Answer, Checks, Done, LookUp, Looked, Shared, Tried, Value, Waiting};
+use crate::store::{
+    Answer, Checks, Done, ListPart, Listing, LookUp, Looked, Shared, Tried, Value, Waiting,
+};
 use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
-use staticdb_types::{ClearingNo, CommitNo, Error, Version};
+use staticdb_types::{ClearingNo, CommitNo, Error, Key, Version};
 
 /// How many commits can wait, and how many reads. Past that, callers wait for a place in the
 /// queue.
@@ -355,6 +357,24 @@ impl Store {
             drop(value);
             pair = Some(buffers.take_pair().await);
         }
+    }
+
+    /// A part of all objects that belong to this list, sorted the way they are on the disk. The first
+    /// part comes after no key, and each other one after the `next` key of the part before it.
+    ///
+    /// Over all parts, everything that is there the whole time comes exactly once. What is saved or
+    /// deleted meanwhile can be in it or not, always with a value that it had during the list. The same
+    /// is true for objects that are not needed any more, see [`Store::clear_out`].
+    ///
+    /// If something cannot be read, or the store is closed, this gives an error instead of leaving
+    /// something out. The same part can be tried again. It is an [`Error::Invalid`] if a prefix does not
+    /// have the whole first field, or if the function of the list panics.
+    pub async fn list(&self, listing: &Listing, after: Option<Key>) -> Result<ListPart, Error> {
+        let listing = listing.clone();
+        // It is only closed together with the store.
+        let _permit = self.reads.acquire().await;
+        self.on_disk(move |shared, file| shared.list(&listing, after, file))
+            .await
     }
 
     /// Writes the large values of a commit to this store, which it is for. Some may have been

@@ -1,14 +1,18 @@
 //! Reads a table from front to back.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::sync::Arc;
 
-use super::{Entry, OBJECTS, ObjectHead, Objects, Table};
+use super::{Entry, Head, Heads, OBJECTS, ObjectHead, Objects, Table};
+use crate::memtable::Target;
 use staticdb_files::PageFile;
 use staticdb_types::{Bound, CommitNo, Error, HashedKey, KeyHash, KeyHasher};
 
 /// How many blocks are read at once: 256 KiB.
 const AHEAD: u32 = 64;
+/// How many a list reads at first. It may need only a few objects of each table. Each time it needs
+/// more, it reads twice as many.
+const FIRST_AHEAD: u32 = 4;
 /// How many bytes that were used already are kept until they are dropped.
 const KEPT: usize = AHEAD as usize * OBJECTS;
 
@@ -16,6 +20,7 @@ const KEPT: usize = AHEAD as usize * OBJECTS;
 pub struct Cursor {
     objects: Objects,
     now: Now,
+    is_for_list: bool,
 }
 
 struct Now {
@@ -32,8 +37,26 @@ impl Cursor {
         hasher: &KeyHasher,
         file: &mut PageFile,
     ) -> Result<Option<Self>, Error> {
-        let result = Self::try_open(table, start, hasher, file, AHEAD);
+        let head = table.head(file);
+        let result = head.and_then(|head| Self::try_open(table, head, start, hasher, file, AHEAD));
         result.inspect_err(|error| table.mark_damaged(error))
+    }
+
+    /// The same for a list. Like every read, it keeps the head of the table in memory, and does not mark
+    /// damage. See [`Table::mark_damaged`].
+    pub fn open_for_list(
+        table: &Arc<Table>,
+        start: &Bound,
+        heads: &Heads,
+        hasher: &KeyHasher,
+        file: &mut PageFile,
+    ) -> Result<Option<Self>, Error> {
+        let head = heads.get(table, file)?;
+        let cursor = Self::try_open(table, head, start, hasher, file, FIRST_AHEAD)?;
+        Ok(cursor.map(|cursor| Self {
+            is_for_list: true,
+            ..cursor
+        }))
     }
 
     /// The first key after `start`, without reading more than necessary.
@@ -43,7 +66,8 @@ impl Cursor {
         hasher: &KeyHasher,
         file: &mut PageFile,
     ) -> Result<Option<Bound>, Error> {
-        let cursor = Self::try_open(table, start, hasher, file, 1);
+        let head = table.head(file);
+        let cursor = head.and_then(|head| Self::try_open(table, head, start, hasher, file, 1));
         let cursor = cursor.inspect_err(|error| table.mark_damaged(error))?;
         Ok(cursor.map(|cursor| {
             let key = cursor.key();
@@ -56,12 +80,12 @@ impl Cursor {
 
     fn try_open(
         table: &Arc<Table>,
+        head: Arc<Head>,
         start: &Bound,
         hasher: &KeyHasher,
         file: &mut PageFile,
         ahead: u32,
     ) -> Result<Option<Self>, Error> {
-        let head = table.head(file)?;
         let key = start.key.as_deref().unwrap_or_default();
         // If this is before all of them, the first object is the first one that counts.
         let block = head.index.find(start.hash, key).unwrap_or(0);
@@ -74,7 +98,11 @@ impl Cursor {
             objects.at += now.head.key_length + now.head.value_length;
             next = Self::read(&mut objects, hasher, file)?;
         }
-        Ok(next.map(|now| Self { objects, now }))
+        Ok(next.map(|now| Self {
+            objects,
+            now,
+            is_for_list: false,
+        }))
     }
 
     /// Reads the object at `at`, or gives `None` at the end of the table.
@@ -103,15 +131,23 @@ impl Cursor {
     /// Moves on to the next object. Gives `false` at the end of the table.
     pub fn advance(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<bool, Error> {
         let result = self.try_advance(hasher, file);
-        result.inspect_err(|error| self.objects.table.mark_damaged(error))
+        result.inspect_err(|error| {
+            if !self.is_for_list {
+                self.objects.table.mark_damaged(error);
+            }
+        })
     }
 
     fn try_advance(&mut self, hasher: &KeyHasher, file: &mut PageFile) -> Result<bool, Error> {
+        let loaded = self.objects.next_block;
         self.objects.at += self.now.head.key_length + self.now.head.value_length;
         let Some(next) = Self::read(&mut self.objects, hasher, file)? else {
             return Ok(false);
         };
         self.now = next;
+        if self.objects.next_block > loaded {
+            self.objects.ahead = (2 * self.objects.ahead).min(AHEAD);
+        }
         Ok(true)
     }
 
@@ -123,17 +159,10 @@ impl Cursor {
         }
     }
 
-    /// Which of two objects comes first in the sort order.
-    pub fn compare(&self, other: &Self) -> Ordering {
-        let key = |cursor: &Self| {
-            let start = cursor.objects.at;
-            start..start + cursor.now.head.key_length
-        };
-        // The keys are needed only for the same hash, which is rare.
-        self.now
-            .hash
-            .cmp(&other.now.hash)
-            .then_with(|| self.objects.bytes[key(self)].cmp(&other.objects.bytes[key(other)]))
+    /// Where the object is sorted among those of other tables and of memory.
+    pub fn target(&self) -> Target<'_> {
+        let key = key_of(&self.objects, &self.now);
+        (self.now.hash, key, Reverse(self.commit_no()))
     }
 
     pub const fn commit_no(&self) -> CommitNo {
