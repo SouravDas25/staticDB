@@ -556,7 +556,12 @@ async fn a_file_is_saved_completely_or_not_at_all() {
         }
         assert!(files.get("file").await.unwrap().unwrap()[..] == *old);
         assert_eq!(files.get("new").await.unwrap(), None);
-        assert!(used() < before + (2 << 20), "{} {before}", used());
+        // If the input fails while something is written, the room is free once that has ended.
+        let start = Instant::now();
+        while used() >= before + (2 << 20) {
+            assert!(start.elapsed().as_secs() < 20, "{} {before}", used());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
     database.close().await;
 }
