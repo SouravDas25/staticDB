@@ -44,7 +44,7 @@ impl Changes {
         Self::default()
     }
 
-    /// Adds or replaces an object. Values over 256 KiB are written to the disk on their own before
+    /// Adds or replaces an object. Values over 255 KB are written to the disk on their own before
     /// the commit.
     ///
     /// If this or one of the others below fails, the changes made so far are kept.

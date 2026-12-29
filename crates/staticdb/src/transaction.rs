@@ -51,7 +51,7 @@ use staticdb_store::{Address, Changes, Database, Error, Version};
 /// * [`Error::Invalid`]: the partition key is another one than that of the changes before, this object is
 ///   changed already, a key is empty or a number over `i64::MAX`, or the collection was deleted.
 /// * [`Error::TooLarge`]: the keys have more than 65,529 bytes together, or the changes would add up to
-///   more than 64 MiB without the values over 256 KiB.
+///   more than 64 MB without the values over 255 KB.
 #[must_use = "nothing is saved without `commit`"]
 pub struct Transaction<'a> {
     database: &'a Database,

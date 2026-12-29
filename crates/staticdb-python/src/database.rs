@@ -148,7 +148,7 @@ pub struct Status {
     fill: &'static str,
     /// How many commits and uploads were refused because the store was full.
     refused: u64,
-    /// How many files are over 256 KiB.
+    /// How many files are over 255 KB.
     large_values: usize,
     /// How many sorted tables wait to be merged. With more than 8, commits are slowed down.
     unmerged_tables: usize,

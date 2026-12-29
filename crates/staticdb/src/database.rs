@@ -57,8 +57,8 @@ impl Database {
     ///   [`Options::without_missing`].
     /// * [`Error::Damaged`]: a file does not contain what was written to it.
     /// * [`Error::Invalid`]: the folders do not belong together, one of them is empty and the others
-    ///   are not, one of them is a config file, a limit is below 4 GiB, or the database is from a newer version that divides its
-    ///   keys in another way.
+    ///   are not, one of them is a config file, a limit is below 4 GB, or the database is from a newer
+    ///   version that divides its keys in another way.
     /// * [`Error::Io`]: a folder cannot be used.
     pub async fn open_with(
         folders: impl IntoIterator<Item = Folder>,
@@ -154,7 +154,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Fails if it is less than 4 GiB, or if there is no such store.
+    /// Fails if it is less than 4 GB, or if there is no such store.
     pub fn set_limit(&self, store: u32, limit: u64) -> Result<(), Error> {
         self.0.set_limit(store, limit)
     }

@@ -97,7 +97,7 @@ class Folder(NamedTuple):
 
     path: str | os.PathLike[str]
     limit: int | None = None
-    """How many bytes it may take, at least 4 GiB. Without a limit, it is 80% of the disk."""
+    """How many bytes it may take, at least 4 GB. Without a limit, it is 80% of the disk."""
 
 
 def _read(decoder: "msgspec.msgpack.Decoder[T]", data: bytes) -> T:
@@ -485,7 +485,7 @@ class Database:
         self._native.compact()
 
     def set_limit(self, store: int, limit: int) -> None:
-        """Changes how many bytes the store with this number may take, at least 4 GiB."""
+        """Changes how many bytes the store with this number may take, at least 4 GB."""
         self._native.set_limit(store, limit)
 
     def stores(self) -> list[Status]:
@@ -531,10 +531,10 @@ def open(
 
     A process that was forked cannot use it. Open it in the process that needs it.
 
-    - `largest_value`: the largest file or object in bytes, 1 GiB by default.
-    - `stream_memory`: how much memory all streams can take together, 256 MiB by default.
-    - `stream_buffer`: how much a stream reads or writes at once, 255 KiB by default.
-    - `cache_memory`: how much memory each folder can take to keep what was read or saved, 256 MiB by
+    - `largest_value`: the largest file or object in bytes, 1 GB by default.
+    - `stream_memory`: how much memory all streams can take together, 256 MB by default.
+    - `stream_buffer`: how much a stream reads or writes at once, 255 KB by default.
+    - `cache_memory`: how much memory each folder can take to keep what was read or saved, 256 MB by
       default.
     - `without_missing`: open it although some folders are missing. What is in them raises
       `UnavailableError`."""
