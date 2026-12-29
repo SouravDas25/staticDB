@@ -3,11 +3,11 @@
 use std::borrow::Borrow;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::Bound::{Included, Unbounded};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use crate::stored::Stored;
-use staticdb_types::{CommitNo, Key, KeyHash, Version};
+use staticdb_types::{Bound, CommitNo, Key, KeyHash, Version};
 
 /// How many changes are added before readers get a turn.
 const TURN: usize = 256;
@@ -17,14 +17,14 @@ const CHANGE_MEMORY: usize = (size_of::<Place>() + size_of::<Option<Stored>>()) 
 
 /// Where a change is sorted: by hash, then key, then newest first.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Place {
-    hash: KeyHash,
-    key: Key,
-    commit_no: Reverse<CommitNo>,
+pub struct Place {
+    pub hash: KeyHash,
+    pub key: Key,
+    pub commit_no: Reverse<CommitNo>,
 }
 
 /// The same with a key that belongs to somebody else. Looking for one does not copy the key.
-type Target<'a> = (KeyHash, &'a [u8], Reverse<CommitNo>);
+pub type Target<'a> = (KeyHash, &'a [u8], Reverse<CommitNo>);
 
 /// Whatever says where a change is sorted. A map can only look for something that its own keys can
 /// be borrowed as.
@@ -127,10 +127,46 @@ impl Memtable {
         let table = self.read();
         let mut changes = table
             .changes
-            .range::<dyn Sorted, _>((Bound::Included(from), Bound::Unbounded));
+            .range::<dyn Sorted, _>((Included(from), Unbounded));
         let (place, stored) = changes.next()?;
         let with_version = |stored: &Stored| (stored.clone(), Version(place.commit_no.0));
         (place.hash == hash && *place.key == *key).then(|| stored.as_ref().map(with_version))
+    }
+
+    /// The next keys from `start` on, each with its newest change that is not newer than `limit`. It gives
+    /// `count` of them, or fewer if there are no more.
+    pub fn newest_from(
+        &self,
+        start: &Bound,
+        limit: CommitNo,
+        count: usize,
+    ) -> Vec<(Place, Option<Stored>)> {
+        let table = self.read();
+        let from = |hash: KeyHash, key: &[u8], commit_no: CommitNo| {
+            let from: Target<'_> = (hash, key, Reverse(commit_no));
+            let from: &dyn Sorted = &from;
+            let mut changes = table
+                .changes
+                .range::<dyn Sorted, _>((Included(from), Unbounded));
+            changes.next()
+        };
+        let mut found = Vec::with_capacity(count);
+        let key = start.key.as_deref().unwrap_or_default();
+        let mut next = from(start.hash, key, CommitNo(u64::MAX));
+        // One key can have very many changes. So it looks for the next one that counts, instead of going
+        // through all of them while commits wait.
+        while found.len() < count
+            && let Some((place, stored)) = next
+        {
+            let is_too_new = place.commit_no.0 > limit;
+            if !is_too_new {
+                found.push((place.clone(), stored.clone()));
+            }
+            // The first commit is 1, so with 0 it comes after all changes to this key.
+            let commit_no = if is_too_new { limit } else { CommitNo(0) };
+            next = from(place.hash, &place.key, commit_no);
+        }
+        found
     }
 
     /// Passes on the newest change to each key, in order.
@@ -168,7 +204,7 @@ impl Memtable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use staticdb_types::testing::all_kinds_of_keys;
+    use staticdb_types::testing::{Random, all_kinds_of_keys, odd_key};
 
     fn object(text: &str) -> Option<Stored> {
         Some(Stored::Small(text.as_bytes().into()))
@@ -197,6 +233,58 @@ mod tests {
             (9, Some(saved("new", 6))),
         ] {
             assert_eq!(table.get(hash, b"a", CommitNo(limit)), expected, "{limit}");
+        }
+    }
+
+    /// From every place on, up to every commit, and with every number of keys at once. The model has all
+    /// changes to each key.
+    #[test]
+    fn the_next_keys_are_found_from_anywhere_on() {
+        for seed in 0..100 {
+            let mut random = Random(seed);
+            let table = Memtable::default();
+            let mut model = BTreeMap::<(KeyHash, Key), Vec<(CommitNo, Option<Stored>)>>::new();
+            let last = 1 + random.below(30) as u64;
+            for commit_no in (1..=last).map(CommitNo) {
+                // One of them has most of the changes. Many are the start of another one.
+                let number = [7, random.below(20)][random.below(2)];
+                let (hash, key) = (KeyHash(number as u64 % 3 * 2), odd_key(number));
+                let stored = object(&commit_no.0.to_string()).filter(|_| !random.chance(30));
+                table.add(commit_no, [(hash, key.clone(), stored.clone())]);
+                let changes = model.entry((hash, key)).or_default();
+                changes.push((commit_no, stored));
+            }
+            let mut starts = vec![Bound::START];
+            for hash in (0..=6).map(KeyHash) {
+                starts.push(Bound { hash, key: None });
+                for key in (0..20).map(odd_key) {
+                    let after = [&key[..], b"\0"].concat();
+                    starts.extend([key, after].map(|key| Bound {
+                        hash,
+                        key: Some(key),
+                    }));
+                }
+            }
+            for limit in (0..=last).map(CommitNo) {
+                for start in &starts {
+                    let keys = model.iter();
+                    let keys = keys.filter(|((hash, key), _)| start.is_before(*hash, key));
+                    let newest = keys.filter_map(|((hash, key), changes)| {
+                        let mut changes = changes.iter().rev();
+                        let (commit_no, stored) = changes.find(|(number, _)| *number <= limit)?;
+                        let place = Place {
+                            hash: *hash,
+                            key: key.clone(),
+                            commit_no: Reverse(*commit_no),
+                        };
+                        Some((place, stored.clone()))
+                    });
+                    let mut expected: Vec<_> = newest.collect();
+                    let count = random.below(expected.len() + 2);
+                    expected.truncate(count);
+                    assert_eq!(table.newest_from(start, limit, count), expected, "{seed}");
+                }
+            }
         }
     }
 
@@ -267,6 +355,9 @@ mod tests {
             sorted.push(Key::from(key));
             Ok(())
         });
-        assert_eq!((result, sorted), (Ok(()), keys));
+        assert_eq!((result, &sorted), (Ok(()), &keys));
+        let start = Bound { hash, key: None };
+        let all = table.newest_from(&start, CommitNo(1), keys.len() + 1);
+        assert!(all.iter().map(|(place, _)| &place.key).eq(&keys));
     }
 }

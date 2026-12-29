@@ -43,6 +43,7 @@ pub const SMALL: Settings = Settings {
         new_together: 30,
         step: 6,
     },
+    list: Settings::NORMAL.list,
     most_small: 2 * 4080,
     most_unflushed: 5 * 4080,
     reserve: Reserve {

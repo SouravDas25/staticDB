@@ -28,6 +28,7 @@ use staticdb_types::{
 };
 
 use super::layers::Layers;
+use super::listing::ListLimits;
 
 /// With more new tables than this, commits are slowed down, so that merging can keep up.
 pub(super) const MANY_NEW_TABLES: usize = 8;
@@ -80,6 +81,7 @@ pub struct Shared {
     /// The same for merging tables. It counts the steps, see [`Shared::merge_tables`].
     pub(super) merging: Mutex<u32>,
     pub(super) limits: Limits,
+    pub(super) list_limits: ListLimits,
     /// What is still needed. Only the thread that makes the commits changes it.
     pub(super) clearing: RwLock<Arc<Clearing>>,
     /// A flush of the page file or manifest failed, so nothing more may be written.
@@ -162,10 +164,22 @@ impl Shared {
     /// Finishes a read that needs the disk.
     pub fn search(&self, search: &Search, file: &mut PageFile) -> Result<Found, Error> {
         let stored = self.find(search, file)?;
-        if let Some(found) = self.resolve(&search.key, stored) {
+        self.value_of(&search.key, stored, search.view.limit, file)
+    }
+
+    /// The value of what was found for a key up to this commit. If it was a large one that is gone, the
+    /// key is looked up again.
+    pub(super) fn value_of(
+        &self,
+        key: &[u8],
+        stored: Found<Stored>,
+        limit: CommitNo,
+        file: &mut PageFile,
+    ) -> Result<Found, Error> {
+        if let Some(found) = self.resolve(key, stored) {
             return Ok(found);
         }
-        match self.get_after(&search.key, Some(search.view.limit))? {
+        match self.get_after(key, Some(limit))? {
             Answer::Known(found) => Ok(found),
             Answer::OnDisk(again) => self.search(&again, file),
         }

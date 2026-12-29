@@ -22,6 +22,7 @@ mod checks;
 mod clearing;
 mod commits;
 mod layers;
+mod listing;
 mod opening;
 mod shared;
 
@@ -31,6 +32,7 @@ use crate::stored::MOST_SMALL;
 
 pub use checks::{Checks, LookUp, Looked, Tried};
 pub use commits::{Store, Waiting};
+pub use listing::{ListLimits, ListPart, ListedValue, Listing};
 pub use opening::{Opening, create};
 pub use shared::{Answer, Done, Shared, Value};
 
@@ -50,6 +52,8 @@ pub struct Settings {
     pub manifest: u64,
     /// When and how much to merge.
     pub merging: Limits,
+    /// How long the parts of a list are.
+    pub list: ListLimits,
     /// Larger values get a place of their own.
     pub most_small: usize,
     /// An upload starts a flush whenever this many bytes have been written since the last one, so
@@ -67,6 +71,11 @@ impl Settings {
         growth: 64 << 20,
         manifest: 1 << 20,
         merging: Limits::NORMAL,
+        list: ListLimits {
+            objects: 1000,
+            bytes: 256 << 10,
+            read: 8 << 20,
+        },
         most_small: MOST_SMALL,
         most_unflushed: 64 << 20,
         reserve: Reserve::NORMAL,
