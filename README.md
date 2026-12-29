@@ -8,6 +8,21 @@ the command line, from Python and from Rust, and each of them reads what the oth
 - [Architecture](./docs/architecture.md): how it works inside
 - [Design and plan](./docs/rust-engine-design.md): every detail, the reasons, and what comes next
 
+## What you get
+
+This is what happens when a program changes an order, and what each step is good for:
+
+![The six steps of a save, and what each one gives you. 1: the partition key picks the SSD, so all orders of a user are
+found at once. 2: versions are compared, so no change gets lost. 3: the log is flushed before the answer, so what is saved
+survives a power cut, and all who wait share one flush. 4: memory keeps what is used often. 5: everything else is only on
+the SSD, so there can be more data than fits in memory. 6: each 4 KiB has a checksum, so damaged data is an error and not
+a wrong answer.](./docs/benefits.svg)
+
+The numbers were measured on one Windows computer with one SSD, with objects of 100 bytes. The reads are from 256 callers
+that mostly want the same 1% of 5 million objects. Lists, and reads without the cache, mostly came from the memory of
+Windows. How much faster several SSDs are was not measured yet. The [design](./docs/rust-engine-design.md) has all
+measurements.
+
 ## Command line
 
 Until there are finished packages, this needs [Rust](https://rustup.rs) to build it:
@@ -177,7 +192,8 @@ No change gets lost if several tasks update the same order at once. A struct can
 ## The C++ version
 
 The first version, from 2017 and 2018, was written in C++, with a driver for Python and a website in Django. It is
-[in the history](https://github.com/SouravDas25/staticDB/tree/063ba2f/legacy) of this repository.
+[in the history](https://github.com/SouravDas25/staticDB/tree/063ba2f/legacy) of this repository, and so are its
+[drawings](https://github.com/SouravDas25/staticDB/tree/063ba2f/UML).
 
 ## License
 
