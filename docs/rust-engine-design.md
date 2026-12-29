@@ -2240,7 +2240,7 @@ These need nothing above them:
 - **Never short without an error.** A wrong bit in every block of every table, a disk that fails at each single read, and closing at
   any moment. Afterwards the same list works.
 - **Deliberate breaks.** Thirty-two rules were broken, one at a time. The tests noticed thirty-one at once, and the last one after its
-  test got larger tables.
+  test got larger tables. Fifteen more were chosen by somebody who did not write the code, and all of them were noticed.
 
 **Space limits**
 
