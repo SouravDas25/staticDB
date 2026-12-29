@@ -10,31 +10,11 @@ use crate::router::Router;
 use staticdb_disk::{Checks, Upload};
 use staticdb_types::{Error, Key, Version};
 
-/// Changes that are saved together or not at all.
+/// Changes that are saved together or not at all, with checks if they are based on something.
 ///
 /// They can be in several collections, but all of them have to have the same partition key. So they
 /// are on the same SSD, and one flush saves them. In a collection without partition keys, the key
 /// itself counts as one.
-///
-/// Each object is held once, with its last change. Cloning does not copy the values, so it is cheap
-/// to keep a copy for trying again.
-///
-/// ```no_run
-/// # use staticdb_store as staticdb;
-/// # async fn example(database: staticdb::Database) -> Result<(), staticdb::Error> {
-/// use staticdb::{Changes, Keys};
-///
-/// let orders = database.create_collection("orders", Keys::WithPartition).await?;
-/// let profiles = database.create_collection("profiles", Keys::Plain).await?;
-///
-/// let mut changes = Changes::new();
-/// changes.set(&orders, ("user1", "order-17"), *b"2 lamps")?;
-/// changes.delete(&orders, ("user1", "order-16"))?;
-/// changes.set(&profiles, "user1", *b"Ana")?;
-/// database.commit(changes).await?;
-/// # Ok(())
-/// # }
-/// ```
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
     /// What all of them have in common. There is nothing yet as long as there are no changes.
@@ -61,20 +41,10 @@ impl Changes {
         Self::default()
     }
 
-    /// Adds or replaces an object.
+    /// Adds or replaces an object. Values over 256 KiB are written to the disk on their own before
+    /// the commit.
     ///
-    /// Values over 256 KiB are written to the disk on their own before the commit. If they
-    /// do not fit in memory, use [`Collection::upload`] instead.
-    ///
-    /// # Errors
-    ///
-    /// The changes made so far are kept.
-    ///
-    /// * [`Error::Invalid`]: the address does not have the parts that this collection needs, a part
-    ///   is empty, the partition key is another one than that of the changes made so far, or the
-    ///   collection was deleted.
-    /// * [`Error::TooLarge`]: the address has more than 65,529 bytes, or the changes would add up
-    ///   to more than 64 MiB without the values over 256 KiB.
+    /// If this or one of the others below fails, the changes made so far are kept.
     pub fn set<'a>(
         &mut self,
         collection: &Collection,
@@ -88,10 +58,6 @@ impl Changes {
     }
 
     /// Adds or replaces an object whose value was uploaded before.
-    ///
-    /// # Errors
-    ///
-    /// The same as for [`Changes::set`].
     pub fn set_uploaded<'a>(
         &mut self,
         collection: &Collection,
@@ -104,10 +70,6 @@ impl Changes {
     }
 
     /// Deletes an object. Deleting one that does not exist is not an error.
-    ///
-    /// # Errors
-    ///
-    /// The same as for [`Changes::set`].
     pub fn delete<'a>(
         &mut self,
         collection: &Collection,
@@ -119,11 +81,7 @@ impl Changes {
     }
 
     /// The commit is only saved if this object still has this version. Otherwise it gives
-    /// [`Error::Changed`].
-    ///
-    /// # Errors
-    ///
-    /// The same as for [`Changes::set`]. All checks together can take 1 MiB.
+    /// [`Error::Changed`]. A commit can also have nothing but checks.
     pub fn check<'a>(
         &mut self,
         collection: &Collection,
@@ -179,8 +137,8 @@ impl Changes {
         Ok(())
     }
 
-    /// What the changes have in common, and what the disk has to save and to check. There is nothing if
-    /// there are no changes.
+    /// What the changes have in common, and what the disk has to save and to check. There is
+    /// nothing if there are no changes.
     pub(crate) fn for_disk(
         self,
         database: &Arc<Router>,
