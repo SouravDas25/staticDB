@@ -1,0 +1,272 @@
+//! Tests that run the real program.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde::{Deserialize, Serialize};
+use staticdb::{Changes, Database, Record};
+
+/// An empty folder for one test.
+fn folder(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    if folder.exists() {
+        fs::remove_dir_all(&folder).unwrap();
+    }
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// Runs the program in this folder, and types this. Gives what it says, or the problem if it fails.
+fn typed(folder: &Path, words: &[&str], input: &str) -> Result<String, String> {
+    let mut program = Command::new(env!("CARGO_BIN_EXE_staticdb"));
+    program.current_dir(folder).args(words);
+    let pipes = program.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = pipes.stderr(Stdio::piped()).spawn().unwrap();
+    // It may have ended already.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = child.wait_with_output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap().trim_end().to_owned();
+    match status.success() {
+        true => {
+            assert_eq!(text(stderr), "");
+            Ok(text(stdout))
+        }
+        false => Err(text(stderr)),
+    }
+}
+
+fn run(folder: &Path, line: &str) -> Result<String, String> {
+    let words: Vec<_> = line.split(' ').collect();
+    typed(folder, &words, "")
+}
+
+fn has(problem: Result<String, String>, part: &str) {
+    let problem = problem.unwrap_err();
+    assert!(problem.contains(part), "{problem}");
+}
+
+const ORDER: &str = r#"{"user": "user 1", "id": "order-17", "price": 50}"#;
+
+#[test]
+fn a_database_is_only_made_if_somebody_says_so() {
+    let folder = folder("new");
+    for line in ["db", "db collections", "db gett orders a"] {
+        has(run(&folder, line), "there is no database in db");
+    }
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!(run(&folder, "db new").unwrap(), "made a new database");
+    has(run(&folder, "db new"), "there is a database in db already");
+    has(
+        run(&folder, "other db new"),
+        "there is a database in db already",
+    );
+    has(
+        run(&folder, "db gett orders a"),
+        "there is no database in gett",
+    );
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    let none = "there are no collections yet";
+    assert_eq!(run(&folder, "db collections").unwrap(), none);
+    for words in [&[][..], &["help"], &["--help"], &["db", "help"]] {
+        assert!(typed(&folder, words, "").unwrap().contains("compact"));
+    }
+}
+
+#[test]
+fn commands_come_from_the_command_line_or_one_after_the_other() {
+    let folder = folder("commands");
+    run(&folder, "db new").unwrap();
+    let script = format!(
+        "create orders partition-key\n\ncreate photos\r\nput orders \"user 1\" order-17 {ORDER}\n\
+         get orders \"user 1\" order-17\ncollections"
+    );
+    let said = typed(&folder, &["db"], &script).unwrap();
+    let list = "orders: a partition key and a key\nphotos: a key";
+    let expected = format!("created\ncreated\nsaved\n{ORDER}\n{list}");
+    assert_eq!(said, expected);
+
+    let address = ["db", "get", "orders", "user 1", "order-17"];
+    assert_eq!(typed(&folder, &address, "").unwrap(), ORDER);
+    let new = ORDER.replace("50", "60");
+    let put = ["db", "put", "orders", "user 1", "order-17"];
+    typed(&folder, &[&put[..], &[&new]].concat(), "").unwrap();
+    assert_eq!(typed(&folder, &address, "").unwrap(), new);
+    let lines = ORDER.replace(", ", ",\n");
+    typed(&folder, &[&put[..], &["-"]].concat(), &lines).unwrap();
+    assert_eq!(typed(&folder, &address, "").unwrap(), ORDER);
+
+    // The first problem ends it, and nothing after it is done.
+    let script = "delete orders \"user 1\" order-17\ndelete orders a\ndrop orders forever\n";
+    let problem = "line 2: an address in orders is a partition key and a key";
+    assert_eq!(typed(&folder, &["db"], script).unwrap_err(), problem);
+    assert_eq!(run(&folder, "db collections").unwrap(), list);
+    has(
+        typed(&folder, &address, ""),
+        "there is nothing at this address",
+    );
+    has(
+        typed(&folder, &["db"], "get orders \"user"),
+        "line 1: the second \" is missing",
+    );
+    assert_eq!(typed(&folder, &["db"], "quit\nwrong").unwrap(), "");
+}
+
+#[test]
+fn what_makes_no_sense_changes_nothing() {
+    let folder = folder("wrong");
+    run(&folder, "db new").unwrap();
+    run(&folder, "db create orders").unwrap();
+    run(&folder, r#"db put orders a {"id":"a"}"#).unwrap();
+    for (line, part) in [
+        (
+            r#"db put orders a {"id":"b"}"#,
+            r#"no field of the object is "a""#,
+        ),
+        (
+            r#"db put orders 5 {"id":5}"#,
+            r#"no field of the object is "5""#,
+        ),
+        (r#"db put orders a {"id":"a""#, "not an object in JSON"),
+        ("db put orders a", "an address in orders is a key"),
+        (
+            r#"db put orders a b {"id":"a"}"#,
+            "an address in orders is a key",
+        ),
+        (r#"db put none a {"id":"a"}"#, "there is no collection none"),
+        (
+            "db put",
+            "it has to be: put <collection> <address> <object>",
+        ),
+        ("db get orders b", "there is nothing at this address"),
+        ("db drop orders", "write: drop orders forever"),
+        ("db drop none", "there is no collection none"),
+        ("db drop none forever", "there is no collection none"),
+        ("db create orders partition-key", "kind of keys"),
+        ("db limit 1 3", "4 GiB"),
+        ("db limit 2 500", "no store with this number"),
+        ("db limit 1 many", "whole number"),
+        ("db stores now", "it has to be: stores"),
+    ] {
+        has(run(&folder, line), part);
+    }
+    has(
+        typed(&folder, &["db"], "gett orders a"),
+        "there is no such command",
+    );
+    assert_eq!(run(&folder, "db get orders a").unwrap(), r#"{"id": "a"}"#);
+    assert_eq!(run(&folder, "db drop orders forever").unwrap(), "deleted");
+    has(
+        run(&folder, "db get orders a"),
+        "there is no collection orders",
+    );
+}
+
+#[test]
+fn files_are_copied_in_and_out() {
+    let folder = folder("files");
+    run(&folder, "db new").unwrap();
+    run(&folder, "db create photos").unwrap();
+    // More than what is shown, and more than fits in one buffer.
+    let large: Vec<u8> = (0..17_000_001_u32).map(|at| (at % 251) as u8).collect();
+    for (name, bytes) in [
+        ("empty", &b""[..]),
+        ("small", b"\x89PNG"),
+        ("large", &large),
+    ] {
+        fs::write(folder.join(name), bytes).unwrap();
+        assert_eq!(
+            run(&folder, &format!("db upload photos a {name}")).unwrap(),
+            "saved"
+        );
+        let shown = run(&folder, "db get photos a").unwrap();
+        assert!(
+            shown.starts_with(&format!("a file with {} bytes", bytes.len())),
+            "{shown}"
+        );
+        assert_eq!(
+            run(&folder, &format!("db download photos a {name}.new")).unwrap(),
+            "saved"
+        );
+        assert!(fs::read(folder.join(format!("{name}.new"))).unwrap() == bytes);
+    }
+    has(run(&folder, "db download photos a small"), "small: ");
+    assert_eq!(fs::read(folder.join("small")).unwrap(), b"\x89PNG");
+    has(
+        run(&folder, "db download photos b nothing"),
+        "there is nothing at this address",
+    );
+    assert!(!folder.join("nothing").exists());
+    has(run(&folder, "db upload photos a none"), "none: ");
+    has(
+        run(&folder, "db upload photos a b small"),
+        "an address in photos is a key",
+    );
+    assert_eq!(run(&folder, "db delete photos a").unwrap(), "deleted");
+    has(
+        run(&folder, "db get photos a"),
+        "there is nothing at this address",
+    );
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
+struct Order {
+    #[partition_key]
+    user: String,
+    #[key]
+    id: String,
+    price: u32,
+}
+
+/// Programs and the shell use the same objects, but not at the same time.
+#[test]
+fn programs_read_what_the_shell_has_saved() {
+    let folder = folder("programs");
+    let folders = ["one", "two"].map(|name| folder.join(name));
+    run(&folder, "one two new").unwrap();
+    run(&folder, "one two create orders partition-key").unwrap();
+    has(run(&folder, "one collections"), "missing");
+    let put = ["one", "two", "put", "orders", "user 1", "order-17", ORDER];
+    typed(&folder, &put, "").unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    runtime.unwrap().block_on(async {
+        let folders = folders.iter().map(staticdb::Folder::new);
+        let database = Database::open_with(folders, staticdb::Options::default());
+        let database = database.await.unwrap();
+        let orders = database.collection::<Order>("orders").unwrap();
+        let order = orders.get(("user 1", "order-17")).await.unwrap().unwrap();
+        let (user, id) = ("user 1".to_owned(), "order-17".to_owned());
+        assert_eq!(
+            order,
+            Order {
+                user,
+                id,
+                price: 50
+            }
+        );
+        let id = "order-18".to_owned();
+        orders.put(&Order { id, ..order }).await.unwrap();
+        has(run(&folder, "one two collections"), "another program");
+        database.commit(Changes::new()).await.unwrap();
+        database.close().await;
+    });
+    let get = ["one", "two", "get", "orders", "user 1", "order-18"];
+    let expected = ORDER.replace("17", "18");
+    assert_eq!(typed(&folder, &get, "").unwrap(), expected);
+
+    let stores = run(&folder, "one two stores").unwrap();
+    assert_eq!(stores.lines().count(), 2, "{stores}");
+    assert_eq!(run(&folder, "one two limit 2 5").unwrap(), "changed");
+    assert_eq!(run(&folder, "one two compact").unwrap(), "done");
+    let stores = typed(&folder, &["one", "two"], "limit 2 5\nstores").unwrap();
+    assert!(
+        stores.contains("store 2: 0.0 of 5.0 GiB used, room for "),
+        "{stores}"
+    );
+}

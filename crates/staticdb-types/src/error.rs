@@ -88,7 +88,9 @@ impl fmt::Display for Error {
             ),
             Self::StoreFull(store) => write!(f, "store {store} is full"),
             Self::Missing(store) => write!(f, "store {store} is missing"),
-            Self::Locked => f.write_str("the store is already open"),
+            Self::Locked => {
+                f.write_str("another program, or another part of this one, has it open")
+            }
             Self::Damaged {
                 file,
                 position,
