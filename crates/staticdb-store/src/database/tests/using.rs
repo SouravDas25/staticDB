@@ -201,12 +201,13 @@ async fn changes_belong_to_one_database() {
     let [one, other] = [1, 2].map(|seed| vec![FakeDisk::new(seed)]);
     let first = open(&one, Options::default()).await.unwrap();
     let second = open(&other, Options::default()).await.unwrap();
+    // It gets another number there. With the same one, it would look like the same object.
+    collections(&second).await;
     let (here, there) = (plain(&first).await, plain(&second).await);
     let foreign = set(&there, "key", *b"value");
     let mut mixed = set(&here, "key", *b"value");
     mixed.set(&there, "key", *b"value").unwrap();
     let mut turned = set(&there, "key", *b"value");
-    turned.set(&here, "key", *b"value").unwrap();
     turned.set(&here, "key", *b"value").unwrap();
     for changes in [foreign.clone(), mixed, turned] {
         assert!(is_invalid(&first.commit(changes.clone()).await));

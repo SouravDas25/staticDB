@@ -129,7 +129,7 @@ async fn raise(store: &Store, pair: usize, random: &mut Random) -> (u64, Result<
             changes.set(key, bytes).unwrap();
         }
         match store.save_if(changes, checks).await {
-            Err(Error::Changed) => failed = Some(versions),
+            Err(Error::Changed | Error::Exists) => failed = Some(versions),
             result => {
                 // They can only differ if they were read before and after somebody else's save.
                 assert!(numbers[0] == numbers[1] || result.is_err());
@@ -368,7 +368,7 @@ fn saves_with_checks_share_one_flush() {
             let expected = Version(CommitNo(number as u64 / 3 + 1));
             assert!(matches!(result, Ok(Tried::Saved(version)) if version == expected));
         } else {
-            assert!(matches!(result, Err(Error::Changed)));
+            assert!(matches!(result, Err(Error::Exists)));
         }
     }
 }
@@ -389,12 +389,12 @@ async fn a_failed_save_leaves_nothing_behind() {
         let failed = store
             .save_if(set("key", new.clone()), check("key", None))
             .await;
-        assert!(matches!(failed, Err(Error::Changed)));
+        assert!(matches!(failed, Err(Error::Exists)));
         let value = store.upload(&new[..], None).await.unwrap();
         let failed = store
             .save_if(uploaded("key", value), check("key", None))
             .await;
-        assert!(matches!(failed, Err(Error::Changed)));
+        assert!(matches!(failed, Err(Error::Exists)));
     }
     assert_eq!(
         (store.shared.unknown_slots(), store.status().used),

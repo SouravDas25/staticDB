@@ -45,11 +45,11 @@ impl Waiting {
         }
     }
 
-    /// Says that it is saved with this number, or that its checks have failed.
-    fn answer(self, number: Option<CommitNo>) {
+    /// Says that it is saved with this number, or which of its checks has failed.
+    fn answer(self, number: Result<CommitNo, Error>) {
         let saved = number.map(|number| Tried::Saved(Version(number)));
         // The caller may have stopped waiting.
-        let _ = self.reply.send(saved.ok_or(Error::Changed));
+        let _ = self.reply.send(saved);
     }
 
     /// Says that it is not saved.
@@ -65,7 +65,7 @@ impl Waiting {
 
 /// A commit and its number. One without a number is not saved, because its checks have failed. It
 /// still has its place in the order.
-type Numbered = (Waiting, Option<CommitNo>);
+type Numbered = (Waiting, Result<CommitNo, Error>);
 
 /// An open store. Exactly one thread owns it and makes the commits.
 pub struct Store {
@@ -121,16 +121,16 @@ impl Store {
     /// the disk already.
     pub fn save(&mut self, group: Vec<Waiting>) {
         let group = self.admit(group);
-        let has_any = group.iter().any(|(_, number)| number.is_some());
+        let has_any = group.iter().any(|(_, number)| number.is_ok());
         let result = if has_any { self.write(&group) } else { Ok(()) };
         match result {
             Ok(()) => self.show(group),
             Err(error) => {
                 for (waiting, number) in group {
                     match number {
-                        Some(_) => waiting.refuse(&error),
+                        Ok(_) => waiting.refuse(&error),
                         // What made its check fail may be in this group, and is not there after all.
-                        None => waiting.refuse(&unwritten(&error)),
+                        Err(_) => waiting.refuse(&unwritten(&error)),
                     }
                 }
             }
@@ -158,9 +158,9 @@ impl Store {
                     if let Some(newest) = &mut newest {
                         newest.add(&waiting.changes, last);
                     }
-                    admitted.push((waiting, Some(last)));
+                    admitted.push((waiting, Ok(last)));
                 }
-                Verified::No => admitted.push((waiting, None)),
+                Verified::No(error) => admitted.push((waiting, Err(error))),
                 Verified::Unknown => waiting.look_again(),
             }
         }
@@ -303,7 +303,7 @@ impl Store {
 /// Those that are saved, with their numbers.
 fn saved(group: &[Numbered]) -> impl Iterator<Item = (CommitNo, &Changes)> {
     let all = group.iter();
-    all.filter_map(|(waiting, number)| Some(((*number)?, &waiting.changes)))
+    all.filter_map(|(waiting, number)| Some((*number.as_ref().ok()?, &waiting.changes)))
 }
 
 /// The error for a commit that was not even tried to be written, because its group failed.
