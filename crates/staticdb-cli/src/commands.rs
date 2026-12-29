@@ -2,7 +2,7 @@
 
 use staticdb::{Address, Changes, Database, Files, Fill, Keys, Status};
 use tokio::fs::{self, File};
-use tokio::io::{self, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{self, AsyncReadExt, BufReader};
 
 use crate::Result;
 use crate::objects::{to_bytes, to_json};
@@ -220,16 +220,15 @@ async fn get(files: &Files, keys: &[&str]) -> Result<String> {
     let stream = files.get_stream(address(files, keys)?).await?;
     let mut stream = stream.ok_or(NOTHING)?;
     let size = stream.size();
-    if size <= MOST_SHOWN {
-        let mut bytes = Vec::with_capacity(usize::try_from(size)?);
-        stream.read_to_end(&mut bytes).await?;
-        if let Some(json) = to_json(&bytes) {
-            return Ok(json);
-        }
+    if size > MOST_SHOWN {
+        return Ok(format!(
+            "{size} bytes are too much to show. `download` can save them on this computer"
+        ));
     }
-    Ok(format!(
-        "a file with {size} bytes, which `download` can save on this computer"
-    ))
+    let mut bytes = Vec::with_capacity(usize::try_from(size)?);
+    stream.read_to_end(&mut bytes).await?;
+    let is_file = || format!("a file with {size} bytes. `download` can save it on this computer");
+    Ok(to_json(&bytes).unwrap_or_else(is_file))
 }
 
 async fn upload(database: &Database, files: &Files, keys: &[&str], path: &str) -> Result<()> {
@@ -250,15 +249,13 @@ async fn download(files: &Files, keys: &[&str], path: &str) -> Result<()> {
     let mut stream = BufReader::with_capacity(256 << 10, stream.ok_or(NOTHING)?);
     let file = File::create_new(path).await;
     let mut file = file.map_err(|error| format!("{path}: {error}"))?;
-    let mut result = io::copy_buf(&mut stream, &mut file).await.map(drop);
-    if result.is_ok() {
-        result = file.flush().await;
-    }
+    let copied = io::copy_buf(&mut stream, &mut file).await;
     drop(file);
-    if result.is_err() {
-        fs::remove_file(path).await?;
+    if copied.is_err() {
+        let _ = fs::remove_file(path).await;
     }
-    Ok(result?)
+    copied?;
+    Ok(())
 }
 
 #[cfg(test)]

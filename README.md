@@ -145,7 +145,7 @@ command line. There, write `'{"id": "a"}' | staticdb my-data put notes a -`, or 
 
 ## The C++ version
 
-The first version from 2018 was written in C++, with a driver for Python and a website in Django. It is
+The first version, from 2017 and 2018, was written in C++, with a driver for Python and a website in Django. It is
 [in the history](https://github.com/SouravDas25/staticDB/tree/063ba2f/legacy) of this repository.
 
 ## License

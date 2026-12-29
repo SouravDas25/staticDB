@@ -1485,8 +1485,8 @@ let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 | `missing()`, `recovery()` | Which stores are missing, and what was found when it was opened |
 | `close()` | Finishes the commits that are waiting, stops the threads and unlocks the folders |
 
-Planned are `keys()`, which gives all keys of a collection one at a time and in no useful order, and
-`execute(query)`. They come with step 7 of the [steps](#steps).
+Planned is `keys()`, which gives all keys of a collection one at a time and in no useful order. It comes with step 7
+of the [steps](#steps).
 
 **Keys and partition keys** can be any bytes. A program can also give text, which stands for its bytes in
 UTF-8.
@@ -1623,7 +1623,6 @@ Roughly from the top layer down:
 |---|---|---|
 | `staticdb` | `database`, `collection`, `files`, `changes` | What programs use |
 | | `record` | Structs and their bytes |
-| | `query` | Reads and runs the query language. Step 7 |
 | `staticdb-store` | `database`, `collection`, `changes` | The same for bytes |
 | | `address` | Where an object is, and the key that the disk gets for it |
 | | `collections` | The collections that can be used, by their names |

@@ -182,10 +182,11 @@ fn files_are_copied_in_and_out() {
             "saved"
         );
         let shown = run(&folder, "db get photos a").unwrap();
-        assert!(
-            shown.starts_with(&format!("a file with {} bytes", bytes.len())),
-            "{shown}"
-        );
+        let expected = match bytes.len() {
+            size if size > 16 << 20 => format!("{size} bytes are too much to show"),
+            size => format!("a file with {size} bytes"),
+        };
+        assert!(shown.starts_with(&expected), "{shown}");
         assert_eq!(
             run(&folder, &format!("db download photos a {name}.new")).unwrap(),
             "saved"
@@ -209,6 +210,26 @@ fn files_are_copied_in_and_out() {
         run(&folder, "db get photos a"),
         "there is nothing at this address",
     );
+}
+
+/// A download that fails in the middle leaves nothing behind that looks like the whole file.
+#[test]
+fn a_damaged_file_is_not_copied_out() {
+    let folder = folder("damaged");
+    run(&folder, "db new").unwrap();
+    run(&folder, "db create photos").unwrap();
+    let mark = b"a place to find again";
+    let mut large = vec![7; 3_000_000];
+    large[2_000_000..][..mark.len()].copy_from_slice(mark);
+    fs::write(folder.join("large"), &large).unwrap();
+    run(&folder, "db upload photos a large").unwrap();
+    let pages = folder.join("db/pages.dat");
+    let mut bytes = fs::read(&pages).unwrap();
+    let at = bytes.windows(mark.len()).position(|part| part == mark);
+    bytes[at.unwrap()] ^= 1;
+    fs::write(&pages, bytes).unwrap();
+    has(run(&folder, "db download photos a new"), "damaged");
+    assert!(!folder.join("new").exists());
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
