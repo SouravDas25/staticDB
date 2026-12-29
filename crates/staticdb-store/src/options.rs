@@ -66,7 +66,8 @@ pub struct Options {
     pub cache_memory: usize,
     /// Open the database although some of its folders are missing. Everything that only they
     /// could tell gives [`Error::Unavailable`](crate::Error::Unavailable). Until all of them are
-    /// back, no collection can be created.
+    /// back, no collection can be created or deleted. If one was being deleted when the program
+    /// ended, it can only be read until then.
     pub without_missing: bool,
 }
 

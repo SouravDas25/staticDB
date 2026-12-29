@@ -36,6 +36,12 @@ pub(crate) struct Layout {
 }
 
 impl StoreFile {
+    /// How many collections were ever deleted. The first one had the number 1, and whichever is not in
+    /// the list any more was deleted.
+    pub fn deleted(&self) -> u64 {
+        u64::from(self.next_collection.0) - 1 - self.collections.len() as u64
+    }
+
     pub fn encode(&self, store_no: u32) -> Vec<u8> {
         let header = FileHeader {
             kind: FileKind::Store,
@@ -58,9 +64,11 @@ impl StoreFile {
         write_count(&mut out, self.collections.len());
         for collection in &self.collections {
             out.extend_from_slice(&collection.number.0.to_le_bytes());
-            out.push(match collection.keys {
-                Keys::Plain => 0,
-                Keys::WithPartition => 1,
+            out.push(match (collection.keys, collection.is_closing) {
+                (Keys::Plain, false) => 0,
+                (Keys::WithPartition, false) => 1,
+                (Keys::Plain, true) => 2,
+                (Keys::WithPartition, true) => 3,
             });
             write_name(&mut out, &collection.name);
         }
@@ -96,18 +104,18 @@ impl StoreFile {
         let mut collections = Vec::new();
         for _ in 0..input.u32().ok_or(SHORT)? {
             let number = CollectionNo(input.u32().ok_or(SHORT)?);
-            let keys = match input.array().ok_or(SHORT)? {
-                [0] => Keys::Plain,
-                [1] => Keys::WithPartition,
+            let (keys, is_closing) = match input.array().ok_or(SHORT)? {
+                [0] => (Keys::Plain, false),
+                [1] => (Keys::WithPartition, false),
+                [2] => (Keys::Plain, true),
+                [3] => (Keys::WithPartition, true),
                 _ => return Err("a collection has keys of a kind that nobody knows"),
             };
             let name = read_name(&mut input)?;
             check_name(name)?;
-            collections.push(Entry {
-                number,
-                keys,
-                name: name.into(),
-            });
+            let mut entry = Entry::new(number, keys, name);
+            entry.is_closing = is_closing;
+            collections.push(entry);
         }
         if !input.0.is_empty() {
             return Err("the file is too long");
@@ -129,6 +137,8 @@ impl StoreFile {
                 .last()
                 .is_some_and(|last| last.number >= next_collection)
             || names.len() < collections.len()
+            // There cannot be more of them than numbers that were given out.
+            || collections.len() >= next_collection.0 as usize
         {
             return Err("the list of collections makes no sense");
         }
@@ -172,11 +182,12 @@ mod tests {
     use super::*;
 
     fn collection(number: u32, keys: Keys, name: &str) -> Entry {
-        Entry {
-            number: CollectionNo(number),
-            keys,
-            name: name.into(),
-        }
+        Entry::new(CollectionNo(number), keys, name)
+    }
+
+    fn closing(mut collection: Entry) -> Entry {
+        collection.is_closing = true;
+        collection
     }
 
     fn example() -> StoreFile {
@@ -190,10 +201,12 @@ mod tests {
                 runs: vec![run(4, 65_000), run(1, 535), run(4, 1)],
             },
             version: 3,
-            next_collection: CollectionNo(6),
+            next_collection: CollectionNo(8),
             collections: vec![
                 collection(2, Keys::Plain, &("é".repeat(127) + "a")),
+                closing(collection(4, Keys::Plain, "a")),
                 collection(5, Keys::WithPartition, "with spaces, and Ü"),
+                closing(collection(6, Keys::WithPartition, "b")),
             ],
         }
     }
@@ -203,7 +216,8 @@ mod tests {
         let store = example();
         let bytes = store.encode(4);
         let layout = 32 + (1 + 4) + 4 + (4 + 3 * 8);
-        let collections = 8 + 4 + 4 + (4 + 1 + 1 + 255) + (4 + 1 + 1 + 19);
+        let names = 255 + 1 + 19 + 1;
+        let collections = 8 + 4 + 4 + 4 * (4 + 1 + 1) + names;
         assert_eq!(bytes.len(), HEADER + layout + collections + 4);
         assert_eq!(StoreFile::read(&bytes), Ok((4, store)));
         for bit in 0..bytes.len() * 8 {
@@ -260,7 +274,7 @@ mod tests {
             (collection(2, Keys::Plain, "two"), false),
             (collection(1, Keys::Plain, "two"), false),
             (collection(3, Keys::WithPartition, "one"), false),
-            (collection(6, Keys::Plain, "two"), false),
+            (collection(8, Keys::Plain, "two"), false),
             // Nobody can create these.
             (collection(3, Keys::Plain, ""), false),
             (collection(3, Keys::Plain, "a\nb"), false),
@@ -268,6 +282,19 @@ mod tests {
             let mut store = example();
             store.collections = vec![one.clone(), other];
             assert_eq!(StoreFile::read(&store.encode(4)).is_ok(), is_good);
+        }
+        // The next number says how many were deleted.
+        for (next, deleted) in [
+            (0, None),
+            (4, None),
+            (7, Some(2)),
+            (8, Some(3)),
+            (9, Some(4)),
+        ] {
+            let mut store = example();
+            store.next_collection = CollectionNo(next);
+            let read = StoreFile::read(&store.encode(4)).ok();
+            assert_eq!(read.map(|(_, file)| file.deleted()), deleted, "{next}");
         }
     }
 
@@ -281,7 +308,10 @@ mod tests {
         for (at, byte, is_good) in [
             (keys, 0, true),
             (keys, 1, true),
-            (keys, 2, false),
+            (keys, 2, true),
+            (keys, 3, true),
+            (keys, 4, false),
+            (keys, 0xFF, false),
             (keys + 1, 1, false),
             (keys + 2, 0xFF, false),
         ] {

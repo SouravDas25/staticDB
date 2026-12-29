@@ -160,7 +160,8 @@ impl Database {
     /// * [`Error::Invalid`]: this cannot be a name, or there is a collection with this name and
     ///   another kind of keys.
     /// * [`Error::ResultUnknown`]: it is not there now, but it can be there once another one was
-    ///   created or the database was opened again. Creating the same one again finishes it.
+    ///   created or deleted, or the database was opened again. Creating the same one again finishes
+    ///   it.
     /// * [`Error::NotSaved`]: there was no thread for it, and nothing has changed.
     /// * [`Error::Missing`]: this is not possible while a store is missing.
     /// * [`Error::Unavailable`]: nothing has changed. A flush has failed before, so the database
@@ -169,6 +170,26 @@ impl Database {
     pub async fn create_collection(&self, name: &str, keys: Keys) -> Result<Collection, Error> {
         let entry = self.router.create_collection(name, keys).await?;
         Ok(Collection::new(&self.router, entry))
+    }
+
+    /// Deletes the collection with this name and all that is in it. Gives `false` if there is none.
+    ///
+    /// Once this returns `Ok`, it is gone for ever, however much was in it. The space is freed in the
+    /// background. A new collection with the same name is empty. Whoever still has a [`Collection`] of
+    /// the deleted one gets [`Error::Invalid`], and so do commits that have not begun yet. Those that
+    /// have are finished. If the caller stops waiting, the collection is deleted all the same.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::NotSaved`]: nothing has changed, and the collection can still be used.
+    /// * [`Error::ResultUnknown`]: nobody can use it any more, but it can be there again after the
+    ///   database was opened again. Deleting it again finishes it, and gives `false` then. So does
+    ///   creating or deleting another one.
+    /// * [`Error::Missing`]: this is not possible while a store is missing.
+    /// * [`Error::Unavailable`]: nothing has changed. A flush has failed before, so the database
+    ///   has to be opened again.
+    pub async fn delete_collection(&self, name: &str) -> Result<bool, Error> {
+        self.router.delete_collection(name).await
     }
 
     /// The collection with this name, if there is one. It only looks in memory.
@@ -200,15 +221,17 @@ impl Database {
     /// * [`Error::StoreFull`]: nothing changed. Deleting still works.
     /// * [`Error::TooLarge`]: a value is over [`Options::largest_value`], or the places of all
     ///   large values together do not fit in one commit.
-    /// * [`Error::Invalid`]: a collection or an uploaded value is from another database.
+    /// * [`Error::Invalid`]: a collection or an uploaded value is from another database, or a
+    ///   collection was deleted.
     /// * [`Error::ResultUnknown`]: opening the database again shows whether it was saved.
-    /// * [`Error::Unavailable`]: nothing changed. The folder for this partition key is missing, or
-    ///   the database has to be opened again.
+    /// * [`Error::Unavailable`]: nothing changed. The folder for this partition key is missing, the
+    ///   database has to be opened again, or a collection may be deleted, which only a missing folder
+    ///   could tell.
     pub async fn commit(&self, changes: Changes) -> Result<(), Error> {
-        let Some((partition_key, changes)) = changes.for_disk(&self.router)? else {
+        let Some((common, changes)) = changes.for_disk(&self.router)? else {
             return Ok(());
         };
-        let result = self.router.commit(&partition_key, changes).await;
+        let result = self.router.commit(common, changes).await;
         self.router.count_refused(result)
     }
 
@@ -280,7 +303,7 @@ impl Database {
     /// begun keep the folders locked until they end. No confirmed commit is lost either way, but
     /// only after `close` is it certain that the folders can be opened again.
     pub async fn close(self) {
-        self.router.finish_creating().await;
+        self.router.finish_list().await;
         self.router.end();
         let stores = self.router.stores().iter();
         let closed: Vec<_> = stores.filter_map(|store| store.close()).collect();

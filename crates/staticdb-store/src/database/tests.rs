@@ -2,6 +2,7 @@
 
 mod collections;
 mod crashes;
+mod deleting;
 mod folders;
 mod random;
 mod streams;

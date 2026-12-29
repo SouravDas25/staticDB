@@ -71,6 +71,44 @@ async fn data_is_still_there_after_opening_again() {
     database.close().await;
 }
 
+/// The files on a real disk can be replaced while the database has them open.
+#[tokio::test]
+async fn a_deleted_collection_stays_away() {
+    let folders = ["deleted 1", "deleted 2"].map(folder);
+    let open = || Database::open_with(folders.iter().map(Folder::new), Options::default());
+    let database = open().await.unwrap();
+    let files = files(&database).await;
+    let notes = database.create_collection("notes", Keys::Plain);
+    let notes = notes.await.unwrap();
+    for number in 0..20 {
+        let key = format!("key{number}");
+        for (collection, value) in [(&files, &vec![1; 300_000][..]), (&notes, b"note")] {
+            let changes = set(collection, &key, value);
+            database.commit(changes).await.unwrap();
+        }
+    }
+    assert!(database.delete_collection("files").await.unwrap());
+    assert!(!database.delete_collection("files").await.unwrap());
+    assert!(matches!(files.get("key1").await, Err(Error::Invalid(_))));
+    database.close().await;
+
+    let database = open().await.unwrap();
+    assert!(database.collection("files").is_none());
+    let start = std::time::Instant::now();
+    while database.stores().iter().any(|store| store.large_values > 0) {
+        assert!(start.elapsed().as_secs() < 20);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let files = self::files(&database).await;
+    let notes = database.collection("notes").unwrap();
+    for number in 0..20 {
+        let key = format!("key{number}");
+        assert_eq!(files.get(&key).await.unwrap(), None);
+        assert_eq!(notes.get(&key).await.unwrap().unwrap().bytes[..], *b"note");
+    }
+    database.close().await;
+}
+
 /// A key can be any bytes. Text is only one way to write them.
 #[tokio::test]
 async fn any_bytes_can_be_a_key() {

@@ -1,9 +1,11 @@
 //! The changes of a commit, as programs make them.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use crate::address::Address;
 use crate::collection::Collection;
+use crate::collections::{CollectionNo, Entry};
 use crate::router::Router;
 use staticdb_disk::Upload;
 use staticdb_types::{DataType, Error, Key};
@@ -41,11 +43,14 @@ pub struct Changes {
     changes: staticdb_disk::Changes,
 }
 
+/// What a database has to know about a commit. The disk does not need it.
 #[derive(Debug, Clone)]
-struct Common {
+pub(crate) struct Common {
     /// The database of the collections. If they are from several, it is none that exists.
     database: Weak<Router>,
-    partition_key: Key,
+    pub partition_key: Key,
+    /// All in which something is changed.
+    pub collections: BTreeMap<CollectionNo, Entry>,
 }
 
 impl Changes {
@@ -65,7 +70,8 @@ impl Changes {
     /// The changes made so far are kept.
     ///
     /// * [`Error::Invalid`]: the address does not have the parts that this collection needs, a part
-    ///   is empty, or the partition key is another one than that of the changes made so far.
+    ///   is empty, the partition key is another one than that of the changes made so far, or the
+    ///   collection was deleted.
     /// * [`Error::TooLarge`]: the address has more than 65,529 bytes, or the changes would add up
     ///   to more than 64 MiB without the values over 256 KiB.
     pub fn set<'a>(
@@ -131,7 +137,9 @@ impl Changes {
         address: Address<'_>,
         change: impl FnOnce(&mut staticdb_disk::Changes, &Key) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let key = address.key_in(collection.entry())?;
+        let entry = collection.entry();
+        let key = address.key_in(entry)?;
+        entry.check_exists()?;
         // The hashes alone could be the same by chance.
         let is_other = |common: &Common| common.partition_key != address.partition_key();
         if self.common.as_ref().is_some_and(is_other) {
@@ -142,7 +150,12 @@ impl Changes {
         let common = self.common.get_or_insert_with(|| Common {
             database: Weak::clone(collection.database()),
             partition_key: address.partition_key().into(),
+            collections: BTreeMap::new(),
         });
+        let collections = &mut common.collections;
+        collections
+            .entry(entry.number)
+            .or_insert_with(|| entry.clone());
         if !common.database.ptr_eq(collection.database()) {
             // No database can save this.
             common.database = Weak::new();
@@ -150,11 +163,12 @@ impl Changes {
         Ok(())
     }
 
-    /// The partition key, and what the disk has to save. There is nothing if there are no changes.
+    /// What the changes have in common, and what the disk has to save. There is nothing if there are
+    /// no changes.
     pub(crate) fn for_disk(
         self,
         database: &Arc<Router>,
-    ) -> Result<Option<(Key, staticdb_disk::Changes)>, Error> {
+    ) -> Result<Option<(Common, staticdb_disk::Changes)>, Error> {
         let Some(common) = self.common else {
             return Ok(None);
         };
@@ -162,6 +176,6 @@ impl Changes {
             let problem = "a change is for a collection of another database";
             return Err(Error::Invalid(problem));
         }
-        Ok(Some((common.partition_key, self.changes)))
+        Ok(Some((common, self.changes)))
     }
 }

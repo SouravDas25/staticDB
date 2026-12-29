@@ -88,7 +88,7 @@ the same data on one machine
 
 ## Planned: collections and partition keys
 
-Decided on 2026-12-27. The first nine steps are built, the rest is not, see
+Decided on 2026-12-27. The first ten steps are built, the rest is not, see
 [Order of work](#order-of-work). The goal is the simplest logic that is still safe, with
 little CPU and memory. Where this section says something else than the ones below it, this one is the plan
 and the others describe the code as it is now.
@@ -461,42 +461,54 @@ instead of 7 million with 256. Commits and reads that need the SSD are as fast a
 A deleted collection is gone at once, and its space is freed later:
 
 ```rust
-db.delete_collection("orders").await?;   // takes no longer with ten million objects than with ten
+let was_there = db.delete_collection("orders").await?;   // takes as long for ten million objects as for ten
 ```
 
-1. The store accepts no new writes to the collection and waits for the commits to it that have already
-   begun. Then it writes "closing" into the list of collections on every SSD, with a flush.
-2. It writes "deleted" into the list on every SSD, with a flush. Then the call returns. From here on,
-   there is no such collection, for reads and for writes.
-3. In the background, each disk [clears out](#clearing-out-what-is-not-needed) the objects. The disks can
-   do this already.
-4. Once all disks say that nothing of it can be left, the entry is taken off the list.
+1. New commits to the collection wait. All that came before are in the queues of their disks by then. A
+   commit never holds anything while it waits, so deleting does not have to wait for a program that is slow
+   or has stopped in the middle of a commit.
+2. "Closing" is written into the list on every SSD, with a flush.
+3. The collection is taken off the list, and the list is written to every SSD again. Then the call returns.
+   From here on, there is no such collection, for reads and for writes.
+4. In the background, each disk [clears out](#clearing-out-what-is-not-needed) the objects.
 
-- **After a crash or a failed flush,** this is settled when the database opens. The collection is deleted
-  if one SSD says so, and the others are told. If all SSDs are there and none says so, it is in use
-  again as if nothing had happened.
-- **Why two rounds.** Say only one SSD got "deleted" before a power cut, and the database is then opened
-  without it. If the others knew nothing, they would accept new orders, and those would be gone when
-  that SSD is back. With "closing", they know. The collection can then be read but not written until
-  all SSDs are there.
-- **Its number is never used again.** A new collection called `orders` gets a new number and starts
-  empty, even while the old objects are still being removed.
+**Nobody has to remember what was deleted.** Numbers of collections go up and are never used again. So a
+number that is not in the list, but lower than the next one, is that of a deleted collection. That is the
+rule by which the disks clear out. A new collection called `orders` gets a new number and starts empty,
+even while the old objects are still being removed.
+
+| What happens | Answer | After that |
+|---|---|---|
+| "Closing" cannot be written everywhere | `NotSaved` | The collection is in use as before |
+| The list without it cannot be written everywhere | `ResultUnknown` | Nobody can use it any more. Deleting it again finishes it, and so does the next change of the list or the next opening |
+| Power cut or crash | None | If one SSD has the list without it, it is deleted. If not, it is in use as before |
+
+**Why it is written twice.** Say one SSD got the list without the collection before a power cut, and the
+database is then opened without that SSD. If the others knew nothing, they would accept new orders, and those
+would be gone when that SSD is back with its newer list. With "closing", they know. The collection can then be
+read but not changed until all SSDs are there.
+
 - **The disk still does not know collections.** The store gives it a function that says for a key
   whether its object is still needed.
 - Streams that are being read at that moment can finish.
 - This is not possible while an SSD is missing, because its list could not be changed.
 - It cannot be undone. The space is not free right away, and until then it counts as used.
 
+A failed or interrupted try can leave "closing" in the list. With all SSDs, that means nothing. If one is
+missing later, the collection can only be read until all of them are back.
+
+On the test machine, deleting takes 12 ms with one folder and 21 ms with two on the same SSD, with one
+million objects as with none. Their 130 to 150 MB were free about 0.3 s later.
+
 ### Clearing out what is not needed
 
-The disk is told what is still needed, and says how far it is:
+The disk is told what is still needed, and does the rest by itself:
 
 ```rust
 /// Says for the bytes of a key whether its object is still needed.
 type IsNeeded = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 disk.clear_out(number, is_needed);     // starts it, and does not wait for it
-let number = disk.cleared();           // nothing that was not needed at this number can be left here
 
 let opening = Opening::read(..)?.clearing(number, is_needed);   // the same when a disk is opened
 ```
@@ -521,21 +533,16 @@ the function are always kept together, so nobody can mix the answers of two numb
 | Cache | Nothing is done. Nobody asks for these objects, so they go when there is no more room |
 
 So deleting ten objects does not write the whole SSD again. What is left in a table goes when the table
-is merged anyway, or with `compact`. Until then, `cleared` stays where it is.
+is merged anyway, or with `compact`.
 
-**Why `cleared` never says too much.** Each table has two marks in the manifest: up to which number it has
+**What the disk knows about each table.** It has two marks in the manifest: up to which number it has
 nothing unneeded, and up to which number it was read. The first one is raised only if the function of
 that number was asked for all keys of the table, and in the same change of the manifest that makes it
-true. `cleared` is the lowest first mark of everything that can have objects:
+true. Memory tables have a mark too: the number at which they were started, because no commit from after that
+can have anything unneeded. What is read back from the WAL is asked for when the disk opens.
 
-- tables of all levels
-- memory tables. They have a mark too: the number at which they were started, because no commit from
-  after that can have anything unneeded. What is read back from the WAL is asked for when the disk opens
-
-After a failed flush, `cleared` is 0 until the disk is opened again, because a commit can be on the SSD that
-nobody knows of.
-
-**What can hold it back for long:** a table with less than a tenth to clear, or a damaged one.
+Nobody has to wait for the end of it, because the numbers of deleted collections are never used again. Only
+the tests ask whether something can be left.
 
 - **If the function panics,** the objects stay, and the table keeps its first mark. It is tried again with
   the next number and after the next opening. All other tables are cleared.
@@ -665,7 +672,7 @@ From the bottom up. Nothing is built on a layer before that layer is complete an
    partition key for each commit. Files have format version 6.
 9. **Done.** [Nothing moves between SSDs](#nothing-moves-between-ssds) any more, and everything that was
    only there for that is removed. Files have format version 7.
-10. Deleting a collection.
+10. **Done.** Deleting a collection. Files have format version 8.
 11. Structs, and saving only if an object has not changed.
 
 Each step ends with all tests passing.
@@ -678,6 +685,9 @@ A review on 2026-12-27 left these to be decided:
 
 - **Very large partition keys.** 50 GB of small objects under one partition key need an index of about 1 GB,
   because it has a whole key for each block. And they can fill one SSD while others have room.
+- **A program that stops in the middle of creating or deleting a collection,** without giving it up, can keep
+  all others from doing the same, and closing the database too. It takes one that no longer runs its own
+  future but does not drop it either.
 - **One limit for all memory.** The limits are for each disk today. `get` also reads a large value whole,
   the queue of commits is limited by number and not by size, and each large value takes about 150
   bytes of memory.
@@ -734,7 +744,7 @@ without it. Then:
 
 - Everything in the missing partitions gives an "unavailable" error, never "not found", and `$keys` fails
   instead of returning a partial list. Everything else can be read and changed.
-- No collection can be created.
+- No collection can be created or deleted.
 
 An empty folder in place of a missing one changes nothing about that. It never counts as the one that was
 there before.
@@ -1085,7 +1095,7 @@ Every file except `LOCK` starts with these 40 bytes:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Signature: `89 53 44 42 0D 0A 1A 0A` |
-| 8 | 2 | Format version, `7`. Stores with an older one cannot be opened |
+| 8 | 2 | Format version, `8`. Stores with an older one cannot be opened |
 | 10 | 1 | File kind: `1` WAL, `2` manifest, `3` page file, `4` store |
 | 11 | 1 | Reserved, `0` |
 | 12 | 4 | Flags, `0` for now, kept for later features such as encryption |
@@ -1118,7 +1128,7 @@ After the header, `STORE` holds:
 | | 8 | Version of the list of collections. `0` means that the database is still being made |
 | | 4 | Number for the next collection. No number is used twice |
 | | 4 | Number of collections |
-| | | For each collection its number (4), `1` if it has partition keys or `0` if not (1), the length of its name (1), and its name in UTF-8 |
+| | | For each collection its number (4), its kind (1), the length of its name (1), and its name in UTF-8. The kind is `1` if it has partition keys or `0` if not, and 2 more while it is being deleted |
 | | 4 | Checksum of everything after the header |
 
 Everything before the version is decided when the database is made, and is the same in all folders for ever.
@@ -1438,12 +1448,13 @@ db.commit(changes).await?;
 - **A collection is a small handle** that can be cloned and kept in a struct. It does not keep the database
   open. After `close`, it gives `Unavailable`. Memory and folders are free all the same.
 - **`close`** waits for the commits that are in the queues and for a collection that is just being
-  created, but never for a client. Uploads and downloads that have begun give an error.
+  created or deleted, but never for a client. Uploads and downloads that have begun give an error.
 
 | Operation of the database | Result |
 |---|---|
 | `open(folder)`, `open_with(folders, options)` | Opens the database, creating it if needed. Each folder has a size limit |
 | `create_collection`, `collection`, `collections` | See above |
+| `delete_collection(name)` | Deletes a collection with everything in it, and gives whether there was one |
 | `commit(changes)` | Saves all of these changes, or none of them |
 | `compact()` | Forces a full compaction, and waits for it |
 | `stores()` | Each store's limit, used and free space, and state |
@@ -1631,7 +1642,7 @@ and one writer can save many commits with one flush.
 | Flushing uploads | 1 thread per store. All uploads that wait at the same time share one flush |
 | Saving full memory tables | 1 thread per store. A second one puts the objects in the cache meanwhile |
 | Merging sorted tables | 1 thread per store, which uses up to 4 more during a step |
-| Creating a collection, opening and closing | A thread that ends when it is done |
+| Creating and deleting a collection, opening and closing | A thread that ends when it is done |
 
 The thread counts are starting values, to be tuned by measuring. On Windows, reads through one
 open file run one at a time. In a test, 16 threads sharing one were no faster than a single
@@ -1975,12 +1986,17 @@ These need nothing above them:
   in many cases first without one of its disks. What was confirmed or seen once is there with the same
   number, and all disks have the same list.
 - **Random lives,** in which opening is also interrupted. 800 of them are part of the usual tests.
-  `COLLECTION_LIVES=<count>` does more. By hand, 12,000 were done, in which
-  103,000 collections were confirmed. Nothing was lost or mixed up.
+  `COLLECTION_LIVES=<count>` does more. By hand, 60,000 were done, in which
+  310,000 collections were created and 32,000 deleted for sure. Nothing was lost or mixed up.
 - **Two failures in a row,** and then the newest list is missing. A collection that was used meanwhile is
   also in that list.
 - **Damage.** A wrong bit anywhere in the file, and lists that make no sense.
 - **Many.** 10,000 collections, and many tasks that create the same ones.
+- **Deleting** a collection on one, two and three disks, with a power cut and every kind of failure at every
+  step. Then it is tried again, or the database is opened again, in many cases first without one of its
+  disks, and commits go on with all collections that can be used. What was deleted for sure never comes
+  back, and all others keep every confirmed commit. Commits, slow reads and deletes at the same time, and a
+  commit that stands still in the middle.
 - **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
   kept after closing. Closing while uploads stand still and tasks commit and read.
 
@@ -1997,17 +2013,21 @@ These need nothing above them:
   values. At each step of each disk, the power of all disks goes off, or one disk fails in one of three
   ways, with free and with nearly full disks. Each commit is there completely or not at all, and
   everything works again afterwards.
-- **A whole database against a simple model.** Collections are created, commits change several objects in
-  several of them, large values are uploaded for one disk and used on another one, disks are nearly full or
+- **A whole database against a simple model.** Collections are created and deleted, commits change several
+  objects in several of them, large values are uploaded for one disk and used on another one, disks are nearly full or
   left out, and each life ends in a crash. Then everything on all disks is compared with the model. 120 of
   them, with six lives each, are part of the usual tests. `WORLDS=<first>..<last>` does
-  more. By hand, 1,200 were done, with 129,000 confirmed commits. Nothing was lost.
+  more. By hand, 3,200 were done, with 360,000 confirmed commits and 11,600 deleted collections. Nothing was
+  lost, and nothing came back.
 - **With threads.** Tasks change objects in two collections all the time, and others create collections and
   use them at once.
 - **Deliberate breaks.** Thirty-one rules about folders, partitions, collections and commits were broken, one
   at a time. The tests noticed twenty-nine at once, and the last two after their tests were made stricter.
   After everything about moving was gone, twenty-eight rules inside a disk were broken too. The tests noticed
-  twenty-six at once, and the last two after tests for them were added.
+  twenty-six at once, and the last two after tests for them were added. Of forty rules about deleting, the
+  tests noticed thirty-seven at once and two after a test for them was added. The last one, that nothing can
+  come between looking whether a collection is there and sending the commit, is only noticed if that moment
+  is made longer.
 - **Speed.** Measure writes with one, two and more SSDs. This is the check that several
   SSDs actually help.
 
@@ -2020,12 +2040,12 @@ These need nothing above them:
 ### Still to test
 
 - **Speed with two real SSDs,** to see whether they are faster than one.
-- **Real crashes of the newer parts.** No real program was killed while a collection was created or while
-  something was cleared out. All crashes of these are simulated.
+- **Real crashes of the newer parts.** No real program was killed while a collection was created or deleted,
+  or while something was cleared out. All crashes of these are simulated.
 - **Clearing out a large disk.** The largest one had 1 GB. How long it takes with 1 TB, and how much that
   slows down reads that really come from the SSD, was not measured.
 - **A disk that cannot read a table** for another reason than damage leaves it alone until the next number
-  or the next opening, and tells nobody. Only `cleared` stays where it is.
+  or the next opening, and tells nobody.
 - **A review** of collections, opening and clearing out by somebody who did not write them.
 - **Other systems.** Nothing was tried on Linux yet.
 

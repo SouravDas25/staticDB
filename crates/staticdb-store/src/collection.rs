@@ -20,7 +20,9 @@ use staticdb_types::{Error, Object};
 /// Otherwise, it is just the key. To change something, see [`Changes`].
 ///
 /// Cloning it is cheap, and it can be kept for as long as the program likes. It does not keep the
-/// database open. After [`Database::close`], everything gives [`Error::Unavailable`].
+/// database open. After [`Database::close`], everything gives [`Error::Unavailable`]. Once the
+/// collection is deleted, everything gives [`Error::Invalid`], also if there is a new one with the same
+/// name. Only a stream that somebody reads already goes on.
 ///
 /// [`Database::create_collection`]: crate::Database::create_collection
 /// [`Database::collection`]: crate::Database::collection
@@ -50,6 +52,7 @@ impl Collection {
     }
 
     fn router(&self) -> Result<Arc<Router>, Error> {
+        self.entry.check_exists()?;
         self.router.upgrade().ok_or(Error::Unavailable)
     }
 
@@ -71,7 +74,8 @@ impl Collection {
     ///
     /// # Errors
     ///
-    /// * [`Error::Invalid`] or [`Error::TooLarge`]: there can never be an object at this address.
+    /// * [`Error::Invalid`] or [`Error::TooLarge`]: there can never be an object at this address, or
+    ///   the collection was deleted.
     /// * [`Error::Damaged`]: the disk no longer has what was written to it. Other objects can still
     ///   be read.
     /// * [`Error::Unavailable`]: the folder that has the object is missing, or the database is
@@ -83,6 +87,8 @@ impl Collection {
         let router = self.router()?;
         let store = router.store_for(address.partition_key())?;
         let found = store.get(&key).await;
+        // If it was deleted meanwhile, the object can be gone although it was never deleted itself.
+        self.entry.check_exists()?;
         found.map_err(|error| in_store(error, store.number()))
     }
 
@@ -104,6 +110,7 @@ impl Collection {
         let router = self.router()?;
         let store = router.store_for(address.partition_key())?;
         let found = store.get_stream(&key, router.buffers()).await;
+        self.entry.check_exists()?;
         found.map_err(|error| in_store(error, store.number()))
     }
 
@@ -140,8 +147,8 @@ impl Collection {
     /// # Errors
     ///
     /// * [`Error::Input`]: the stream could not be read.
-    /// * [`Error::Invalid`]: the value does not have the size that was given, or there can never be
-    ///   an object at this address.
+    /// * [`Error::Invalid`]: the value does not have the size that was given, there can never be an
+    ///   object at this address, or the collection was deleted.
     /// * [`Error::TooLarge`]: the value or the address is over its limit.
     /// * [`Error::StoreFull`]: there is no room for it.
     /// * [`Error::NotSaved`]: it could not be written. It is safe to try again.
