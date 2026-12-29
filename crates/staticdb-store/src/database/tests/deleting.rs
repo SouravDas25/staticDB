@@ -13,7 +13,7 @@ use super::collections::file_of;
 use super::crashes::block_on;
 use super::random::{World, pull_the_plug};
 use super::*;
-use crate::address::read_back;
+use crate::address::split;
 use staticdb_disk::testing::everything;
 use staticdb_files::fake::Work;
 use staticdb_types::testing::Random;
@@ -44,7 +44,7 @@ pub(super) async fn go_on_until_held<T: std::fmt::Debug>(
 /// Whether a disk still has something of this collection anywhere.
 fn has_any(database: &Database, collection: &Collection) -> bool {
     let number = collection.entry().number;
-    let of_it = |key: &[u8]| read_back(key).unwrap().0 == number;
+    let of_it = |key: &[u8]| split(key).unwrap().1 == number;
     let stores = database.router.stores().iter();
     let stores = stores.map(|store| everything(&database.shared(store.number())));
     stores.flatten().any(|(key, _)| of_it(&key))
@@ -120,7 +120,7 @@ async fn a_deleted_collection_is_gone_and_all_others_stay() {
     assert!(database.collection("orders").is_none());
 
     // The new one has another kind of keys, and a number that nobody had before.
-    let made = database.create_collection("orders", Keys::Plain).await;
+    let made = database.create_collection("orders", &PLAIN).await;
     assert_eq!(made.unwrap().entry().number.0, 4);
     old_ones(&database).await;
     for round in 0..3 {
@@ -439,11 +439,11 @@ async fn an_unknown_result_can_be_finished() {
             0 => assert!(!database.delete_collection("orders").await.unwrap()),
             1 => assert!(database.delete_collection("notes").await.unwrap()),
             2 => {
-                let made = database.create_collection("other", Keys::Plain).await;
+                let made = database.create_collection("other", &PLAIN).await;
                 made.unwrap();
             }
             _ => {
-                let made = database.create_collection("orders", Keys::Plain).await;
+                let made = database.create_collection("orders", &PLAIN).await;
                 assert_eq!(value(&made.unwrap(), "user").await, None);
             }
         }
@@ -467,7 +467,7 @@ async fn a_collection_that_was_not_finished_can_be_deleted() {
         let disks = new_disks(2);
         let database = open(&disks, Options::default()).await.unwrap();
         disks[1].plan(Fault::Fail(1));
-        let result = database.create_collection("orders", Keys::Plain).await;
+        let result = database.create_collection("orders", &PLAIN).await;
         assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
         assert!(database.collection("orders").is_none());
         if !is_finished {
@@ -479,7 +479,7 @@ async fn a_collection_that_was_not_finished_can_be_deleted() {
         assert!(database.delete_collection("orders").await.unwrap());
         assert!(!database.delete_collection("orders").await.unwrap());
         // The kind of keys is free too.
-        let made = database.create_collection("orders", Keys::WithPartition);
+        let made = database.create_collection("orders", &GROUPED);
         assert_eq!(made.await.unwrap().entry().number.0, 2);
         database.close().await;
         for file in disks.iter().map(file_of) {
@@ -495,7 +495,7 @@ async fn no_commit_comes_too_late() {
     let database = Arc::new(open(&new_disks(1), Options::default()).await.unwrap());
     let mut seen = [0; 2];
     for round in 0..80 {
-        let made = database.create_collection("one", Keys::Plain).await;
+        let made = database.create_collection("one", &PLAIN).await;
         let made = made.unwrap();
         let mut changes = set(&made, "key", *b"value");
         if round % 2 == 0 {
@@ -536,7 +536,7 @@ async fn commits_and_deletes_at_the_same_time() {
     const TASKS: u32 = 24;
     let disks = new_disks(3);
     let database = Arc::new(open(&disks, some_cache(1)).await.unwrap());
-    let stays = database.create_collection("stays", Keys::Plain);
+    let stays = database.create_collection("stays", &PLAIN);
     let stays = stays.await.unwrap();
     let running = Arc::new(AtomicU32::new(TASKS));
     let start = Instant::now();
@@ -555,7 +555,7 @@ async fn commits_and_deletes_at_the_same_time() {
                     break;
                 }
                 let name = NAMES[(task + round) as usize % 3];
-                let made = database.create_collection(name, Keys::Plain).await.unwrap();
+                let made = database.create_collection(name, &PLAIN).await.unwrap();
                 let number = made.entry().number.0;
                 // The same few keys again and again, in all collections with this name.
                 let key = format!("key{task}-{}", round % 5);
@@ -644,7 +644,7 @@ async fn commits_and_deletes_at_the_same_time() {
     let numbers: Vec<_> = there.iter().map(|one| one.entry().number).collect();
     for store_no in 1..=3 {
         for (key, _) in everything(&database.shared(store_no)) {
-            let (number, _) = read_back(&key).unwrap();
+            let (_, number, _) = split(&key).unwrap();
             assert!(numbers.contains(&number), "a deleted object");
         }
     }

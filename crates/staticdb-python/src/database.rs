@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use pyo3::prelude::*;
-use staticdb_store::{Error, Fill, Folder, Keys, Options};
+use staticdb_store::{Error, Fill, Folder, Holds, KeyField, KeyType, Kind, Options};
 
 use crate::changes::Changes;
 use crate::collection::Collection;
@@ -61,12 +61,18 @@ impl Database {
         name: &str,
         has_partition_key: bool,
     ) -> PyResult<Collection> {
-        let keys = match has_partition_key {
-            true => Keys::WithPartition,
-            false => Keys::Plain,
+        let field = |name: &str| KeyField {
+            name: name.into(),
+            ty: KeyType::Bytes,
+        };
+        // The same as in the Rust library, so that both can open the collections of the other one.
+        let kind = Kind {
+            holds: Holds::Objects,
+            partition_key: has_partition_key.then(|| field("partition_key")),
+            id: field("key"),
         };
         let database = self.get(py)?;
-        wait(py, database.create_collection(name, keys)).map(Collection)
+        wait(py, database.create_collection(name, &kind)).map(Collection)
     }
 
     fn collection(&self, py: Python<'_>, name: &str) -> PyResult<Option<Collection>> {

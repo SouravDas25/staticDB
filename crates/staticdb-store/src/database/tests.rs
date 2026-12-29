@@ -5,16 +5,21 @@ mod collections;
 mod crashes;
 mod deleting;
 mod folders;
+mod listing;
 mod random;
 mod streams;
 mod using;
 mod versions;
 
 use std::pin::pin;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::*;
-use crate::address::Address;
+use crate::address::{Address, OwnedPart, Part};
+use crate::collections::KeyType;
+use crate::collections::testing::kind;
+use crate::listing::{List, Listed};
 use crate::opening::OpenDisk;
 use crate::placement::ByRoom;
 use staticdb_disk::Upload;
@@ -61,9 +66,13 @@ fn new_disks(count: u64) -> Vec<FakeDisk> {
     (1..=count).map(FakeDisk::new).collect()
 }
 
+/// All keys are text, without and with a partition key.
+static PLAIN: LazyLock<Kind> = LazyLock::new(|| kind(None, KeyType::Text));
+static GROUPED: LazyLock<Kind> = LazyLock::new(|| kind(Some(KeyType::Text), KeyType::Text));
+
 /// A collection for tests that only need simple keys.
 async fn plain(database: &Database) -> Collection {
-    let created = database.create_collection("plain", Keys::Plain).await;
+    let created = database.create_collection("plain", &PLAIN).await;
     created.unwrap()
 }
 
@@ -94,6 +103,21 @@ fn key_in(database: &Database, store_no: u32, number: u32) -> String {
     keys.find(is_there).unwrap()
 }
 
+/// The address of something in a list.
+fn address_of(listed: &Listed) -> Address<'_> {
+    fn part(part: &OwnedPart) -> Part<'_> {
+        match part {
+            OwnedPart::Text(text) => text.into(),
+            OwnedPart::Number(number) => (*number).into(),
+            OwnedPart::Bytes(bytes) => bytes.into(),
+        }
+    }
+    Address {
+        partition_key: listed.partition_key.as_ref().map(part),
+        id: part(&listed.id),
+    }
+}
+
 async fn value(collection: &Collection, address: impl Into<Address<'_>>) -> Option<Vec<u8>> {
     let object = collection.get(address).await.unwrap();
     object.map(|object| object.to_vec())
@@ -101,13 +125,19 @@ async fn value(collection: &Collection, address: impl Into<Address<'_>>) -> Opti
 
 /// Two collections with partition keys, and one without.
 async fn collections(database: &Database) -> [Collection; 3] {
-    let mut all = Vec::new();
-    for (name, keys) in [
-        ("orders", Keys::WithPartition),
-        ("notes", Keys::WithPartition),
-        ("profiles", Keys::Plain),
+    collections_of(database, KeyType::Text).await
+}
+
+/// The same with keys of this type.
+async fn collections_of(database: &Database, ty: KeyType) -> [Collection; 3] {
+    let mut all = Vec::with_capacity(3);
+    for (name, partition_key) in [
+        ("orders", Some(ty)),
+        ("notes", Some(ty)),
+        ("profiles", None),
     ] {
-        all.push(database.create_collection(name, keys).await.unwrap());
+        let kind = kind(partition_key, ty);
+        all.push(database.create_collection(name, &kind).await.unwrap());
     }
     all.try_into().unwrap()
 }

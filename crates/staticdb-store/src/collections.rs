@@ -9,14 +9,57 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use staticdb_types::{Error, Problem};
 
-/// What the keys of a collection are made of. That never changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Keys {
-    /// Just a key. It alone decides on which SSD the object is.
-    Plain,
-    /// A partition key and a key. All objects of a collection with the same partition key are on
-    /// the same SSD, and a key only has to be unique among them.
-    WithPartition,
+/// What is decided when a collection is created. It never changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kind {
+    /// Only lists make a difference between objects and files.
+    pub holds: Holds,
+    /// Decides on which SSD something is. All with the same one are together, and an ID only has to be
+    /// unique among them. Without a partition key, the ID decides.
+    pub partition_key: Option<KeyField>,
+    /// Tells apart what has the same partition key.
+    pub id: KeyField,
+}
+
+/// What is in a collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    /// Lists have their bytes.
+    Objects,
+    /// Lists only have their sizes.
+    Files,
+}
+
+/// The partition key or the ID of a collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyField {
+    /// It follows the same rules as the name of a collection.
+    pub name: Arc<str>,
+    /// All keys have this type.
+    pub ty: KeyType,
+}
+
+/// The type of a [`Part`](crate::Part) of an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum KeyType {
+    Text,
+    Number,
+    Bytes,
+}
+
+impl Kind {
+    /// Whether there can be a collection of this kind.
+    pub(crate) fn check(&self) -> Result<(), Problem> {
+        check_name(&self.id.name)?;
+        match &self.partition_key {
+            Some(field) if field.name == self.id.name => {
+                Err("the partition key and the ID need different names")
+            }
+            Some(field) => check_name(&field.name),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Stands for a collection in every key. No other collection ever gets the same one.
@@ -27,7 +70,7 @@ pub(crate) struct CollectionNo(pub u32);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub number: CollectionNo,
-    pub keys: Keys,
+    pub kind: Kind,
     pub name: Arc<str>,
     /// The list says that it may be deleted by now. Whoever has a [`Collection`](crate::Collection)
     /// only sees this if a folder is missing, see `members::List`.
@@ -49,10 +92,10 @@ impl PartialEq for IsDeleted {
 impl Eq for IsDeleted {}
 
 impl Entry {
-    pub fn new(number: CollectionNo, keys: Keys, name: &str) -> Self {
+    pub fn new(number: CollectionNo, kind: Kind, name: &str) -> Self {
         Self {
             number,
-            keys,
+            kind,
             name: name.into(),
             is_closing: false,
             is_deleted: IsDeleted::default(),
@@ -80,23 +123,24 @@ impl Entry {
         }
     }
 
-    /// Whoever creates a collection that is there already has to want the same kind of keys.
-    pub fn check_keys(&self, keys: Keys) -> Result<(), Error> {
-        let problem = "there is a collection with this name and another kind of keys";
-        match self.keys == keys {
+    /// Whoever creates a collection that is there already has to want the same kind.
+    pub fn check_kind(&self, kind: &Kind) -> Result<(), Error> {
+        let problem =
+            "there is a collection with this name that has another kind of keys or other contents";
+        match self.kind == *kind {
             true => Ok(()),
             false => Err(Error::Invalid(problem)),
         }
     }
 }
 
-/// Whether this can be the name of a collection.
+/// Whether this can be the name of a collection, a partition key or an ID.
 pub(crate) fn check_name(name: &str) -> Result<(), Problem> {
     if name.is_empty() || name.len() > u8::MAX.into() {
-        return Err("the name of a collection needs 1 to 255 bytes");
+        return Err("a name needs 1 to 255 bytes");
     }
     if name.chars().any(char::is_control) {
-        return Err("the name of a collection cannot have control characters");
+        return Err("a name cannot have control characters");
     }
     Ok(())
 }
@@ -131,5 +175,83 @@ impl Collections {
     /// All of them, sorted by name.
     pub fn all(&self) -> Vec<Entry> {
         self.by_name().values().cloned().collect()
+    }
+}
+
+/// Kinds of collections for the tests of all modules.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    pub const TYPES: [KeyType; 3] = [KeyType::Text, KeyType::Number, KeyType::Bytes];
+
+    /// The names of the keys are `user` and `id`.
+    pub fn kind(partition_key: Option<KeyType>, id: KeyType) -> Kind {
+        let field = |name: &str, ty| KeyField {
+            name: name.into(),
+            ty,
+        };
+        Kind {
+            holds: Holds::Objects,
+            partition_key: partition_key.map(|ty| field("user", ty)),
+            id: field("id", id),
+        }
+    }
+
+    /// Every kind that there can be with these names.
+    pub fn all_kinds() -> Vec<Kind> {
+        let mut all = Vec::with_capacity(24);
+        for partition_key in [None].into_iter().chain(TYPES.map(Some)) {
+            for id in TYPES {
+                let kind = kind(partition_key, id);
+                let holds = Holds::Files;
+                all.extend([kind.clone(), Kind { holds, ..kind }]);
+            }
+        }
+        all
+    }
+
+    /// Every kind that differs from this one in a single thing.
+    pub fn other_kinds(kind: &Kind) -> Vec<Kind> {
+        let others = |field: &KeyField| {
+            let types = TYPES.into_iter().filter(|ty| *ty != field.ty);
+            let mut all: Vec<_> = types
+                .map(|ty| KeyField {
+                    ty,
+                    ..field.clone()
+                })
+                .collect();
+            let name = "another".into();
+            all.push(KeyField {
+                name,
+                ..field.clone()
+            });
+            all
+        };
+        let mut all = Vec::new();
+        all.push(Kind {
+            holds: match kind.holds {
+                Holds::Objects => Holds::Files,
+                Holds::Files => Holds::Objects,
+            },
+            ..kind.clone()
+        });
+        for id in others(&kind.id) {
+            all.push(Kind { id, ..kind.clone() });
+        }
+        let partition_keys = match &kind.partition_key {
+            Some(field) => others(field).into_iter().map(Some).chain([None]).collect(),
+            None => vec![Some(KeyField {
+                name: "another".into(),
+                ty: kind.id.ty,
+            })],
+        };
+        for partition_key in partition_keys {
+            all.push(Kind {
+                partition_key,
+                ..kind.clone()
+            });
+        }
+        all
     }
 }

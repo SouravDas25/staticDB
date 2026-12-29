@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use crate::collections::{CollectionNo, Entry, Keys, check_name};
+use crate::collections::{CollectionNo, Entry, Holds, KeyField, KeyType, Kind, check_name};
 use crate::partitions::Run;
 use staticdb_files::{FileHeader, FileKind, HEADER};
 use staticdb_types::{Input, Partition, Problem};
@@ -64,13 +64,21 @@ impl StoreFile {
         write_count(&mut out, self.collections.len());
         for collection in &self.collections {
             out.extend_from_slice(&collection.number.0.to_le_bytes());
-            out.push(match (collection.keys, collection.is_closing) {
-                (Keys::Plain, false) => 0,
-                (Keys::WithPartition, false) => 1,
-                (Keys::Plain, true) => 2,
-                (Keys::WithPartition, true) => 3,
-            });
+            let kind = &collection.kind;
+            out.push(
+                (u8::from(kind.holds == Holds::Files) * HOLDS_FILES)
+                    | (u8::from(collection.is_closing) * IS_CLOSING)
+                    | (u8::from(kind.partition_key.is_some()) * HAS_PARTITION_KEY),
+            );
             write_name(&mut out, &collection.name);
+            for field in kind.partition_key.iter().chain([&kind.id]) {
+                out.push(match field.ty {
+                    KeyType::Text => 0,
+                    KeyType::Number => 1,
+                    KeyType::Bytes => 2,
+                });
+                write_name(&mut out, &field.name);
+            }
         }
         let checksum = crc32fast::hash(&out[HEADER..]);
         out.extend_from_slice(&checksum.to_le_bytes());
@@ -104,17 +112,25 @@ impl StoreFile {
         let mut collections = Vec::new();
         for _ in 0..input.u32().ok_or(SHORT)? {
             let number = CollectionNo(input.u32().ok_or(SHORT)?);
-            let (keys, is_closing) = match input.array().ok_or(SHORT)? {
-                [0] => (Keys::Plain, false),
-                [1] => (Keys::WithPartition, false),
-                [2] => (Keys::Plain, true),
-                [3] => (Keys::WithPartition, true),
-                _ => return Err("a collection has keys of a kind that nobody knows"),
-            };
+            let [flags] = input.array().ok_or(SHORT)?;
+            if flags > HOLDS_FILES | IS_CLOSING | HAS_PARTITION_KEY {
+                return Err("a collection is of a kind that nobody knows");
+            }
             let name = read_name(&mut input)?;
+            let partition_key = flags & HAS_PARTITION_KEY != 0;
+            let partition_key = partition_key.then(|| read_field(&mut input)).transpose()?;
+            let kind = Kind {
+                holds: match flags & HOLDS_FILES {
+                    0 => Holds::Objects,
+                    _ => Holds::Files,
+                },
+                partition_key,
+                id: read_field(&mut input)?,
+            };
             check_name(name)?;
-            let mut entry = Entry::new(number, keys, name);
-            entry.is_closing = is_closing;
+            kind.check()?;
+            let mut entry = Entry::new(number, kind, name);
+            entry.is_closing = flags & IS_CLOSING != 0;
             collections.push(entry);
         }
         if !input.0.is_empty() {
@@ -160,6 +176,11 @@ impl StoreFile {
 
 const SHORT: Problem = "the file is too short";
 
+/// What the byte with the flags of a collection can have.
+const HOLDS_FILES: u8 = 1;
+const IS_CLOSING: u8 = 2;
+const HAS_PARTITION_KEY: u8 = 4;
+
 fn write_count(out: &mut Vec<u8>, count: usize) {
     let count = u32::try_from(count).expect("all of these numbers are limited");
     out.extend_from_slice(&count.to_le_bytes());
@@ -177,12 +198,51 @@ fn read_name<'a>(input: &mut Input<'a>) -> Result<&'a str, Problem> {
     str::from_utf8(name).map_err(|_| "a name is not text")
 }
 
+fn read_field(input: &mut Input<'_>) -> Result<KeyField, Problem> {
+    let ty = match input.array().ok_or(SHORT)? {
+        [0] => KeyType::Text,
+        [1] => KeyType::Number,
+        [2] => KeyType::Bytes,
+        _ => return Err("a key has a type that nobody knows"),
+    };
+    let name = read_name(input)?.into();
+    Ok(KeyField { name, ty })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collections::testing::{all_kinds, kind};
 
-    fn collection(number: u32, keys: Keys, name: &str) -> Entry {
-        Entry::new(CollectionNo(number), keys, name)
+    fn collection(number: u32, kind: Kind, name: &str) -> Entry {
+        Entry::new(CollectionNo(number), kind, name)
+    }
+
+    fn plain() -> Kind {
+        kind(None, KeyType::Text)
+    }
+
+    fn grouped() -> Kind {
+        kind(Some(KeyType::Text), KeyType::Number)
+    }
+
+    fn files() -> Kind {
+        Kind {
+            holds: Holds::Files,
+            ..kind(Some(KeyType::Bytes), KeyType::Text)
+        }
+    }
+
+    fn named(partition_key: &str, id: &str) -> Kind {
+        let field = |name: &str| KeyField {
+            name: name.into(),
+            ty: KeyType::Text,
+        };
+        Kind {
+            holds: Holds::Objects,
+            partition_key: Some(field(partition_key)),
+            id: field(id),
+        }
     }
 
     fn closing(mut collection: Entry) -> Entry {
@@ -203,10 +263,10 @@ mod tests {
             version: 3,
             next_collection: CollectionNo(8),
             collections: vec![
-                collection(2, Keys::Plain, &("é".repeat(127) + "a")),
-                closing(collection(4, Keys::Plain, "a")),
-                collection(5, Keys::WithPartition, "with spaces, and Ü"),
-                closing(collection(6, Keys::WithPartition, "b")),
+                collection(2, plain(), &("é".repeat(127) + "a")),
+                closing(collection(4, plain(), "a")),
+                collection(5, grouped(), "with spaces, and Ü"),
+                closing(collection(6, files(), "b")),
             ],
         }
     }
@@ -217,7 +277,9 @@ mod tests {
         let bytes = store.encode(4);
         let layout = 32 + (1 + 4) + 4 + (4 + 3 * 8);
         let names = 255 + 1 + 19 + 1;
-        let collections = 8 + 4 + 4 + 4 * (4 + 1 + 1) + names;
+        // Each has an ID, and two of them have a partition key.
+        let fields = 4 * (1 + 1 + 2) + 2 * (1 + 1 + 4);
+        let collections = 8 + 4 + 4 + 4 * (4 + 1 + 1) + names + fields;
         assert_eq!(bytes.len(), HEADER + layout + collections + 4);
         assert_eq!(StoreFile::read(&bytes), Ok((4, store)));
         for bit in 0..bytes.len() * 8 {
@@ -267,17 +329,26 @@ mod tests {
 
     #[test]
     fn collections_have_to_make_sense() {
-        let one = collection(2, Keys::Plain, "one");
+        let one = collection(2, plain(), "one");
         for (other, is_good) in [
-            (collection(3, Keys::Plain, "two"), true),
+            (collection(3, plain(), "two"), true),
             // The same number or name twice, or a number that somebody else will get.
-            (collection(2, Keys::Plain, "two"), false),
-            (collection(1, Keys::Plain, "two"), false),
-            (collection(3, Keys::WithPartition, "one"), false),
-            (collection(8, Keys::Plain, "two"), false),
+            (collection(2, plain(), "two"), false),
+            (collection(1, plain(), "two"), false),
+            (collection(3, grouped(), "one"), false),
+            (collection(8, plain(), "two"), false),
             // Nobody can create these.
-            (collection(3, Keys::Plain, ""), false),
-            (collection(3, Keys::Plain, "a\nb"), false),
+            (collection(3, plain(), ""), false),
+            (collection(3, plain(), "a\nb"), false),
+            // The names of the keys follow the same rules.
+            (collection(3, named("user", "id"), "two"), true),
+            (collection(3, named("two", "two "), "two"), true),
+            (collection(3, named(&"x".repeat(255), "id"), "two"), true),
+            (collection(3, named("id", "id"), "two"), false),
+            (collection(3, named("", "id"), "two"), false),
+            (collection(3, named("user", ""), "two"), false),
+            (collection(3, named("a\nb", "id"), "two"), false),
+            (collection(3, named("user", "a\nb"), "two"), false),
         ] {
             let mut store = example();
             store.collections = vec![one.clone(), other];
@@ -298,26 +369,64 @@ mod tests {
         }
     }
 
-    /// The checksum is right, so these are from a newer version, or from somebody else.
+    /// Whatever a collection can be, the file says it.
+    #[test]
+    fn every_kind_of_collection_can_be_saved() {
+        let mut store = example();
+        let all = (1..).zip(all_kinds());
+        let all = all.map(|(number, kind)| collection(number, kind, &format!("name{number}")));
+        store.collections = all.collect();
+        store.next_collection = CollectionNo(25);
+        for is_closing in [false, true] {
+            for one in &mut store.collections {
+                one.is_closing = is_closing != (one.number.0 % 5 == 0);
+            }
+            let bytes = store.encode(2);
+            assert_eq!(StoreFile::read(&bytes), Ok((2, store.clone())));
+        }
+        assert_eq!(store.collections.len(), 24);
+    }
+
+    /// The bytes of a collection never change.
     #[test]
     fn collections_that_nobody_knows_are_refused() {
         let mut store = example();
-        store.collections = vec![collection(1, Keys::Plain, "ab")];
+        store.collections = vec![closing(collection(1, files(), "ab"))];
         let good = store.encode(1);
-        let keys = good.len() - 4 - 2 - 1 - 1;
+        let end = good.len() - 4;
+        let expected = b"\x01\0\0\0\x07\x02ab\x02\x04user\0\x02id";
+        let start = end - expected.len();
+        assert_eq!(good[start..end], expected[..]);
+        let (flags, name, partition_key, id) = (start + 4, start + 5, start + 8, start + 14);
+        // The checksum is right, so these are from a newer version, or from somebody else.
         for (at, byte, is_good) in [
-            (keys, 0, true),
-            (keys, 1, true),
-            (keys, 2, true),
-            (keys, 3, true),
-            (keys, 4, false),
-            (keys, 0xFF, false),
-            (keys + 1, 1, false),
-            (keys + 2, 0xFF, false),
+            (flags, 4, true),
+            (flags, 5, true),
+            (flags, 6, true),
+            // Now what comes after the partition key is too much.
+            (flags, 3, false),
+            (flags, 8, false),
+            (flags, 7 + 8, false),
+            (flags, 7 + 0x80, false),
+            (flags, 0xFF, false),
+            (name, 1, false),
+            (name + 1, 0xFF, false),
+            (partition_key, 0, true),
+            (partition_key, 1, true),
+            (partition_key, 3, false),
+            (partition_key, 0xFF, false),
+            (partition_key + 1, 3, false),
+            (partition_key + 2, 0xFF, false),
+            (id, 1, true),
+            (id, 2, true),
+            (id, 3, false),
+            (id, 0xFF, false),
+            (id + 1, 1, false),
+            (id + 1, 3, false),
+            (id + 2, 0xFF, false),
         ] {
             let mut bytes = good.clone();
             bytes[at] = byte;
-            let end = bytes.len() - 4;
             let checksum = crc32fast::hash(&bytes[HEADER..end]);
             bytes[end..].copy_from_slice(&checksum.to_le_bytes());
             assert_eq!(StoreFile::read(&bytes).is_ok(), is_good, "{at} {byte}");

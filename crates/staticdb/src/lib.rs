@@ -36,16 +36,18 @@ mod changes;
 mod collection;
 mod database;
 mod files;
+mod keys;
 mod record;
 
 pub use changes::Changes;
 pub use collection::Collection;
 pub use database::Database;
 pub use files::Files;
+pub use keys::{Address, Keys};
 pub use record::Record;
 pub use staticdb_derive::Record;
 pub use staticdb_store::{
-    Address, Error, Fill, Folder, Keys, Options, Recovery, Status, Upload, ValueStream, Version,
+    Error, Fill, Folder, Options, Recovery, Status, Upload, ValueStream, Version,
 };
 
 /// The version of this library.

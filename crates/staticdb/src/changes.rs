@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use crate::collection::Collection;
 use crate::files::Files;
+use crate::keys::Address;
 use crate::record::{Record, to_bytes};
-use staticdb_store::{Address, Error, Upload, Version};
+use staticdb_store::{Error, Upload, Version};
 
 /// Changes that are saved together or not at all, with [`Database::commit`](crate::Database::commit).
 ///
@@ -97,7 +98,7 @@ impl Changes {
         address: impl Into<Address<'a>>,
         bytes: impl Into<Arc<[u8]>>,
     ) -> Result<(), Error> {
-        self.0.set(&files.0, address, bytes)
+        self.0.set(&files.0, address.into(), bytes)
     }
 
     /// Adds or replaces a file that was uploaded before.
@@ -111,7 +112,7 @@ impl Changes {
         address: impl Into<Address<'a>>,
         upload: Upload,
     ) -> Result<(), Error> {
-        self.0.set_uploaded(&files.0, address, upload)
+        self.0.set_uploaded(&files.0, address.into(), upload)
     }
 
     /// Deletes an object from a [`Collection`] or from [`Files`]. If there is none, that is not an
@@ -125,7 +126,7 @@ impl Changes {
         collection: &impl InStore,
         address: impl Into<Address<'a>>,
     ) -> Result<(), Error> {
-        self.0.delete(collection.in_store(), address)
+        self.0.delete(collection.in_store(), address.into())
     }
 }
 

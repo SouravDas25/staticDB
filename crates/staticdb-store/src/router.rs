@@ -5,6 +5,7 @@
 //! the commit on its own.
 
 use std::io;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -13,7 +14,7 @@ use crate::problems::{VALUE_TOO_LARGE, in_store, no_answer};
 use tokio::sync::{self, OwnedMutexGuard, oneshot, watch};
 
 use crate::changes::{self, Common};
-use crate::collections::{CollectionNo, Collections, Entry, Keys, check_name};
+use crate::collections::{CollectionNo, Collections, Entry, Kind, check_name};
 use crate::members::List;
 use crate::opening::Opened;
 use crate::partitions::Table;
@@ -108,24 +109,25 @@ impl Router {
     pub async fn create_collection(
         self: &Arc<Self>,
         name: &str,
-        keys: Keys,
+        kind: &Kind,
     ) -> Result<Entry, Error> {
-        check_name(name).map_err(Error::Invalid)?;
+        let checked = check_name(name).and_then(|()| kind.check());
+        checked.map_err(Error::Invalid)?;
         self.check_running()?;
         if let Some(entry) = self.collections.find(name) {
-            return entry.check_keys(keys).map(|()| entry);
+            return entry.check_kind(kind).map(|()| entry);
         }
-        let name = name.to_owned();
-        self.change_list(move |router, list| router.create_now(list, &name, keys))
+        let (name, kind) = (name.to_owned(), kind.clone());
+        self.change_list(move |router, list| router.create_now(list, &name, &kind))
             .await
     }
 
-    fn create_now(&self, list: &mut List, name: &str, keys: Keys) -> Result<Entry, Error> {
+    fn create_now(&self, list: &mut List, name: &str, kind: &Kind) -> Result<Entry, Error> {
         // Somebody else may have created it meanwhile.
         if let Some(entry) = self.collections.find(name) {
-            return entry.check_keys(keys).map(|()| entry);
+            return entry.check_kind(kind).map(|()| entry);
         }
-        list.create(name, keys)?;
+        list.create(name, kind)?;
         self.use_list(list);
         Ok(self.collections.find(name).expect("it is in the list"))
     }
@@ -181,7 +183,7 @@ impl Router {
         self.closing.send_replace(None);
     }
 
-    fn check_running(&self) -> Result<(), Error> {
+    pub fn check_running(&self) -> Result<(), Error> {
         match self.has_ended.load(Ordering::Acquire) {
             true => Err(Error::Unavailable),
             false => Ok(()),
@@ -196,6 +198,15 @@ impl Router {
         let mut stores = self.stores.iter();
         let store = stores.find(|store| store.number() == store_no);
         store.ok_or(Error::Invalid("there is no store with this number"))
+    }
+
+    /// The numbers of all stores. None of them can be missing.
+    pub fn all_stores(&self) -> Result<RangeInclusive<u32>, Error> {
+        self.check_running()?;
+        match (self.missing.is_empty(), self.stores.last()) {
+            (true, Some(last)) => Ok(1..=last.number()),
+            _ => Err(Error::Unavailable),
+        }
     }
 
     /// The store that has everything with this partition key.

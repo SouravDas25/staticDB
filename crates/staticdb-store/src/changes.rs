@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
-use crate::address::Address;
+use crate::address::{Address, partition_key};
 use crate::collection::Collection;
 use crate::collections::{CollectionNo, Entry};
 use crate::router::Router;
@@ -13,7 +13,7 @@ use staticdb_types::{Error, Key, Version};
 /// Changes that are saved together or not at all, with checks if they are based on something.
 ///
 /// They can be in several collections, but all of them have to have the same partition key. So they
-/// are on the same SSD, and one flush saves them. In a collection without partition keys, the key
+/// are on the same SSD, and one flush saves them. In a collection without partition keys, the ID
 /// itself counts as one.
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
@@ -114,8 +114,9 @@ impl Changes {
         let entry = collection.entry();
         let key = address.key_in(entry)?;
         entry.check_exists()?;
+        let partition_key = partition_key(&key);
         // The hashes alone could be the same by chance.
-        let is_other = |common: &Common| common.partition_key != address.partition_key();
+        let is_other = |common: &Common| common.partition_key != partition_key;
         if self.common.as_ref().is_some_and(is_other) {
             let problem = "all changes of one commit need the same partition key";
             return Err(Error::Invalid(problem));
@@ -123,7 +124,7 @@ impl Changes {
         change(self, &key)?;
         let common = self.common.get_or_insert_with(|| Common {
             database: Weak::clone(collection.database()),
-            partition_key: address.partition_key().into(),
+            partition_key: partition_key.into(),
             collections: BTreeMap::new(),
         });
         let collections = &mut common.collections;
