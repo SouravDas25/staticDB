@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::store::checks::{Newest, Verified};
-use staticdb_joint::Wake;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Wake, Waker};
 use tokio::sync::oneshot;
 
 /// Larger than what sorted tables have.
@@ -391,7 +393,7 @@ fn check_lookup(
             };
             // It gives what was there when it began.
             assert!(!looked.has_changed());
-            let last_sorted = shared.listed_now().1.last_commit;
+            let last_sorted = shared.now().0.last_sorted;
             let is_in_memory = has_key && last_change > last_sorted;
             let is_certain = is_in_memory || last_sorted <= since;
             let changes = set("target", &[1; BIG]);
@@ -602,244 +604,63 @@ fn a_group_fails_as_a_whole() {
     );
 }
 
-/// The parts of a joint commit of two stores, and whoever waits for it.
-fn joint(count: u64, changes: [Changes; 2]) -> ([Waiting; 2], Caller) {
-    let head = JointHead {
-        number: JointNo { opening: 0, count },
-        stores: [1, 2].into(),
-    };
-    let wake = [(); 2].map(|()| Arc::new(|| {}) as Wake);
-    let (reply, result) = oneshot::channel();
-    let tickets = Ticket::joint(head, wake.into(), reply, None);
-    let mut parts = changes.into_iter().zip(tickets);
-    let mut next = || {
-        let (changes, ticket) = parts.next().unwrap();
-        waiting(changes, ticket)
-    };
-    ([next(), next()], Caller::Plain(result))
+/// Notes who gets an answer, and what readers can see at that moment.
+struct Watcher {
+    name: &'static str,
+    shared: Arc<Shared>,
+    log: Arc<Mutex<Vec<(&'static str, u64)>>>,
 }
 
-/// Two stores. The first one has three objects, which the first three commits have saved.
-fn two_stores() -> [(FakeDisk, Store); 2] {
-    let mut stores = [1, 2].map(|seed| {
-        let disk = FakeDisk::new(seed);
-        let (store, _) = open(&disk, LARGE).unwrap();
-        (disk, store)
-    });
-    let group = ["key", "free", "last"].map(|key| set(key, b"old"));
-    commit(&mut stores[0].1, &group).unwrap();
-    stores
-}
-
-/// Somebody else's part of a joint commit is missing, so nobody knows yet whether it counts. Then
-/// a check of a key that it changes fails, whatever it asks for. Nobody gets an answer before it is
-/// decided, because they would only read the old version again.
-#[test]
-fn a_joint_commit_that_is_not_decided_yet() {
-    for (counts, is_delete, is_one_group) in
-        (0..8).map(|case| (case & 1 == 0, case & 2 == 0, case & 4 == 0))
-    {
-        let [(disk, mut here), (_, mut there)] = two_stores();
-        let new = if is_delete {
-            delete("key")
-        } else {
-            set("key", b"new")
-        };
-        let ([part, mut other], mut all) = joint(1, [new.clone(), set("far", b"1")]);
-        let mut callers = Vec::new();
-        let mut next = |changes, key, base| {
-            let looked = look_up(&here, &[(key, base)]);
-            let (waiting, caller) = send(changes, Some(looked));
-            callers.push(caller);
-            waiting
-        };
-        let mut group = vec![
-            part,
-            next(set("x", b"1"), "key", version(1)),
-            next(set("x", b"2"), "key", version(4)),
-            next(set("x", b"3"), "key", None),
-            // This one is saved, but nobody can see it yet.
-            next(set("free", b"new"), "free", version(2)),
-            next(set("x", b"4"), "free", version(2)),
-            next(set("last", b"new"), "free", version(5)),
-            next(set("x", b"5"), "last", version(3)),
-        ];
-        let expected = [
-            Told::Changed,
-            Told::Changed,
-            Told::Changed,
-            Told::Saved(version(5)),
-            Told::Changed,
-            Told::Saved(version(6)),
-            Told::Changed,
-        ];
-        if is_one_group {
-            here.save(group);
-        } else {
-            for waiting in group.drain(..) {
-                here.save(vec![waiting]);
-            }
-        }
-        let told =
-            |callers: &mut [Caller]| callers.iter_mut().map(Caller::told).collect::<Vec<_>>();
-        assert_eq!(told(&mut callers), [None; 7]);
-        here.settle();
-        assert_eq!(told(&mut callers), [None; 7]);
-        let versions = ["key", "free", "last"].map(|key| version_of(&here, key));
-        assert_eq!(versions, [version(1), version(2), version(3)]);
-
-        if !counts {
-            other.refused = Some(Error::StoreFull(2));
-        }
-        there.save(vec![other]);
-        assert_eq!(told(&mut callers), [None; 7]);
-        here.settle();
-        there.settle();
-        assert_eq!(told(&mut callers), expected.map(Some));
-        let result = if counts {
-            Told::Saved(None)
-        } else {
-            Told::Full
-        };
-        assert_eq!(all.told(), Some(result));
-        let now = match (counts, is_delete) {
-            (false, _) => version(1),
-            (true, false) => version(4),
-            (true, true) => None,
-        };
-        let versions = ["key", "free", "last"].map(|key| version_of(&here, key));
-        assert_eq!(versions, [now, version(5), version(6)]);
-        assert_eq!(version_of(&here, "x"), None);
-
-        // Trying again works, and the WAL has all of it.
-        let again = save_if(&mut here, set("x", b"6"), &[("key", now)]);
-        assert_eq!(again, Told::Saved(version(7)));
-        here.save_note().unwrap();
-        let (again, _) = open(&disk.after_power_cut(1), LARGE).unwrap();
-        assert_eq!(versioned_objects(&again), versioned_objects(&here));
+impl Wake for Watcher {
+    fn wake(self: Arc<Self>) {
+        let visible = self.shared.last_commit().0;
+        self.log.lock().unwrap().push((self.name, visible));
     }
 }
 
-/// The other store has its part or has given it up, but this one has not looked since. Then it is
-/// certain what a key has, although nobody can see it yet.
+/// Everybody gets the answer in the order of the group, and only once readers can see all that is
+/// saved. Only what is refused does not have to wait.
 #[test]
-fn a_joint_commit_that_is_decided_but_not_visible_yet() {
-    for (counts, is_delete) in [(true, true), (true, false), (false, true), (false, false)] {
-        let [(_, mut here), (_, mut there)] = two_stores();
-        let new = if is_delete {
-            delete("key")
-        } else {
-            set("key", b"new")
-        };
-        let ([part, mut other], _all) = joint(1, [new, set("far", b"1")]);
-        let now = match (counts, is_delete) {
-            (false, _) => version(1),
-            (true, false) => version(4),
-            (true, true) => None,
-        };
-        let group = [version(1), version(4), None].map(|base| {
-            let looked = look_up(&here, &[("key", base)]);
-            (send(set("x", b"1"), Some(looked)), base == now)
-        });
-        let (group, expected): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-        here.save(vec![part]);
-        if !counts {
-            other.refused = Some(Error::StoreFull(2));
-        }
-        there.save(vec![other]);
-        assert_eq!(version_of(&here, "key"), version(1));
-        let told = save(&mut here, group);
-        there.settle();
-        let expected = expected.into_iter().map(|holds| match holds {
-            true => Some(Told::Saved(version(5))),
-            false => Some(Told::Changed),
-        });
-        assert_eq!(told, expected.collect::<Vec<_>>(), "{counts} {is_delete}");
-        assert_eq!(version_of(&here, "key"), now);
-    }
-}
-
-/// Nobody can tell whether a joint commit counts, and this store has stopped because of that. Those
-/// who wait get an answer, and later ones the same error as a read.
-#[test]
-fn a_joint_commit_in_doubt() {
-    let [(disk, mut here), (far_disk, mut there)] = two_stores();
-    let ([part, other], mut all) = joint(1, [set("key", b"new"), set("far", b"1")]);
-    let early = look_up(&here, &[("key", version(1))]);
-    let next = |here: &mut Store, key, base| {
-        let looked = look_up(here, &[(key, version(base))]);
-        let (waiting, caller) = send(set("x", b"1"), Some(looked));
-        here.save(vec![waiting]);
-        caller
-    };
-    here.save(vec![part]);
-    let mut changed = next(&mut here, "key", 1);
-    let mut saved = next(&mut here, "free", 2);
-    // The flush of the other store fails, and then this one cannot write that it is given up.
-    far_disk.plan(Fault::Fail(2));
-    there.save(vec![other]);
-    disk.plan(Fault::Broken(1));
-    assert_eq!((changed.told(), saved.told()), (None, None));
-    here.settle();
-    assert_eq!(all.told(), Some(Told::Unknown));
-    assert_eq!(changed.told(), Some(Told::Changed));
-    assert_eq!(saved.told(), Some(Told::Saved(version(5))));
-    assert!(here.is_stopped());
-
-    let mut checks = Checks::new();
-    checks.add("key", version(1)).unwrap();
-    let result = here.shared().look_up(&Arc::new(checks));
-    assert!(matches!(result, Err(Error::Unavailable)));
-    let told = save(&mut here, vec![send(set("x", b"2"), Some(early))]);
-    assert_eq!(told, [Some(Told::Unavailable)]);
-}
-
-/// A key that another store has now cannot be checked here. If it has come back since the lookup,
-/// that counts for nothing any more.
-#[test]
-fn checked_keys_can_move_away_and_come_back() {
+fn everybody_is_told_in_order() {
     let disk = FakeDisk::new(1);
-    let (mut store, _) = open(&disk, SMALL).unwrap();
-    let [inside, _, outside] = cached::keys_inside_and_outside(&store);
-    commit(&mut store, &[set(&inside, b"old"), set(&outside, b"old")]).unwrap();
-    let early = [(); 3].map(|()| look_up(&store, &[(&inside, version(1))]));
-    let [first, second, third] = early;
-    let change = || set(&outside, b"new");
-
-    // The range goes away in the same group, right before them.
-    let (part, _result) = handing_over(&store, Handover::Give(HALF)).unwrap();
-    let (gone, mut gone_caller) = send(change(), Some(first));
-    let stays = look_up(&store, &[(&outside, version(2))]);
-    let (stays, mut stays_caller) = send(change(), Some(stays));
-    store.save(vec![part, gone, stays]);
-    assert_eq!(gone_caller.told(), Some(Told::Invalid));
-    assert_eq!(stays_caller.told(), Some(Told::Saved(version(4))));
-    // Now it is gone.
-    let told = save(&mut store, vec![send(change(), Some(second))]);
-    assert_eq!(told, [Some(Told::Invalid)]);
-    let mut checks = Checks::new();
-    checks.add(&inside, version(1)).unwrap();
-    let checks = Arc::new(checks);
-    assert!(matches!(
-        store.shared().look_up(&checks),
-        Err(Error::Invalid(_))
-    ));
-
-    save_all(&mut store).unwrap();
-    merge_all(&store, true);
-    let object = Object {
-        data_type: DataType::Block,
-        bytes: b"back"[..].into(),
-    };
-    let objects = Objects::from([(Key::from(inside.as_bytes()), object)]);
-    take(&mut store, HALF, &objects).unwrap();
-    let told = save(&mut store, vec![send(change(), Some(third))]);
-    assert_eq!(told, [Some(Told::LookAgain)]);
-    let told = save_if(&mut store, change(), &[(&inside, version(1))]);
-    assert_eq!(told, Told::Changed);
-    let now = version_of(&store, &inside);
-    let told = save_if(&mut store, change(), &[(&inside, now)]);
-    assert!(matches!(told, Told::Saved(Some(_))));
+    let (mut store, _) = open(&disk, LARGE).unwrap();
+    commit(&mut store, &[set("a", b"1"), set("b", b"2")]).unwrap();
+    let log = Arc::<Mutex<Vec<_>>>::default();
+    let looked = || Some(look_up(&store, &[("a", version(1))]));
+    let commits = [
+        ("first", set("b", b"3"), None),
+        ("checked", set("a", b"4"), looked()),
+        ("changed", set("b", b"wrong"), looked()),
+        ("plain", set("a", b"5"), None),
+        ("refused", set("a", b"wrong"), None),
+        ("last", set("b", b"6"), None),
+    ];
+    let commits = commits.map(|(name, changes, looked)| {
+        let (mut waiting, mut caller) = send(changes, looked);
+        if name == "refused" {
+            waiting.refused = Some(Error::StoreFull(1));
+        }
+        let (shared, log) = (Arc::clone(store.shared()), Arc::clone(&log));
+        let waker = Waker::from(Arc::new(Watcher { name, shared, log }));
+        let mut context = Context::from_waker(&waker);
+        let has_answer = match &mut caller {
+            Caller::Plain(result) => Pin::new(result).poll(&mut context).is_ready(),
+            Caller::Checked(result) => Pin::new(result).poll(&mut context).is_ready(),
+        };
+        assert!(!has_answer);
+        (waiting, caller)
+    });
+    let (group, _callers): (Vec<_>, Vec<_>) = commits.into_iter().unzip();
+    store.save(group);
+    let expected = [
+        ("refused", 2),
+        ("first", 6),
+        ("checked", 6),
+        ("changed", 6),
+        ("plain", 6),
+        ("last", 6),
+    ];
+    assert_eq!(*log.lock().unwrap(), expected);
 }
 
 /// Commits without checks cost nothing more than before.

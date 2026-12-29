@@ -1,10 +1,8 @@
-//! Which stores belong to a database, and which collections it has.
+//! Which stores belong to a database, how the data is spread over them, and which collections there
+//! are.
 //!
-//! Every store has a `STORE` file with the list of all stores and all collections. If the lists
-//! differ after a crash, the one with the highest version is right.
-//!
-//! A store counts as a part of the database once a list says so. By then, it has all of its other
-//! files.
+//! Every store has a `STORE` file with all of this. Only the list of collections ever changes. If the
+//! lists differ after a crash, the one with the highest version is right.
 
 mod file;
 mod list;
@@ -13,40 +11,33 @@ use std::io;
 use std::sync::Arc;
 
 use crate::collections::CollectionNo;
-use crate::partitions::{Partitioner, for_new, with_name};
+use crate::partitions::{FOR_NEW, Partitioner, Table, with_name};
 use crate::placement::{Placement, give_out};
-pub(crate) use file::{Members, StoreFile};
+pub(crate) use file::{Layout, StoreFile};
 pub(crate) use list::List;
 use staticdb_disk::create;
 use staticdb_files::{Disk, Lock, create_complete, random};
-use staticdb_types::{Error, Ranges};
+use staticdb_types::Error;
 
 const STORE: &str = "STORE";
 const LOCK: &str = "LOCK";
 
 /// A folder that is locked, so nobody else can use it.
 pub(crate) struct Place {
-    disk: Arc<dyn Disk>,
-    lock: Lock,
-    limit: Option<u64>,
-    /// The number of the store and what its file says, unless there is no store here yet.
-    file: Option<(u32, StoreFile)>,
-}
-
-/// A store that is complete, and can be opened.
-pub(crate) struct Member {
     pub disk: Arc<dyn Disk>,
     pub lock: Lock,
     pub limit: Option<u64>,
-    pub store_no: u32,
+    /// The number of the store and what its file says, unless there is no store here yet.
+    file: Option<(u32, StoreFile)>,
 }
 
 /// All stores of a database that are there.
 pub(crate) struct Found {
     pub list: List,
     pub hash_secret: [u8; 16],
-    pub partitioner: Box<dyn Partitioner>,
-    pub stores: Vec<Member>,
+    pub table: Table,
+    /// They are complete and can be opened, each with its number.
+    pub stores: Vec<(u32, Place)>,
     pub missing: Vec<u32>,
 }
 
@@ -55,14 +46,16 @@ impl Found {
     fn new(
         file: StoreFile,
         partitioner: Box<dyn Partitioner>,
-        stores: Vec<Member>,
+        stores: Vec<(u32, Place)>,
         missing: Vec<u32>,
     ) -> Self {
-        let disk = |store: &Member| (store.store_no, Arc::clone(&store.disk));
+        let disks = stores.iter();
+        let disks = disks.map(|(store_no, place)| (*store_no, Arc::clone(&place.disk)));
+        let numbers: Vec<_> = stores.iter().map(|(store_no, _)| *store_no).collect();
         Self {
-            hash_secret: file.hash_secret,
-            list: List::new(file, stores.iter().map(disk).collect()),
-            partitioner,
+            hash_secret: file.layout.hash_secret,
+            table: Table::new(partitioner, &file.layout.runs, &numbers),
+            list: List::new(file, disks.collect()),
             stores,
             missing,
         }
@@ -79,15 +72,6 @@ impl Place {
             limit,
             file,
         })
-    }
-
-    fn become_member(self, store_no: u32) -> Member {
-        Member {
-            disk: self.disk,
-            lock: self.lock,
-            limit: self.limit,
-            store_no,
-        }
     }
 }
 
@@ -110,13 +94,14 @@ pub(crate) fn write(disk: &dyn Disk, store_no: u32, file: &StoreFile) -> io::Res
     Ok(())
 }
 
-/// Makes a database out of these folders, or finds the one that they have. Folders without a
-/// store are added to it. `placement` gives out the partitions of a new one.
+/// Makes a database out of these folders, or finds the one that they have. `placement` gives out the
+/// partitions of a new one.
 ///
 /// Fails if a store is missing, unless `without_missing` says that this is all right.
 pub(crate) fn find(
     places: Vec<Place>,
     placement: &dyn Placement,
+    smallest_limit: u64,
     without_missing: bool,
 ) -> Result<Found, Error> {
     if places.is_empty() {
@@ -124,147 +109,108 @@ pub(crate) fn find(
     }
     // With version 0, the database was never finished, so there was never a commit.
     let files = places.iter().filter_map(|place| place.file.as_ref());
-    let newest = files.max_by_key(|(_, file)| file.members.version);
-    match newest {
-        Some((_, file)) if file.members.version > 0 => {
-            let file = file.clone();
-            join(places, file, without_missing)
-        }
-        _ => make(places, placement),
+    let newest = files.map(|(_, file)| file).max_by_key(|file| file.version);
+    match newest.filter(|file| file.version > 0).cloned() {
+        Some(file) => join(places, file, without_missing),
+        None => make(places, placement, smallest_limit),
     }
 }
 
 /// Makes a new database.
-fn make(places: Vec<Place>, placement: &dyn Placement) -> Result<Found, Error> {
-    for place in &places {
-        if place.file.is_some() {
-            // Making it was interrupted, so it starts over.
-            place.disk.remove(STORE)?;
-            place.disk.flush_names("")?;
-        }
-    }
+fn make(
+    places: Vec<Place>,
+    placement: &dyn Placement,
+    smallest_limit: u64,
+) -> Result<Found, Error> {
     let mut limits = Vec::with_capacity(places.len());
     for (place, store_no) in places.iter().zip(1..) {
         let limit = match place.limit {
             Some(limit) => limit,
             None => place.disk.total_space()? / 10 * 8,
         };
+        // The limits decide for ever how the data is spread, so they have to be right from the start.
+        if limit < smallest_limit {
+            return Err(Error::Invalid("a store needs a limit of at least 4 GiB"));
+        }
         limits.push((store_no, limit));
-    }
-    let shares = give_out(&limits, placement)?;
-    let mut stores = Vec::with_capacity(places.len());
-    for (place, store_no) in places.iter().zip(1..) {
-        stores.push((store_no, random(&*place.disk)?));
     }
     let disk = &*places[0].disk;
     let (database_id, hash_secret) = (random(disk)?, random(disk)?);
-    let partitioner = for_new(hash_secret);
+    let partitioner = with_name(FOR_NEW, hash_secret).expect("this one is known");
     let mut file = StoreFile {
-        database_id,
-        hash_secret,
-        members: Members {
-            // The last store makes it complete. If there is only one, that is this one.
-            version: u64::from(places.len() == 1),
-            next_no: u32::try_from(places.len()).expect("there are few folders") + 1,
-            stores,
-            next_collection: CollectionNo(1),
-            collections: Vec::new(),
+        layout: Layout {
+            database_id,
+            hash_secret,
+            partitioner: FOR_NEW.to_owned(),
+            stores: u32::try_from(places.len()).expect("there are few folders"),
+            runs: give_out(&limits, placement),
         },
-        partitioner: partitioner.name().to_owned(),
+        version: 0,
+        next_collection: CollectionNo(1),
+        collections: Vec::new(),
     };
-    let places = places.into_iter().zip(1..);
-    let stores: Vec<_> = places
-        .map(|(place, store_no)| place.become_member(store_no))
-        .collect();
-    for (store, own) in stores.iter().zip(shares) {
-        create(&*store.disk, store.store_no, own)?;
-        write(&*store.disk, store.store_no, &file)?;
+    // If this was interrupted before, it starts over.
+    let stores: Vec<_> = (1..).zip(places).collect();
+    for (store_no, place) in &stores {
+        create(&*place.disk, *store_no)?;
+        write(&*place.disk, *store_no, &file)?;
     }
-    if file.members.version == 0 {
-        file.members.version = 1;
-        for store in &stores {
-            write(&*store.disk, store.store_no, &file)?;
-        }
+    // Now all of them are complete.
+    file.version = 1;
+    for (store_no, place) in &stores {
+        write(&*place.disk, *store_no, &file)?;
     }
     Ok(Found::new(file, partitioner, stores, Vec::new()))
 }
 
-/// Finds the stores of the database with this list, which is the newest one, and adds the
-/// folders that have no store yet.
-fn join(places: Vec<Place>, mut file: StoreFile, without_missing: bool) -> Result<Found, Error> {
+/// Finds the stores of the database with this file, which has the newest list.
+fn join(places: Vec<Place>, file: StoreFile, without_missing: bool) -> Result<Found, Error> {
     // This comes before anything is changed.
-    let partitioner = with_name(&file.partitioner, file.hash_secret).ok_or(Error::Invalid(
+    let partitioner = with_name(&file.layout.partitioner, file.layout.hash_secret);
+    let partitioner = partitioner.ok_or(Error::Invalid(
         "the database divides its keys in a way that this version of StaticDB does not know",
     ))?;
-    let mut known: Vec<(u32, Place)> = Vec::new();
-    let mut new = Vec::new();
+    let mut stores: Vec<(u32, Place)> = Vec::with_capacity(places.len());
+    let mut has_new = false;
     for place in places {
         let Some((store_no, own)) = &place.file else {
-            new.push(place);
+            has_new = true;
             continue;
         };
-        let is_same = own.database_id == file.database_id
-            && own.hash_secret == file.hash_secret
-            && own.partitioner == file.partitioner;
-        if !is_same {
+        if own.layout != file.layout {
             return Err(Error::Invalid("a folder belongs to another database"));
         }
-        if own.members.version == file.members.version && own.members != file.members {
+        if own.version == file.version && *own != file {
             return Err(Error::Invalid(
                 "a folder belongs to another copy of the database",
             ));
         }
-        // The number alone is not enough, if adding a store was interrupted once.
-        let id = |file: &StoreFile| {
-            let mut stores = file.members.stores.iter();
-            stores.find(|(number, _)| number == store_no).copied()
-        };
-        if id(&file).is_none() || id(&file) != id(own) {
-            return Err(Error::Invalid("a folder no longer belongs to the database"));
-        }
-        if known.iter().any(|(number, _)| number == store_no) {
+        if stores.iter().any(|(number, _)| number == store_no) {
             return Err(Error::Invalid("two folders are copies of the same store"));
         }
-        known.push((*store_no, place));
+        stores.push((*store_no, place));
     }
-    let is_known = |store_no: u32| known.iter().any(|(number, _)| *number == store_no);
-    let numbers = file.members.stores.iter().map(|(number, _)| *number);
-    let missing: Vec<_> = numbers.filter(|number| !is_known(*number)).collect();
+    stores.sort_by_key(|(store_no, _)| *store_no);
+    let is_there = |store_no: u32| stores.iter().any(|(number, _)| *number == store_no);
+    let missing: Vec<_> = (1..=file.layout.stores)
+        .filter(|store_no| !is_there(*store_no))
+        .collect();
     if let Some(first) = missing.first()
-        && (!without_missing || !new.is_empty())
+        && (!without_missing || has_new)
     {
+        // An empty folder may be where the missing one should be.
         return Err(Error::Missing(*first));
     }
+    if has_new {
+        let problem = "a folder is empty, but no folder can be added to a database";
+        return Err(Error::Invalid(problem));
+    }
 
-    // One after another, so that a store in the list is always complete. The new one has the
-    // new list first, and all others follow. If that is interrupted, the newest list is right.
-    for place in new {
-        let store_no = file.members.next_no;
-        let id = random(&*place.disk)?;
-        file.members.version += 1;
-        file.members.next_no += 1;
-        file.members.stores.push((store_no, id));
-        create(&*place.disk, store_no, Ranges::default())?;
-        write(&*place.disk, store_no, &file)?;
-        for (store_no, place) in &known {
+    for (store_no, place) in &stores {
+        let own = place.file.as_ref();
+        if own.is_some_and(|(_, own)| own.version < file.version) {
             write(&*place.disk, *store_no, &file)?;
         }
-        known.push((
-            store_no,
-            Place {
-                file: Some((store_no, file.clone())),
-                ..place
-            },
-        ));
     }
-    let mut stores = Vec::with_capacity(known.len());
-    for (store_no, place) in known {
-        let version = place.file.as_ref().map(|(_, own)| own.members.version);
-        if version != Some(file.members.version) {
-            write(&*place.disk, store_no, &file)?;
-        }
-        stores.push(place.become_member(store_no));
-    }
-    stores.sort_by_key(|store| store.store_no);
     Ok(Found::new(file, partitioner, stores, missing))
 }

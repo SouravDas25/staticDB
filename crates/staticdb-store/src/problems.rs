@@ -7,10 +7,6 @@ use staticdb_types::Error;
 
 pub(crate) const VALUE_TOO_LARGE: Error = Error::TooLarge("the value is too large");
 
-pub(crate) fn wrong(problem: &'static str) -> Error {
-    Error::damaged("MANIFEST", 0, problem)
-}
-
 /// The error if a thread was gone before it gave an answer. What it should have saved may be
 /// there or not.
 pub(crate) fn no_answer() -> Error {

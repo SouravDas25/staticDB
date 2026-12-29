@@ -1,10 +1,14 @@
-//! Which folders belong to a database, and what happens if some are missing, new or wrong.
+//! Which folders belong to a database, how they share the data, and what happens if some are missing,
+//! new or wrong.
 
+use super::collections::Quiet;
+use super::random::{pull_the_plug, store_no};
 use super::*;
-use crate::collections::{CollectionNo, Keys};
-use crate::members::{Members, StoreFile, write};
-use staticdb_types::testing::Random;
-use staticdb_types::{HashRange, KeyHash, Partition, Ranges};
+use crate::collections::Keys;
+use crate::members::StoreFile;
+use crate::placement::Placement;
+use crate::placement::tests::{Rendezvous, RoundRobin};
+use staticdb_types::testing::{Random, odd_key};
 
 const STORE: &str = "STORE";
 
@@ -52,6 +56,10 @@ async fn check(database: &Database, keys: &[String]) {
         assert_eq!(order, key.to_uppercase().as_bytes());
         assert_eq!(value(&orders, (key, key)).await, None);
     }
+}
+
+fn file_of(disk: &FakeDisk) -> StoreFile {
+    StoreFile::read(&disk.read(STORE)).unwrap().1
 }
 
 fn error(result: Result<Database, Error>) -> Error {
@@ -109,10 +117,20 @@ async fn a_missing_folder_is_never_overlooked() {
 async fn folders_that_do_not_belong_together_are_refused() {
     let (disks, _) = filled(2).await;
     let (others, _) = fill([20, 21].map(FakeDisk::new).into()).await;
-    let mixed = [disks[0].clone(), others[1].clone()];
     let is_invalid = |error: Error| matches!(error, Error::Invalid(_));
-    assert!(is_invalid(error(open(&mixed, Options::default()).await)));
     assert!(is_invalid(error(open(&[], Options::default()).await)));
+    // The other database has a list of the same version, and then a newer one.
+    for _ in 0..2 {
+        for [here, there] in [[&disks, &others], [&others, &disks]] {
+            let mixed = [here[0].clone(), there[1].clone()];
+            let error = error(open(&mixed, Options::default()).await);
+            assert_eq!(error.to_string(), "a folder belongs to another database");
+        }
+        let database = open(&others, Options::default()).await.unwrap();
+        let created = database.create_collection("new", Keys::Plain).await;
+        created.unwrap();
+        database.close().await;
+    }
 
     // Two copies of the same store.
     let copy = disks[0].after_kill();
@@ -121,101 +139,138 @@ async fn folders_that_do_not_belong_together_are_refused() {
 
     // A copy that went its own way for a while. Both now have a list with the same version.
     let copies = [disks[0].after_kill(), disks[1].after_kill()];
-    for (disks, seed) in [(&disks, 50), (&copies.to_vec(), 60)] {
-        let mut disks = disks.clone();
-        disks.push(FakeDisk::new(seed));
-        open(&disks, Options::default())
-            .await
-            .unwrap()
-            .close()
-            .await;
+    for (disks, name) in [(&disks[..], "here"), (&copies, "there")] {
+        let database = open(disks, Options::default()).await.unwrap();
+        let created = database.create_collection(name, Keys::Plain).await;
+        created.unwrap();
+        database.close().await;
     }
     let mixed = [disks[0].clone(), copies[1].clone()];
     assert!(is_invalid(error(open(&mixed, without_missing()).await)));
 }
 
+/// An empty folder is never used, whether all others are there or not. If one is missing, it may be
+/// the one that should have been given.
 #[tokio::test]
-async fn the_newest_list_of_stores_is_right() {
-    let (mut disks, keys) = filled(2).await;
-    let old = disks[1].read(STORE);
-    disks.push(FakeDisk::new(9));
-    open(&disks, Options::default())
-        .await
-        .unwrap()
-        .close()
-        .await;
-    // This folder does not know the new one yet.
-    disks[1].overwrite(STORE, &old);
-    let error = error(open(&disks[..2], Options::default()).await);
-    assert!(matches!(error, Error::Missing(3)), "{error}");
+async fn no_folder_can_be_added() {
+    let (disks, keys) = filled(2).await;
+    let new = FakeDisk::new(9);
+    let mut more = disks.clone();
+    more.push(new.clone());
+    for options in [Options::default(), without_missing()] {
+        let error = error(open(&more, options.clone()).await);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+        assert!(error.to_string().starts_with("a folder is empty"));
+        for (kept, missing) in [(0, 2), (1, 1)] {
+            let some = [disks[kept].clone(), new.clone()];
+            let error = self::error(open(&some, options.clone()).await);
+            assert!(matches!(error, Error::Missing(number) if number == missing));
+        }
+    }
+    assert!(new.list("").unwrap().is_empty());
     let database = open(&disks, Options::default()).await.unwrap();
     check(&database, &keys).await;
     database.close().await;
-    assert_ne!(disks[1].read(STORE), old);
 }
 
-/// The power goes off at every step while a database is made, or gets a new folder. It can
-/// always be opened again with the same folders, and nothing is lost.
+/// One disk was not reached when a collection was created. It gets the newest list, whichever of them
+/// has it.
+#[tokio::test]
+async fn the_newest_list_of_collections_is_right() {
+    for behind in 0..3 {
+        let (disks, _) = filled(3).await;
+        let old = disks[behind].read(STORE);
+        let database = open(&disks, Options::default()).await.unwrap();
+        let created = database.create_collection("new", Keys::Plain).await;
+        created.unwrap();
+        database.close().await;
+        disks[behind].overwrite(STORE, &old);
+        let database = open(&disks, Options::default()).await.unwrap();
+        assert!(database.collection("new").is_some());
+        assert_eq!(database.collections().len(), 3);
+        database.close().await;
+        assert!(disks.iter().all(|disk| file_of(disk) == file_of(&disks[0])));
+        assert_eq!(file_of(&disks[behind]).collections.len(), 3);
+    }
+}
+
+/// Something goes wrong at every step while a database is made. It can always be opened after that. If
+/// it was complete already, it is still the same one.
 #[test]
-fn making_and_adding_can_be_interrupted_anywhere() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build();
-    let runtime = runtime.unwrap();
-    runtime.block_on(async {
-        let (old, keys) = filled(2).await;
-        for has_data in [false, true] {
-            let start = |seed: u64| {
-                let mut disks = Vec::new();
-                if has_data {
-                    disks.extend(old.iter().map(FakeDisk::after_kill));
-                } else {
-                    disks.extend([seed, seed + 1].map(FakeDisk::new));
-                }
-                disks.extend([seed + 2, seed + 3].map(FakeDisk::new));
-                disks
-            };
-            let disks = start(1);
-            open(&disks, Options::default())
-                .await
-                .unwrap()
-                .close()
-                .await;
-            let mut interrupted = 0;
-            for (at, disk) in disks.iter().enumerate() {
-                for step in 1..=disk.steps() + 40 {
-                    let disks = start(step * 10);
-                    disks[at].plan(Fault::PowerCut(step));
-                    let result = open(&disks, Options::default()).await;
-                    let was_interrupted = disks[at].power_is_off();
-                    interrupted += u32::from(was_interrupted);
-                    if let Ok(database) = result {
-                        database.close().await;
-                    }
-                    let mut random = Random(step);
-                    let cut = |disk: &FakeDisk| disk.after_power_cut(random.next());
-                    let disks: Vec<_> = disks.iter().map(cut).collect();
-                    let database = open(&disks, Options::default()).await.unwrap();
-                    assert_eq!(database.stores().len(), 4);
-                    if has_data {
-                        check(&database, &keys).await;
-                    }
-                    database.close().await;
-                    // Every disk has the whole list of collections, the new ones too.
-                    let count = if has_data { 2 } else { 0 };
-                    for (disk, store_no) in disks.iter().zip(1..) {
-                        let (number, file) = StoreFile::read(&disk.read(STORE)).unwrap();
-                        let list = file.members.collections;
-                        assert_eq!((number, list.len()), (store_no, count), "step {step}");
-                    }
-                    if !was_interrupted {
-                        break;
-                    }
-                }
+fn making_can_be_interrupted_anywhere() {
+    let faults = [Fault::PowerCut, Fault::Fail, Fault::Forget, Fault::Broken];
+    let run = |count: u64, bad: u64, fault: fn(u64) -> Fault| {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        let runtime = builder.enable_time().build().unwrap();
+        let mut seen = [0; 2];
+        for step in 1.. {
+            let disks: Vec<_> = (0..count).map(|at| FakeDisk::new(step * 10 + at)).collect();
+            let bad = bad as usize;
+            disks[bad].plan(fault(step));
+            let (was_hit, is_same) = runtime.block_on(make_once(&disks, bad, step));
+            seen[usize::from(is_same)] += 1;
+            if !was_hit {
+                assert!(step > 10, "it has more steps than that");
+                break;
             }
-            assert!(interrupted > 50, "{interrupted}");
         }
+        seen
+    };
+    let seen = thread::scope(|scope| {
+        let disks = (1..=3).flat_map(|count| (0..count).map(move |bad| (count, bad)));
+        let cases = disks.flat_map(|(count, bad)| faults.map(|fault| (count, bad, fault)));
+        let threads: Vec<_> = cases
+            .map(|(count, bad, fault)| scope.spawn(move || run(count, bad, fault)))
+            .collect();
+        let seen = threads.into_iter().map(|thread| thread.join().unwrap());
+        seen.fold([0; 2], |a, b| std::array::from_fn(|at| a[at] + b[at]))
     });
+    println!("made again, finished: {seen:?}");
+    assert!(seen[0] > 50 && seen[1] > 20);
+}
+
+/// Makes a database on these disks, of which one fails at this step, and opens it again after a power
+/// cut. Gives whether there was such a step, and whether it is still the same database.
+async fn make_once(disks: &[FakeDisk], bad: usize, step: u64) -> (bool, bool) {
+    FakeDisk::share_power(disks);
+    let was_made = Quiet::open(disks, false).is_ok();
+    let was_hit = disks[bad].steps() >= step;
+    let files = disks.iter().filter(|disk| store_no(disk).is_some());
+    let files: Vec<_> = files.map(file_of).collect();
+    let mut random = Random(step);
+    let mut disks = pull_the_plug(disks, &mut random);
+    if step % 2 == 0 && !was_made {
+        // It is interrupted again.
+        FakeDisk::share_power(&disks);
+        disks[bad].plan(Fault::PowerCut(step / 2 + 3));
+        let _ = Quiet::open(&disks, false);
+        disks = pull_the_plug(&disks, &mut random);
+    }
+    use_new(&disks).await;
+    let layout = file_of(&disks[0]).layout;
+    let is_same = !files.is_empty() && files.iter().all(|file| file.layout == layout);
+    assert!(is_same || !was_made, "it was made again");
+    (was_hit, is_same)
+}
+
+/// Opens a database that has nothing in it, and uses all of its disks.
+async fn use_new(disks: &[FakeDisk]) {
+    let database = open(disks, Options::default()).await.unwrap();
+    assert_eq!(database.stores().len(), disks.len());
+    assert!(database.collections().is_empty());
+    let plain = plain(&database).await;
+    let keys: Vec<_> = (1..)
+        .take(disks.len())
+        .map(|store_no| key_in(&database, store_no, 0))
+        .collect();
+    for key in &keys {
+        database.commit(set(&plain, key, *b"value")).await.unwrap();
+    }
+    for key in &keys {
+        assert_eq!(value(&plain, key).await.unwrap(), b"value");
+    }
+    database.close().await;
+    assert!(disks.iter().all(|disk| file_of(disk) == file_of(&disks[0])));
 }
 
 /// Making a database was interrupted before any store was complete, but there are commits. They
@@ -232,109 +287,93 @@ async fn commits_without_a_store_file_are_damage() {
     assert!(matches!(error, Error::Damaged { .. }), "{error}");
 }
 
-/// Adding a disk was interrupted, and only that disk knows about it. The database goes on without it
-/// and gets new collections. The list on that disk is never taken for the right one after that.
+/// Every folder is used as much as its limit says. Which one has a key stays the same for ever, also
+/// if the folders are given in another order and with other limits.
 #[tokio::test]
-async fn a_disk_that_was_not_added_cannot_bring_back_an_old_list() {
-    for count in 0..4 {
-        let (disks, keys) = filled(2).await;
-        let (_, mut file) = StoreFile::read(&disks[0].read(STORE)).unwrap();
-        file.members.version += 1;
-        file.members.stores.push((3, [7; 16]));
-        file.members.next_no = 4;
-        let new = FakeDisk::new(9);
-        staticdb_disk::create(&new, 3, Ranges::default()).unwrap();
-        write(&new, 3, &file).unwrap();
-
-        let database = open(&disks, Options::default()).await.unwrap();
-        for number in 0..count {
-            let name = format!("new {number}");
-            let created = database.create_collection(&name, Keys::Plain).await;
-            created.unwrap();
+async fn folders_share_the_data_by_their_limits() {
+    let mut disks = new_disks(4);
+    let mut limits = [1, 2, 5, 8].map(|part| Some(part << 30));
+    let options = Options::default;
+    let database = open_with(&disks, &limits, SMALL_SIZES, options()).await;
+    let database = database.unwrap();
+    let plain = plain(&database).await;
+    let mut stores = Vec::with_capacity(4000);
+    for number in 0..4000 {
+        let key = odd_key(number);
+        let changes = set(&plain, &key, number.to_le_bytes());
+        database.commit(changes).await.unwrap();
+        stores.push(store_of(&database, &key).unwrap());
+    }
+    for (store_no, expected) in [(1, 250), (2, 500), (3, 1250), (4, 2000)] {
+        let count = stores.iter().filter(|store| **store == store_no).count();
+        assert!(count.abs_diff(expected) < 150, "{store_no}: {count}");
+    }
+    database.close().await;
+    for _ in 0..4 {
+        disks.rotate_left(1);
+        limits.rotate_left(2);
+        let database = open_with(&disks, &limits, SMALL_SIZES, options()).await;
+        let database = database.unwrap();
+        let plain = database.collection("plain").unwrap();
+        for (number, store) in stores.iter().enumerate() {
+            let key = odd_key(number);
+            assert_eq!(store_of(&database, &key).unwrap(), *store);
+            assert_eq!(value(&plain, &key).await.unwrap(), number.to_le_bytes());
         }
         database.close().await;
-        let all = |new: &FakeDisk| [&disks[..], std::slice::from_ref(new)].concat();
-        match open(&all(&new), Options::default()).await {
-            Ok(database) => {
-                assert_eq!(count, 0, "a collection is lost");
-                database.close().await;
-                continue;
-            }
-            Err(error) => assert!(count > 0 && matches!(error, Error::Invalid(_)), "{error}"),
-        }
-        // The database still opens without it, and once it is empty, it can be added again.
-        for disks in [disks.clone(), all(&FakeDisk::new(9))] {
-            let database = open(&disks, Options::default()).await.unwrap();
-            assert_eq!(database.collections().len(), 2 + count);
-            let plain = database.collection("plain").unwrap();
-            for key in &keys {
-                assert!(value(&plain, key).await.is_some());
+    }
+}
+
+/// The limits decide for ever, so nothing is made with one that cannot be used.
+#[tokio::test]
+async fn a_limit_that_is_too_small_is_noticed_in_time() {
+    let mut settings = SMALL_SIZES;
+    settings.disk.reserve.smallest_limit = 1000;
+    let disks = new_disks(2);
+    let result = open_with(&disks, &[NO_LIMIT, Some(999)], settings, Options::default());
+    let error = error(result.await);
+    assert!(matches!(error, Error::Invalid(_)), "{error}");
+    assert!(disks.iter().all(|disk| store_no(disk).is_none()));
+    let limits = [Some(1000), Some(1000)];
+    let database = open_with(&disks, &limits, settings, Options::default()).await;
+    database.unwrap().close().await;
+    let error = open_with(&disks, &[NO_LIMIT, Some(999)], settings, Options::default());
+    assert!(matches!(self::error(error.await), Error::Invalid(_)));
+}
+
+/// Whoever has given out the partitions, everything is found again, also by a program that would do
+/// it in another way.
+#[tokio::test]
+async fn any_placement_works() {
+    let all: [&'static dyn Placement; 3] = [&RoundRobin, &Rendezvous, &ByRoom];
+    let limits = [NO_LIMIT; 3];
+    for (at, placement) in all.into_iter().enumerate() {
+        let disks = new_disks(3);
+        let mut settings = SMALL_SIZES;
+        let mut stores = Vec::new();
+        for (round, placement) in [placement, all[(at + 1) % 3]].into_iter().enumerate() {
+            settings.placement = placement;
+            let database = open_with(&disks, &limits, settings, Options::default()).await;
+            let database = database.unwrap();
+            let plain = plain(&database).await;
+            for number in 0..300 {
+                let key = odd_key(number);
+                if round == 0 {
+                    let changes = set(&plain, &key, number.to_le_bytes());
+                    database.commit(changes).await.unwrap();
+                    stores.push(store_of(&database, &key).unwrap());
+                }
+                assert_eq!(value(&plain, &key).await.unwrap(), number.to_le_bytes());
+                assert_eq!(store_of(&database, &key).unwrap(), stores[number]);
             }
             database.close().await;
         }
+        let count = |store_no: u32| stores.iter().filter(|store| **store == store_no).count();
+        assert!(
+            (1..=3).all(|store_no| count(store_no) > 70),
+            "{placement:?}"
+        );
     }
-}
-
-/// The disks of a database whose stores have these keys, whatever they are.
-fn disks_with(stores: &[Ranges]) -> Vec<FakeDisk> {
-    let disks = new_disks(stores.len() as u64);
-    let file = StoreFile {
-        database_id: [1; 16],
-        hash_secret: [2; 16],
-        members: Members {
-            version: 1,
-            next_no: 9,
-            stores: (1..).take(disks.len()).map(|no| (no, [3; 16])).collect(),
-            next_collection: CollectionNo(1),
-            collections: Vec::new(),
-        },
-        partitioner: "hash".to_owned(),
-    };
-    for ((disk, own), store_no) in disks.iter().zip(stores).zip(1..) {
-        staticdb_disk::create(disk, store_no, own.clone()).unwrap();
-        write(disk, store_no, &file).unwrap();
-    }
-    disks
-}
-
-/// Otherwise two disks could answer for the same key, or none.
-#[tokio::test]
-async fn every_partition_has_to_be_on_one_disk_as_a_whole() {
-    let range = |first: u64, last: u64| -> Ranges {
-        let (first, last) = (KeyHash(first), KeyHash(last));
-        [HashRange { first, last }].into_iter().collect()
-    };
-    let end = Partition(7000).range().last.0;
-    let good = disks_with(&[range(0, end), range(end + 1, u64::MAX)]);
-    let database = open(&good, Options::default()).await.unwrap();
-    let plain = plain(&database).await;
-    database
-        .commit(set(&plain, "key", *b"value"))
-        .await
-        .unwrap();
-    database.close().await;
-
-    let next = Partition(7001).range().last.0;
-    for bad in [
-        // The middle one is nowhere, on both, or in two parts.
-        [range(0, end), range(next + 1, u64::MAX)],
-        [range(0, next), range(end + 1, u64::MAX)],
-        [range(0, end + 5), range(end + 6, u64::MAX)],
-        // Something is missing at the start or at the end.
-        [range(1, end), range(end + 1, u64::MAX)],
-        [range(next + 1, u64::MAX), range(end + 1, next)],
-        [range(0, end), Ranges::default()],
-        [HashRange::ALL, HashRange::ALL].map(|all| [all].into_iter().collect()),
-    ] {
-        let disks = disks_with(&bad);
-        let error = error(open(&disks, Options::default()).await);
-        assert!(matches!(error, Error::Damaged { .. }), "{error}");
-    }
-    // While a disk is missing, two others can still have the same.
-    let same = [range(0, end), range(0, end), range(end + 1, u64::MAX)];
-    let disks = disks_with(&same);
-    let error = error(open(&disks[..2], without_missing()).await);
-    assert!(matches!(error, Error::Damaged { .. }), "{error}");
 }
 
 /// A newer version can find keys in another way. Nobody else may guess where they are.
@@ -343,13 +382,13 @@ async fn an_unknown_partitioner_is_refused() {
     let (disks, _) = filled(2).await;
     let rename = |disk: &FakeDisk, name: &str| {
         let (store_no, mut file) = StoreFile::read(&disk.read(STORE)).unwrap();
-        assert_eq!(file.partitioner, "hash");
-        file.partitioner = name.to_owned();
+        assert_eq!(file.layout.partitioner, "hash");
+        file.layout.partitioner = name.to_owned();
         disk.overwrite(STORE, &file.encode(store_no));
     };
     let all: Vec<_> = disks.iter().map(FakeDisk::after_kill).collect();
     all.iter().for_each(|disk| rename(disk, "ranges of text"));
-    // Not even a new folder is added.
+    // An empty folder makes no difference.
     for disks in [all.clone(), [&all[..], &new_disks(1)].concat()] {
         let steps = disks.iter().map(FakeDisk::steps).sum::<u64>();
         let error = error(open(&disks, Options::default()).await);

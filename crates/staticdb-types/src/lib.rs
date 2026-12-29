@@ -1,5 +1,4 @@
-//! What all parts of StaticDB talk about: keys and their hashes, ranges of keys and which store
-//! has them, objects, and errors.
+//! What all parts of StaticDB talk about: keys and their hashes, objects, and errors.
 //!
 //! Nothing here touches a file. Only `staticdb` is meant for programs. This crate can change at
 //! any time.
@@ -13,8 +12,7 @@ mod bytes;
 mod error;
 mod hash;
 mod object;
-mod ranges;
-mod territory;
+mod partition;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -24,5 +22,4 @@ pub use hash::{
     Bound, HashedKey, KeyHash, KeyHasher, KeyId, key_with_field, read_bound, split_key, write_bound,
 };
 pub use object::{ClearingNo, CommitNo, DataType, Key, Label, MAX_KEY, Object, Version, check_key};
-pub use ranges::{HashRange, Partition, Ranges, read_range, write_range};
-pub use territory::{Leaving, MoveNo, Moving, Territory};
+pub use partition::Partition;

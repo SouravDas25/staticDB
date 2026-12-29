@@ -1,16 +1,15 @@
-//! Opens all stores of a database, and lets them settle what a crash left open.
+//! Opens all stores of a database.
 
 use std::io;
 use std::sync::Arc;
 use std::thread;
 
-use crate::members::{self, List, Member, Place};
-use crate::partitions::Partitioner;
+use crate::members::{self, List, Place};
+use crate::partitions::Table;
 use crate::placement::Placement;
-use crate::problems::{in_store, name, wrong};
+use crate::problems::{in_store, name};
 use staticdb_disk::{OpenStore, Opening, Recovery, Settings};
 use staticdb_files::Disk;
-use staticdb_joint::{Lost, settle};
 use staticdb_types::Error;
 
 /// Does this for all of them at the same time, each on a thread of its own.
@@ -52,10 +51,8 @@ pub(crate) struct Opened {
     /// In the order of their numbers.
     pub stores: Vec<(OpenStore, Recovery)>,
     pub missing: Vec<u32>,
-    /// The number of this opening.
-    pub opening: u64,
     pub list: List,
-    pub partitioner: Box<dyn Partitioner>,
+    pub table: Table,
 }
 
 /// Opens all stores, or makes a new database. `placement` gives out the partitions of a new one.
@@ -71,47 +68,21 @@ pub(crate) fn open_stores(
         let place = Place::open((source.open)()?, source.limit);
         places.push(place.map_err(|error| name(error, &source.name))?);
     }
-    let found = members::find(places, placement, without_missing)?;
-
+    let smallest_limit = settings.reserve.smallest_limit;
+    let found = members::find(places, placement, smallest_limit, without_missing)?;
     let secret = found.hash_secret;
-    let openings = for_each(found.stores, |member| {
-        let Member {
-            disk,
-            lock,
-            limit,
-            store_no,
-        } = member;
+    let stores = for_each(found.stores, |(store_no, place)| {
+        let Place {
+            disk, lock, limit, ..
+        } = place;
         let opening = Opening::read(disk, lock, store_no, secret, settings, limit);
-        opening.map_err(|error| in_store(error, store_no))
+        let opened = opening.and_then(Opening::finish);
+        opened.map_err(|error| in_store(error, store_no))
     })?;
-    let standings: Vec<_> = openings.iter().map(Opening::standing).collect();
-    let outcomes = settle(&standings).map_err(|Lost(store_no)| {
-        in_store(
-            wrong("a commit is missing that another store has"),
-            store_no,
-        )
-    })?;
-    // Every store writes down how it ended before anything else happens.
-    let mut stores = for_each(openings, |opening| {
-        let store_no = opening.store_no();
-        let result = opening.finish(&outcomes);
-        result.map_err(|error| in_store(error, store_no))
-    })?;
-
-    let is_complete = found.missing.is_empty();
-    let last = stores.iter().map(|(store, _)| store.last_opening()).max();
-    let opening = last.expect("there is at least one store") + 1;
-    if found.list.stores().count() > 1 {
-        for (store, _) in &mut stores {
-            store.start_opening(opening, is_complete.then_some(opening))?;
-        }
-    }
-    stores.iter().for_each(|(store, _)| store.start());
     Ok(Opened {
         stores,
         missing: found.missing,
-        opening,
         list: found.list,
-        partitioner: found.partitioner,
+        table: found.table,
     })
 }

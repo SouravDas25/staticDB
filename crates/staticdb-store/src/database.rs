@@ -4,7 +4,7 @@
 //! the [`Router`].
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 use std::io;
 use std::path::Path;
@@ -18,7 +18,6 @@ use tokio::sync::oneshot;
 use crate::changes::Changes;
 use crate::collection::Collection;
 use crate::collections::Keys;
-use crate::mover::Mover;
 use crate::opening::{Source, open_stores};
 use crate::router::Router;
 use staticdb_disk::{BufferPool, Recovery, Status};
@@ -51,8 +50,6 @@ use staticdb_types::Error;
 /// # }
 /// ```
 pub struct Database {
-    /// It uses the router, so it has to stop first.
-    mover: Option<Mover>,
     router: Arc<Router>,
 }
 
@@ -69,10 +66,10 @@ impl Database {
     }
 
     /// Opens the database that is spread over these folders, and makes a new one if there is
-    /// none. Their order does not matter. Each SSD should have one of them.
+    /// none. Their order does not matter. Each volume should have one of them.
     ///
-    /// A folder that has no part of the database yet is added to it, and data moves there by
-    /// itself.
+    /// Which folder has what is decided when the database is made, and never changes. So it always
+    /// needs the same folders, and no other one can be added later.
     ///
     /// # Errors
     ///
@@ -80,8 +77,9 @@ impl Database {
     /// * [`Error::Missing`]: a folder of the database was not given. See
     ///   [`Options::without_missing`].
     /// * [`Error::Damaged`]: a file does not contain what was written to it.
-    /// * [`Error::Invalid`]: the folders do not belong together, a limit is below 4 GiB, or the
-    ///   database is from a newer version that divides its keys in another way.
+    /// * [`Error::Invalid`]: the folders do not belong together, one of them is empty and the others
+    ///   are not, a limit is below 4 GiB, or the database is from a newer version that divides its
+    ///   keys in another way.
     /// * [`Error::Io`]: a folder cannot be used.
     pub async fn open_with(
         folders: impl IntoIterator<Item = Folder>,
@@ -98,7 +96,7 @@ impl Database {
 
     /// Opens a database on other disks, with other sizes.
     #[cfg(test)]
-    pub(crate) async fn open_disks(
+    async fn open_disks(
         disks: Vec<(crate::opening::OpenDisk, Option<u64>)>,
         settings: Settings,
         options: Options,
@@ -113,14 +111,9 @@ impl Database {
     }
 
     #[cfg(test)]
-    pub(crate) fn shared(&self, store_no: u32) -> Arc<staticdb_disk::testing::Shared> {
+    fn shared(&self, store_no: u32) -> Arc<staticdb_disk::testing::Shared> {
         let store = self.router.numbered(store_no).unwrap();
         Arc::clone(staticdb_disk::testing::shared(store))
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn router(&self) -> &Arc<Router> {
-        &self.router
     }
 
     async fn start(
@@ -140,14 +133,10 @@ impl Database {
                 let opened = open_stores(sources, disk, placement, options.without_missing)?;
                 let (memory, size) = (options.stream_memory, options.stream_buffer);
                 let buffers = BufferPool::new(memory, size, disk.most_small);
-                let router = Arc::new(Router::start(opened, options.largest_value, buffers)?);
-                // Without all stores, nothing can move, and with only one, there is nowhere to
-                // move to.
-                let can_move = router.missing().is_empty() && router.stores().len() > 1;
-                let start = || Mover::start(Arc::clone(&router), settings.moving, placement);
-                let mover = can_move.then(start);
-                let mover = mover.transpose()?;
-                Ok(Self { mover, router })
+                let router = Router::start(opened, options.largest_value, buffers)?;
+                Ok(Self {
+                    router: Arc::new(router),
+                })
             };
             let database = open();
             // If nobody waits for this any more, everything is closed again.
@@ -245,7 +234,7 @@ impl Database {
     }
 
     /// Changes how many bytes the store with this number may take. It can also be less than it
-    /// takes now. Then the store is full until enough is deleted or moved to others.
+    /// takes now. Then the store is full until enough is deleted. Nothing moves to other stores.
     ///
     /// # Errors
     ///
@@ -262,41 +251,6 @@ impl Database {
             .iter()
             .map(|store| store.status())
             .collect()
-    }
-
-    /// Moves everything out of the store with this number, and takes it off the list. Once this
-    /// returns `Ok`, the database can be opened without its folder, and has to be. The folder
-    /// can be deleted after the database is closed.
-    ///
-    /// Everything else goes on meanwhile. If the caller stops waiting, or the database is
-    /// closed, what has moved stays where it is. Data may then move back by itself.
-    ///
-    /// If it fails at the very end, the store is empty but some folders may still list it. Nothing
-    /// moves back then. Calling this again finishes it. If the database is closed before that, it can
-    /// be that it only opens without the folder.
-    ///
-    /// # Errors
-    ///
-    /// * [`Error::StoreFull`]: the others do not have enough room.
-    /// * [`Error::Invalid`]: there is no such store, or it is the last one.
-    /// * [`Error::Missing`]: this is not possible while a store is missing.
-    /// * [`Error::Damaged`], [`Error::Unavailable`] or [`Error::Io`]: something could not be
-    ///   read or written.
-    pub async fn drain(&self, store: u32) -> Result<(), Error> {
-        self.router.numbered(store)?;
-        if let Some(missing) = self.router.missing().first() {
-            return Err(Error::Missing(*missing));
-        }
-        let list = self.router.list().await;
-        if list.is_removed(store) {
-            return Ok(());
-        }
-        let is_last = list.is_last(store);
-        drop(list);
-        let (Some(mover), false) = (&self.mover, is_last) else {
-            return Err(Error::Invalid("the last store cannot be removed"));
-        };
-        mover.signal().drain(store).await.map_err(|_| no_answer())?
     }
 
     /// The numbers of the stores that belong to the database, but were missing when it was
@@ -325,23 +279,9 @@ impl Database {
     /// Dropping the database does the same in the background, but then reads and uploads that have
     /// begun keep the folders locked until they end. No confirmed commit is lost either way, but
     /// only after `close` is it certain that the folders can be opened again.
-    pub async fn close(mut self) {
-        if let Some(mover) = self.mover.take() {
-            // It finishes the step that it is at.
-            let (ended, result) = oneshot::channel();
-            let end = move || {
-                mover.end();
-                let _ = ended.send(());
-            };
-            let thread = thread::Builder::new().name("staticdb-close".to_owned());
-            if thread.spawn(end).is_ok() {
-                let _ = result.await;
-            }
-        }
-        // If a collection is just being created, that is finished first.
-        let list = self.router.list().await;
+    pub async fn close(self) {
+        self.router.finish_creating().await;
         self.router.end();
-        drop(list);
         let stores = self.router.stores().iter();
         let closed: Vec<_> = stores.filter_map(|store| store.close()).collect();
         drop(self);

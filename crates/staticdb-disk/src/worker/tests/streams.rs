@@ -550,6 +550,38 @@ async fn a_store_can_be_closed_while_streams_are_open() {
     store.close().await;
 }
 
+/// A value was uploaded to one store, and its key belongs to another one. It is copied there.
+#[tokio::test]
+async fn a_value_can_be_uploaded_to_another_store() {
+    let disks = [1, 2].map(FakeDisk::new);
+    let stores = disks.each_ref().map(|disk| {
+        let (store, recovery) = open(disk, SMALL);
+        Arc::new(super::super::Store::start(store, recovery).unwrap())
+    });
+    let buffers = BufferPool::new(1 << 20, PART, PART);
+    let bytes = Random(1).bytes(5 * PART + 7);
+    let value = stores[0].upload(&bytes[..], None, 1 << 30, &buffers);
+    let mut changes = uploaded("key", value.await.unwrap());
+    let [first, second] = &stores;
+    second
+        .prepare(&mut changes, &stores, &buffers)
+        .await
+        .unwrap();
+    let place = second.place().await.unwrap();
+    second.send(changes, place).await.unwrap().unwrap();
+    assert!(second.get(b"key").await.unwrap().unwrap().bytes[..] == bytes);
+    assert!(first.get(b"key").await.unwrap().is_none());
+    for store in stores {
+        assert_eq!(store.shared().unknown_slots(), 0);
+        let closed = store.close().unwrap();
+        drop(store);
+        let _ = closed.await;
+    }
+    let store = start(&disks[1].after_power_cut(1), SMALL).await.unwrap();
+    assert!(store.get("key").await.unwrap().unwrap().bytes[..] == bytes);
+    store.close().await;
+}
+
 /// Somebody still has the store, and an upload waits for a client that sends nothing. The folder is
 /// unlocked all the same, and nothing is written after that.
 #[tokio::test]
@@ -567,8 +599,8 @@ async fn closing_waits_for_nobody() {
     };
     client.write_all(&bytes[..2 * PART]).await.unwrap();
     // A commit that is in the queue is still saved.
-    let (reply, result) = oneshot::channel();
-    store.send(set("key", vec![7; 100]), Ticket::Own(reply), None);
+    let place = store.place().await.unwrap();
+    let result = store.send(set("key", vec![7; 100]), place);
     let closed = store.close().expect("nobody has closed it before");
     let limit = Duration::from_secs(10);
     tokio::time::timeout(limit, closed).await.unwrap().unwrap();

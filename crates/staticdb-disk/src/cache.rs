@@ -199,21 +199,6 @@ impl Changing<'_> {
             }
         }
     }
-
-    /// Removes all keys for which this is not true. Only one part is locked at a time.
-    pub fn retain(&self, is_wanted: impl Fn(&[u8]) -> bool) {
-        for part in &self.0.parts {
-            let mut part = lock(part);
-            let mut at = 0;
-            while let Some(entry) = part.entries.get(at) {
-                if is_wanted(&entry.key) {
-                    at += 1;
-                } else {
-                    part.remove(at);
-                }
-            }
-        }
-    }
 }
 
 impl Part {

@@ -1,8 +1,8 @@
 //! The store of StaticDB: spreads a database over one or more folders, usually one on each SSD.
 //!
-//! It has the list of collections, turns the address of an object into a key, decides which folder
-//! gets what, and moves data between them. Everything about a single one is in `staticdb-disk`, which
-//! only knows keys and bytes.
+//! It has the list of collections, turns the address of an object into a key, and knows which folder
+//! has what. That is decided when a database is made, and never changes. Everything about a single
+//! folder is in `staticdb-disk`, which only knows keys and bytes.
 //!
 //! Only `staticdb` is meant for programs. This crate can change at any time.
 
@@ -18,7 +18,6 @@ mod collection;
 mod collections;
 mod database;
 mod members;
-mod mover;
 mod opening;
 mod options;
 mod partitions;

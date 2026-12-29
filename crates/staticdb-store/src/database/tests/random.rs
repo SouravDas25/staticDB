@@ -1,12 +1,13 @@
 //! A whole database against a simple model: collections are created, commits change several objects
-//! in several of them, partitions move, disks are added, emptied and left out, and every life ends in
-//! a crash. In most of them, a disk fails before that.
+//! in several of them, disks are left out or nearly full, and every life ends in a crash. In most of
+//! them, a disk fails before that.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::collections::{Quiet, Story};
 use super::*;
-use staticdb_disk::testing::{check_slots, objects};
+use crate::address::read_back;
+use staticdb_disk::testing::{Reserve, check_slots, objects};
 use staticdb_types::Key;
 use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
 
@@ -18,37 +19,59 @@ type Model = BTreeMap<Key, Vec<u8>>;
 /// The same for one commit. `None` means that the object was deleted.
 type Changed = BTreeMap<Key, Option<Vec<u8>>>;
 
+/// Compared to a step of merging, the disks keep about as much free as in a real database. Without
+/// that, not even deletes could be saved any more once they are full.
+const WITH_RESERVE: Settings = Settings {
+    disk: staticdb_disk::Settings {
+        reserve: Reserve {
+            logs: 700 << 10,
+            merging: 3 << 20,
+            smallest_limit: 0,
+        },
+        ..SMALL
+    },
+    placement: &ByRoom,
+};
+/// What is left of this for data is as much as 10 to 20 large values take.
+const NEARLY_FULL: u64 = 4_800_000;
+
+/// How often something has happened.
 #[derive(Debug, Clone, Copy, Default)]
-struct Seen {
-    saved: usize,
-    refused: usize,
+pub(super) struct Seen {
+    pub(super) saved: usize,
+    pub(super) refused: usize,
     unknown: usize,
     unknown_but_there: usize,
     created: usize,
-    moved: usize,
-    added: usize,
-    emptied: usize,
     left_out: usize,
+    /// Large values that were saved, and how many of them were copied to another disk before.
+    pub(super) large: usize,
+    copied: usize,
+    /// Commits that were refused because a disk was full, and lives in which that has happened.
+    full: usize,
+    full_lives: usize,
 }
 
 impl Seen {
-    const fn all(self) -> [usize; 9] {
+    const fn all(self) -> [usize; 10] {
         [
             self.saved,
             self.refused,
             self.unknown,
             self.unknown_but_there,
             self.created,
-            self.moved,
-            self.added,
-            self.emptied,
             self.left_out,
+            self.large,
+            self.copied,
+            self.full,
+            self.full_lives,
         ]
     }
 }
 
-struct World {
-    disks: Vec<FakeDisk>,
+pub(super) struct World {
+    pub(super) disks: Vec<FakeDisk>,
+    limits: Vec<Option<u64>>,
     seed: u64,
     random: Random,
     collections: Story,
@@ -58,11 +81,11 @@ struct World {
     maybe: Vec<Changed>,
     /// Goes into every value, so that no two are the same.
     count: u64,
-    seen: Seen,
+    pub(super) seen: Seen,
 }
 
 /// The number of the store on this disk, if there is one.
-fn store_no(disk: &FakeDisk) -> Option<u32> {
+pub(super) fn store_no(disk: &FakeDisk) -> Option<u32> {
     let names = disk.list("").unwrap();
     names.iter().any(|name| name == "STORE").then(|| {
         let bytes = disk.read("STORE");
@@ -72,7 +95,7 @@ fn store_no(disk: &FakeDisk) -> Option<u32> {
 
 /// The power goes off for all disks. One may lose it a moment before the others, but none of them
 /// goes on after the first one was looked at.
-pub(crate) fn pull_the_plug(disks: &[FakeDisk], random: &mut Random) -> Vec<FakeDisk> {
+pub(super) fn pull_the_plug(disks: &[FakeDisk], random: &mut Random) -> Vec<FakeDisk> {
     for disk in disks {
         if !disk.power_is_off() {
             disk.plan(Fault::PowerCut(1));
@@ -82,7 +105,7 @@ pub(crate) fn pull_the_plug(disks: &[FakeDisk], random: &mut Random) -> Vec<Fake
     disks.iter().map(cut).collect()
 }
 
-fn partition_key(number: usize) -> Key {
+pub(super) fn partition_key(number: usize) -> Key {
     match number {
         0..12 => format!("user{number}").into_bytes(),
         12 => ODD_GROUP.into(),
@@ -90,15 +113,20 @@ fn partition_key(number: usize) -> Key {
     }
 }
 
-const GROUPS: usize = 24;
+pub(super) const GROUPS: usize = 24;
 const NAMES: usize = 6;
 
 impl World {
-    fn new(seed: u64) -> Self {
+    /// In every second one, the disks are nearly full.
+    pub(super) fn new(seed: u64, count: usize) -> Self {
         let mut random = Random(seed);
-        let count = 1 + random.below(3) as u64;
+        let limit = |_| match seed % 2 {
+            0 => NO_LIMIT,
+            _ => Some(NEARLY_FULL + random.below(1 << 20) as u64),
+        };
         Self {
-            disks: (0..count)
+            limits: (0..count).map(limit).collect(),
+            disks: (0..count as u64)
                 .map(|at| FakeDisk::new(seed * 100 + at))
                 .collect(),
             seed,
@@ -111,11 +139,31 @@ impl World {
         }
     }
 
+    /// The same on copies of the disks, which nobody may have open.
+    pub(super) fn copy(&self) -> Self {
+        Self {
+            disks: self.disks.iter().map(FakeDisk::after_kill).collect(),
+            limits: self.limits.clone(),
+            random: self.random.clone(),
+            collections: self.collections.clone(),
+            sure: self.sure.clone(),
+            maybe: self.maybe.clone(),
+            seen: Seen::default(),
+            ..*self
+        }
+    }
+
+    pub(super) async fn open(&self) -> Database {
+        let options = some_cache(self.seed);
+        let database = open_with(&self.disks, &self.limits, WITH_RESERVE, options).await;
+        database.unwrap()
+    }
+
     fn name(&mut self) -> String {
         format!("collection {}", self.random.below(NAMES))
     }
 
-    async fn create(&mut self, database: &Database) {
+    pub(super) async fn create(&mut self, database: &Database) {
         let name = self.name();
         let keys = [Keys::Plain, Keys::WithPartition, Keys::WithPartition][self.random.below(3)];
         let result = self.collections.create_in(database, &name, keys).await;
@@ -123,40 +171,49 @@ impl World {
     }
 
     /// One commit with one partition key, in all of the collections that there are.
-    async fn commit(&mut self, database: &Database) {
+    pub(super) async fn commit(&mut self, database: &Database) {
+        let group = self.random.below(GROUPS);
+        self.commit_to(database, group).await;
+    }
+
+    /// The same with the partition key that has this number.
+    pub(super) async fn commit_to(&mut self, database: &Database, group: usize) {
         let all = database.collections();
         if all.is_empty() {
             return;
         }
-        let first = partition_key(self.random.below(GROUPS));
+        let first = partition_key(group);
         let mut changes = Changes::new();
         let mut changed = Changed::new();
+        let mut copied = BTreeSet::new();
         for _ in 0..=self.random.below(6) {
             let collection = &all[self.random.below(all.len())];
             let second = odd_key(self.random.below(5));
-            let address: Address<'_> = match collection.keys() {
-                Keys::Plain => (&first).into(),
-                Keys::WithPartition => (&first, &second).into(),
-            };
+            let address = address_in(collection, &first, &second);
             let key = address.key_in(collection.entry()).unwrap();
+            copied.remove(&key);
             if self.random.chance(25) {
                 changes.delete(collection, address).unwrap();
                 changed.insert(key, None);
                 continue;
             }
             self.count += 1;
-            let most = [40, 700, 3000, 2 * BIG][self.random.below(4)];
+            let most = [40, 700, 3000, 3 * BIG][self.random.below(4)];
             let size = self.random.below(most);
             let mut value = format!("{} {}", self.count, collection.name()).into_bytes();
             value.resize(value.len().max(size), self.count as u8);
-            let result = if self.random.chance(20) {
-                // It can be on another disk by the time of the commit.
-                match collection.upload(address, &value[..], None).await {
-                    Ok(upload) => {
-                        changes.set_uploaded(collection, address, upload, DataType::Block)
-                    }
-                    Err(_) => continue,
+            let result = if self.random.chance(25) {
+                // It can be uploaded for another address first, which may be on another disk.
+                let other = partition_key(self.random.below(GROUPS));
+                let for_other = address_in(collection, &other, &second);
+                let Ok(upload) = collection.upload(for_other, &value[..], None).await else {
+                    continue;
+                };
+                let [here, there] = [&first, &other].map(|key| store_of(database, key).ok());
+                if here != there && value.len() >= SMALL.most_small {
+                    copied.insert(key.clone());
                 }
+                changes.set_uploaded(collection, address, upload, DataType::Block)
             } else {
                 changes.set(collection, address, value.clone(), DataType::Block)
             };
@@ -166,30 +223,41 @@ impl World {
         if changed.is_empty() {
             return;
         }
+        let needs_room = changed.values().any(Option::is_some);
         match database.commit(changes).await {
             Ok(()) => {
                 self.seen.saved += 1;
+                self.seen.copied += copied.len();
+                let values = changed.values().flatten();
+                let large = values.filter(|value| value.len() >= SMALL.most_small);
+                self.seen.large += large.count();
                 apply(&mut self.sure, changed);
             }
             Err(Error::ResultUnknown(_)) => {
                 self.seen.unknown += 1;
                 self.maybe.push(changed);
             }
-            // Nothing has changed.
-            Err(Error::NotSaved(_) | Error::Unavailable | Error::Io(_)) => self.seen.refused += 1,
+            // Nothing has changed. Deleting always works.
+            Err(Error::StoreFull(_)) if needs_room => self.seen.full += 1,
+            Err(Error::NotSaved(_) | Error::Io(_)) => self.seen.refused += 1,
+            Err(Error::Unavailable) => {
+                self.seen.refused += 1;
+                // Its disk is missing or has failed before.
+                let store = store_of(database, &first).ok();
+                let mut stores = database.stores().into_iter();
+                let store = store.and_then(|number| stores.find(|store| store.store == number));
+                assert!(store.is_none_or(|store| store.is_stopped));
+            }
             Err(error) => panic!("{error}"),
         }
     }
 
     /// Reads one object. A commit that is not certain cannot be seen.
-    async fn read(&mut self, database: &Database, can_be_missing: bool) {
+    pub(super) async fn read(&mut self, database: &Database, can_be_missing: bool) {
         let first = partition_key(self.random.below(GROUPS));
         let second = odd_key(self.random.below(5));
         for collection in database.collections() {
-            let address: Address<'_> = match collection.keys() {
-                Keys::Plain => (&first).into(),
-                Keys::WithPartition => (&first, &second).into(),
-            };
+            let address = address_in(&collection, &first, &second);
             let key = address.key_in(collection.entry()).unwrap();
             let found = match collection.get(address).await {
                 Ok(found) => found.map(|object| object.bytes.to_vec()),
@@ -209,43 +277,21 @@ impl World {
         }
     }
 
-    /// Empties a disk. If that works, the database goes on without it.
-    async fn empty_one(&mut self, database: &Database) {
-        if database.stores().len() < 2 {
-            return;
-        }
-        let at = self.random.below(self.disks.len());
-        let Some(number) = store_no(&self.disks[at]) else {
-            return;
-        };
-        let limit = Duration::from_millis(3000);
-        // The caller can stop waiting at any time. Then a part of the data has moved.
-        if let Ok(Ok(())) = tokio::time::timeout(limit, database.drain(number)).await {
-            self.seen.emptied += 1;
-        }
-    }
-
     /// Opens the database without threads and compares everything that is on the disks with the
-    /// model. Disks that no longer belong to it are gone after that.
-    fn inspect(&mut self) {
-        let newest = self.disks.iter().filter_map(|disk| {
-            let bytes = store_no(disk).map(|_| disk.read("STORE"))?;
-            Some(crate::members::StoreFile::read(&bytes).unwrap().1)
-        });
-        let newest = newest.max_by_key(|file| file.members.version);
-        if let Some(file) = newest.filter(|file| file.members.version > 0) {
-            let numbers: BTreeSet<_> = file.members.stores.iter().map(|store| store.0).collect();
-            self.disks
-                .retain(|disk| store_no(disk).is_none_or(|number| numbers.contains(&number)));
-        }
+    /// model.
+    pub(super) fn inspect(&mut self) {
         let quiet = Quiet::open(&self.disks, false).unwrap();
         self.collections.after_opening(&quiet.collections());
+        let numbers: BTreeSet<_> = quiet.collections().iter().map(|one| one.number).collect();
         let mut found = Model::new();
-        for (store, _) in &quiet.stores {
+        for (at, (store, _)) in quiet.stores.iter().enumerate() {
             check_slots(store);
             for (key, object) in objects(store) {
-                let before = found.insert(key, object.bytes.to_vec());
-                assert!(before.is_none(), "an object is on two disks");
+                let (number, address) = read_back(&key).expect("only addresses are saved");
+                assert!(numbers.contains(&number), "a collection is not in the list");
+                let expected = quiet.table.find(address.partition_key()).unwrap();
+                assert_eq!(at, expected, "an object is on the wrong disk");
+                found.insert(key, object.bytes.to_vec());
             }
         }
         for changed in std::mem::take(&mut self.maybe) {
@@ -255,11 +301,6 @@ impl World {
                 self.seen.unknown_but_there += 1;
                 apply(&mut self.sure, changed);
             }
-        }
-        let numbers: BTreeSet<_> = quiet.collections().iter().map(|one| one.number).collect();
-        for key in found.keys() {
-            let (number, _) = crate::address::read_back(key).expect("only addresses are saved");
-            assert!(numbers.contains(&number), "a collection is not in the list");
         }
         let keys: BTreeSet<_> = found.keys().chain(self.sure.keys()).collect();
         for key in keys {
@@ -278,36 +319,34 @@ impl World {
         }
     }
 
-    /// Opens the database without one of its disks. What can be read is right.
+    /// Opens the database without one of its disks. What can be read is right, and it can be changed.
     async fn leave_one_out(&mut self) {
-        let mut some = self.disks.clone();
-        some.remove(self.random.below(some.len()));
+        let (mut some, mut limits) = (self.disks.clone(), self.limits.clone());
+        let left_out = self.random.below(some.len());
+        some.remove(left_out);
+        limits.remove(left_out);
         let options = Options {
             without_missing: true,
             ..some_cache(self.seed)
         };
-        let Ok(database) = open(&some, options).await else {
-            // The other one had never become a part of it, or the emptied one is still there.
-            return;
-        };
+        let database = open_with(&some, &limits, WITH_RESERVE, options).await;
+        let database = database.unwrap();
         self.seen.left_out += 1;
+        assert_eq!(database.missing().len(), 1);
         for _ in 0..10 {
             self.read(&database, true).await;
+            // What is not certain can be there or not, so nothing is changed on top of it.
+            if self.maybe.is_empty() {
+                self.commit(&database).await;
+            }
         }
-        if !database.missing().is_empty() {
-            let result = database.create_collection("too early", Keys::Plain).await;
-            assert!(matches!(result, Err(Error::Missing(_))));
-        }
+        let result = database.create_collection("too early", Keys::Plain).await;
+        assert!(matches!(result, Err(Error::Missing(_))));
         database.close().await;
     }
 
     async fn live(&mut self) {
-        if self.disks.len() < 4 && self.random.chance(40) {
-            let new = FakeDisk::new(self.random.next());
-            self.disks.push(new);
-            self.seen.added += 1;
-        }
-        let database = open(&self.disks, some_cache(self.seed)).await.unwrap();
+        let database = self.open().await;
         self.collections
             .after_opening(&database.router.collections().all());
         if self.random.chance(80) {
@@ -316,22 +355,17 @@ impl World {
             let fault = faults[self.random.below(4)](step);
             self.disks[self.random.below(self.disks.len())].plan(fault);
         }
-        let shares = |database: &Database| -> Vec<f64> {
-            let stores = database.stores();
-            stores.iter().map(|store| store.share).collect()
-        };
-        let before = shares(&database);
+        let before = self.seen.full;
         for _ in 0..self.random.below(90) {
             match self.random.below(100) {
                 0..8 => self.create(&database).await,
                 8..70 => self.commit(&database).await,
                 70..94 => self.read(&database, false).await,
                 94..97 => tokio::time::sleep(Duration::from_millis(3)).await,
-                97..99 => drop(database.compact().await),
-                _ => self.empty_one(&database).await,
+                _ => drop(database.compact().await),
             }
         }
-        self.seen.moved += usize::from(shares(&database) != before);
+        self.seen.full_lives += usize::from(self.seen.full > before);
         // The program ends in the middle of everything that goes on in the background.
         self.disks = match self.random.chance(70) {
             true => {
@@ -347,6 +381,13 @@ impl World {
     }
 }
 
+fn address_in<'a>(collection: &Collection, first: &'a Key, second: &'a Key) -> Address<'a> {
+    match collection.keys() {
+        Keys::Plain => first.into(),
+        Keys::WithPartition => (first, second).into(),
+    }
+}
+
 fn apply(model: &mut Model, changed: Changed) {
     for (key, value) in changed {
         match value {
@@ -359,7 +400,7 @@ fn apply(model: &mut Model, changed: Changed) {
 fn run(seed: u64) -> Seen {
     let mut builder = tokio::runtime::Builder::new_current_thread();
     let runtime = builder.enable_time().build().unwrap();
-    let mut world = World::new(seed);
+    let mut world = World::new(seed, 1 + seed as usize / 2 % 3);
     for _ in 0..6 {
         runtime.block_on(world.live());
         if world.disks.len() > 1 && world.random.chance(30) {
@@ -384,7 +425,7 @@ fn a_database_is_the_same_as_a_simple_model() {
     };
     let start = |thread: u64| {
         let seeds = seeds.clone().filter(|seed| seed % THREADS == thread);
-        seeds.fold([0; 9], |sum, seed| {
+        seeds.fold([0; 10], |sum, seed| {
             let seen = std::panic::catch_unwind(|| run(seed));
             let seen = seen.unwrap_or_else(|_| panic!("seed {seed} failed, see above"));
             std::array::from_fn(|at| sum[at] + seen.all()[at])
@@ -395,11 +436,14 @@ fn a_database_is_the_same_as_a_simple_model() {
             .map(|thread| scope.spawn(move || start(thread)))
             .collect();
         let seen = threads.into_iter().map(|thread| thread.join().unwrap());
-        seen.fold([0; 9], |a, b| std::array::from_fn(|at| a[at] + b[at]))
+        seen.fold([0; 10], |a, b| std::array::from_fn(|at| a[at] + b[at]))
     });
     println!(
-        "saved, refused, unknown, but there, created, moved, added, emptied, left out:\n{seen:?}"
+        "saved, refused, unknown, but there, created, left out, large, copied, full, lives:\n{seen:?}"
     );
     // All of this has to happen, but not always equally often.
     assert!(seen.iter().all(|&count| count > 2), "{seen:?}");
+    let [.., large, copied, full, full_lives] = seen;
+    let lives = 6 * (seeds.end - seeds.start) as usize;
+    assert!(large > 4 * lives && copied > lives / 3 && full > 3 * lives && full_lives > lives / 6);
 }

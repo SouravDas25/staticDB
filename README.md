@@ -4,8 +4,8 @@ A key-value store for any kind of data.
 **StaticDB is being rewritten in Rust.** The engine works: commits survive crashes, data can be
 larger than memory, large values are streamed in and out, space from replaced and deleted data is
 reused, and a size limit is never passed. Objects are in collections, which are like tables. A
-database can be spread over several SSDs, and data moves to where there is more room. That newest
-part still needs more testing. There is no shell or server yet.
+database can be spread over several SSDs. Which one has what is decided when the database is made, so
+none can be added later. There is no shell or server yet.
 See the [design and plan](./docs/rust-engine-design.md).
 
 ```rust

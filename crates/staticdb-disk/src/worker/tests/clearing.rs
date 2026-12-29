@@ -1,8 +1,7 @@
 //! Collections that are deleted while many tasks use others.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use super::moves::{GROUPS, STORES, Stores, busy, create_all};
 use super::*;
 use crate::store::testing::everything;
 use staticdb_types::{ClearingNo, split_key};
@@ -168,46 +167,27 @@ type Current = tokio::sync::RwLock<u64>;
 
 /// Saves something in the current collection, and reads it back. Gives how often it did that.
 async fn use_collections(
-    stores: Arc<Stores>,
+    store: Arc<Store>,
     current: Arc<Current>,
     is_done: Arc<std::sync::atomic::AtomicBool>,
     task: u64,
 ) -> usize {
     let mut random = Random(task);
-    let buffers = BufferPool::new(1 << 20, 9000, 9000);
     let mut count = 0;
     while !is_done.load(Ordering::Relaxed) {
         {
             let collection = current.read().await;
-            let group = random.below(GROUPS);
             let name = format!("{}/{task}-{}", *collection, count % 7);
-            let key = in_group(format!("group{group}"), name);
+            let key = in_group(format!("group{}", random.below(6)), name);
             let size = [1, 100, 1000, 9000][random.below(4)];
             let bytes = random.bytes(size);
-            loop {
-                let mut changes = set(&key, bytes.clone());
-                let table = stores.table();
-                let store = &stores.stores[table[group]];
-                store.prepare(&mut changes, &[], &buffers).await.unwrap();
-                match store.save_if(changes, Checks::new()).await {
-                    Ok(_) => break,
-                    // It is moving.
-                    Err(Error::Invalid(_)) => tokio::task::yield_now().await,
-                    Err(error) => panic!("{error}"),
-                }
-            }
-            let table = stores.table();
-            let found = stores.stores[table[group]].get(&key).await;
-            assert_eq!(here(found.unwrap()).unwrap().bytes[..], bytes[..]);
+            store.commit(set(&key, bytes.clone())).await.unwrap();
+            let found = store.get(&key).await.unwrap();
+            assert_eq!(found.unwrap().bytes[..], bytes[..]);
             if random.chance(30) {
                 let mut changes = Changes::new();
                 changes.delete(&key).unwrap();
-                // If it is moving, the object stays.
-                let store = &stores.stores[table[group]];
-                match store.save_if(changes, Checks::new()).await {
-                    Ok(_) | Err(Error::Invalid(_)) => {}
-                    Err(error) => panic!("{error}"),
-                }
+                store.commit(changes).await.unwrap();
             }
             count += 1;
         }
@@ -216,97 +196,72 @@ async fn use_collections(
     count
 }
 
-/// Tasks use one collection after another, while their partitions move between three stores. As soon as
-/// all stores say that nothing is left of a collection, nothing of it may ever turn up again, not even
-/// in a copy that was on its way.
+/// Tasks use one collection after another, while tables are saved and merged all the time. As soon as
+/// the store says that nothing is left of a collection, nothing of it may ever turn up again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn collections_go_while_partitions_move() {
-    let [mut saved, mut moved] = [0_usize; 2];
+async fn collections_go_while_others_are_used() {
+    let mut saved = 0;
     let mut forgotten = 0;
     for seed in 0..4 {
-        let disks = create_all(seed);
-        let stores = Arc::new(Stores::start(&disks, busy(seed)).await);
+        let disk = FakeDisk::new(seed);
+        let settings = Settings {
+            memory_table: 5000,
+            ..with_cache(crate::store::testing::SMALL, seed)
+        };
+        let store = Arc::new(start(&disk, settings).await.unwrap());
         let current = Arc::new(Current::new(0));
         let is_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tasks = (0..16).map(|task| {
-            let (stores, current) = (Arc::clone(&stores), Arc::clone(&current));
-            tokio::spawn(use_collections(stores, current, Arc::clone(&is_done), task))
+            let (store, current) = (Arc::clone(&store), Arc::clone(&current));
+            tokio::spawn(use_collections(store, current, Arc::clone(&is_done), task))
         });
         let tasks: Vec<_> = tasks.collect();
-        let clearer = {
-            let (stores, current) = (Arc::clone(&stores), Arc::clone(&current));
-            let is_done = Arc::clone(&is_done);
-            tokio::spawn(async move {
-                let mut forgotten = 0;
-                while !is_done.load(Ordering::Relaxed) {
-                    // This waits for all commits that have begun.
-                    let first = {
-                        let mut current = current.write().await;
-                        *current += 1;
-                        *current
-                    };
-                    for store in &stores.stores {
-                        store.clear_out(ClearingNo(first), from(first));
-                    }
-                    let start = Instant::now();
-                    while forgotten < first && start.elapsed() < Duration::from_millis(200) {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                        let cleared = stores.stores.iter().map(super::super::Store::cleared);
-                        forgotten = forgotten.max(cleared.min().unwrap().0);
-                        let stores = Arc::clone(&stores);
-                        let left = tokio::task::spawn_blocking(move || {
-                            let shared = stores.stores.iter().map(super::super::Store::shared);
-                            shared.map(|shared| unneeded(shared, forgotten)).sum()
-                        });
-                        let left: usize = left.await.unwrap();
-                        assert_eq!(left, 0, "something of {forgotten} is back");
-                    }
-                }
-                forgotten
-            })
-        };
-        moved += stores
-            .move_around(1, seed, 30, Duration::from_secs(5))
-            .await;
+        let mut cleared = 0;
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_millis(700) {
+            // This waits for all commits that have begun.
+            let first = {
+                let mut current = current.write().await;
+                *current += 1;
+                *current
+            };
+            store.store.clear_out(ClearingNo(first), from(first));
+            let begin = Instant::now();
+            while cleared < first && begin.elapsed() < Duration::from_millis(200) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                cleared = cleared.max(store.store.cleared().0);
+                let shared = Arc::clone(&store.shared);
+                let left = tokio::task::spawn_blocking(move || unneeded(&shared, cleared));
+                assert_eq!(left.await.unwrap(), 0, "something of {cleared} is back");
+            }
+        }
+        forgotten += cleared;
         is_done.store(true, Ordering::Relaxed);
         for task in tasks {
             saved += task.await.unwrap();
         }
-        forgotten += clearer.await.unwrap();
 
-        // Without anything else to do, all of them finish. A little can be left in old tables.
+        // Without anything else to do, it finishes. A little can be left in old tables.
         let last = *current.read().await;
-        for store in &stores.stores {
-            store.compact().await.unwrap().unwrap();
-            let is_done = || store.cleared() == ClearingNo(last);
-            wait_for("everything is cleared", is_done).await;
-            assert_eq!(unneeded(store.shared(), last), 0);
-            wait_for("free slots", || store.shared().unknown_slots() == 0).await;
-        }
-        let objects = |stores: &Stores| {
-            let shared = stores.stores.iter().map(super::super::Store::shared);
-            let all = shared.flat_map(|shared| everything(shared));
-            let mut counts: BTreeMap<_, usize> = BTreeMap::new();
-            all.for_each(|(key, _)| *counts.entry(key).or_default() += 1);
-            counts
+        store.compact().await.unwrap();
+        let is_cleared = || store.store.cleared() == ClearingNo(last);
+        wait_for("everything is cleared", is_cleared).await;
+        assert_eq!(unneeded(&store.shared, last), 0);
+        wait_for("free slots", || store.shared.unknown_slots() == 0).await;
+        let objects = |shared: &Shared| {
+            let all = everything(shared).into_iter();
+            all.map(|(key, _)| key).collect::<BTreeSet<_>>()
         };
-        let before = objects(&stores);
-        Arc::into_inner(stores).unwrap().close().await;
-        let disks: Vec<_> = disks
-            .iter()
-            .map(|disk| disk.after_power_cut(seed))
-            .collect();
-        let stores = Stores::start_with(&disks, busy(seed), |opening| {
+        let before = objects(&store.shared);
+        Arc::into_inner(store).unwrap().close().await;
+        let disk = Arc::new(disk.after_power_cut(seed));
+        let (store, _) = store::Store::open_with(disk, settings, None, |opening| {
             opening.clearing(ClearingNo(last), from(last))
         })
-        .await;
-        for store in &stores.stores {
-            assert_eq!(store.cleared(), ClearingNo(last));
-        }
-        assert_eq!(objects(&stores), before);
-        assert_eq!(stores.stores.len(), STORES);
-        stores.close().await;
+        .unwrap();
+        assert_eq!(store.shared().cleared(), ClearingNo(last));
+        assert_eq!(objects(store.shared()), before);
     }
-    println!("{saved} saves, {moved} moves, {forgotten} collections forgotten early");
-    assert!(saved > 1000 && moved > 60 && forgotten > 20);
+    println!("{saved} saves, {forgotten} collections forgotten early");
+    assert!(saved > 1000 && forgotten > 20);
 }

@@ -1,4 +1,4 @@
-//! Tests with several stores. Those in `crashes` run on one thread and repeat exactly.
+//! Tests with several stores.
 
 mod collections;
 mod crashes;
@@ -7,15 +7,12 @@ mod random;
 mod streams;
 mod using;
 
-pub(crate) use random::pull_the_plug;
-
 use std::pin::pin;
 use std::time::Duration;
 
 use super::*;
 use crate::address::Address;
 use crate::opening::OpenDisk;
-use crate::options::Pace;
 use crate::placement::ByRoom;
 use staticdb_disk::Upload;
 use staticdb_disk::testing::{NO_LIMIT, SMALL, with_cache};
@@ -24,18 +21,13 @@ use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_types::DataType;
 
 /// Everything small, so that much happens with little data.
-pub(crate) const SMALL_STEPS: Settings = Settings {
+const SMALL_SIZES: Settings = Settings {
     disk: SMALL,
-    moving: Pace {
-        step: 5000,
-        large_step: 30_000,
-        check: Duration::from_millis(5),
-    },
     placement: &ByRoom,
 };
 
 /// Options for a cache that keeps nothing, hardly anything or everything.
-pub(crate) fn some_cache(seed: u64) -> Options {
+fn some_cache(seed: u64) -> Options {
     Options {
         cache_memory: with_cache(SMALL, seed).cache,
         ..Options::default()
@@ -43,34 +35,37 @@ pub(crate) fn some_cache(seed: u64) -> Options {
 }
 
 /// Opens a database on these disks, with small tables.
-pub(crate) async fn open(disks: &[FakeDisk], options: Options) -> Result<Database, Error> {
-    open_with(disks, SMALL_STEPS, options).await
+async fn open(disks: &[FakeDisk], options: Options) -> Result<Database, Error> {
+    let limits = vec![NO_LIMIT; disks.len()];
+    open_with(disks, &limits, SMALL_SIZES, options).await
 }
 
-pub(crate) async fn open_with(
+/// The same with other sizes. Each disk has a limit of its own.
+async fn open_with(
     disks: &[FakeDisk],
+    limits: &[Option<u64>],
     settings: Settings,
     options: Options,
 ) -> Result<Database, Error> {
-    let disks = disks.iter().map(|disk| {
+    let disks = disks.iter().zip(limits).map(|(disk, limit)| {
         let disk = disk.clone();
         let open: OpenDisk = Box::new(move || Ok(Arc::new(disk) as Arc<dyn Disk>));
-        (open, NO_LIMIT)
+        (open, *limit)
     });
     Database::open_disks(disks.collect(), settings, options).await
 }
 
-pub(crate) fn new_disks(count: u64) -> Vec<FakeDisk> {
+fn new_disks(count: u64) -> Vec<FakeDisk> {
     (1..=count).map(FakeDisk::new).collect()
 }
 
 /// A collection for tests that only need simple keys.
-pub(crate) async fn plain(database: &Database) -> Collection {
+async fn plain(database: &Database) -> Collection {
     let created = database.create_collection("plain", Keys::Plain).await;
     created.unwrap()
 }
 
-pub(crate) fn set<'a>(
+fn set<'a>(
     collection: &Collection,
     address: impl Into<Address<'a>>,
     value: impl Into<Arc<[u8]>>,
@@ -82,14 +77,13 @@ pub(crate) fn set<'a>(
 }
 
 /// The number of the store that has this partition key.
-pub(crate) fn store_of(database: &Database, partition_key: &[u8]) -> Result<u32, Error> {
-    let router = &database.router;
-    let store = router.next_store(&mut router.route(partition_key))?;
+fn store_of(database: &Database, partition_key: &[u8]) -> Result<u32, Error> {
+    let store = database.router.store_for(partition_key)?;
     Ok(store.number())
 }
 
 /// A key or partition key that belongs to this store. Another number gives another one.
-pub(crate) fn key_in(database: &Database, store_no: u32, number: u32) -> String {
+fn key_in(database: &Database, store_no: u32, number: u32) -> String {
     let is_there = |key: &String| {
         let store = store_of(database, key.as_bytes());
         store.is_ok_and(|store| store == store_no)
@@ -98,10 +92,7 @@ pub(crate) fn key_in(database: &Database, store_no: u32, number: u32) -> String 
     keys.find(is_there).unwrap()
 }
 
-pub(crate) async fn value(
-    collection: &Collection,
-    address: impl Into<Address<'_>>,
-) -> Option<Vec<u8>> {
+async fn value(collection: &Collection, address: impl Into<Address<'_>>) -> Option<Vec<u8>> {
     let object = collection.get(address).await.unwrap();
     object.map(|object| object.bytes.to_vec())
 }
@@ -237,7 +228,12 @@ async fn many_tasks_share_several_stores() {
             assert_eq!(value(other, (user, key)).await, None);
         }
     }
-    assert!(database.stores().iter().all(|store| store.share == 0.25));
+    // All stores had something to do.
+    for store_no in 1..=4 {
+        let users = saved.iter().map(|(user, ..)| user.as_bytes());
+        let count = users.filter(|user| store_of(&database, user).unwrap() == store_no);
+        assert!(count.count() > 400);
+    }
     database.close().await;
 }
 

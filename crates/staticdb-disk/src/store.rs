@@ -1,8 +1,6 @@
 //! The logic of a store: opening, recovery, commits and reads.
 //!
-//! A commit is first saved in the WAL. Then it waits until it can be shown to readers. For most
-//! commits, that is right away. A joint commit first has to be saved by other stores too, and
-//! whatever comes after it waits as well, so that readers see all commits in order.
+//! A commit is first saved in the WAL, and right after that shown to readers.
 //!
 //! New changes are in a memory table. When it is full, a new one is started, and the full
 //! one is saved as a sorted table. Sorted tables are merged into levels in the background.
@@ -25,8 +23,6 @@ mod clearing;
 mod commits;
 mod layers;
 mod opening;
-mod planned;
-mod scan;
 mod shared;
 
 use crate::compaction::Limits;
@@ -36,7 +32,7 @@ use crate::stored::MOST_SMALL;
 pub use checks::{Attempt, Checks, LookUp, Looked, Tried};
 pub use commits::{Store, Ticket, Waiting};
 pub use opening::{Opening, create};
-pub use shared::{Answer, Done, Found, Shared, Value};
+pub use shared::{Answer, Done, Shared, Value};
 
 /// Sizes that tests make small.
 #[derive(Debug, Clone, Copy)]

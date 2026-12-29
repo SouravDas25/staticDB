@@ -6,7 +6,7 @@ use std::io;
 use super::filter::Filter;
 use super::index::Index;
 use super::{BLOCK, Entry, Head, Kind, NO_START, ObjectHead, START_SIZE, Table, write_labels};
-use staticdb_files::{Flushed, PageFile, Pages, Room, Unflushed, WriteError, Writing};
+use staticdb_files::{PageFile, Pages, Room, Unflushed, WriteError, Writing};
 use staticdb_types::{CommitNo, DataType, HashedKey, KeyHash};
 
 /// How much is written at once: 64 blocks, or nearly 256 KiB.
@@ -57,14 +57,11 @@ impl UnflushedTable {
             return Ok(Vec::new());
         }
         let flushed = pages.flush()?;
-        let tables = tables.into_iter().map(|table| table.after(&flushed));
+        let tables = tables.into_iter().map(|table| {
+            let place = table.place.after(&flushed);
+            Table::with_place(place, table.objects, table.deletes, table.first_commit)
+        });
         Ok(tables.collect())
-    }
-
-    /// The flush has to be one that started after the table was finished.
-    pub fn after(self, flushed: &Flushed) -> Table {
-        let place = self.place.after(flushed);
-        Table::with_place(place, self.objects, self.deletes, self.first_commit)
     }
 }
 

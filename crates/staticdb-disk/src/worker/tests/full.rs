@@ -101,7 +101,7 @@ fn the_file_stays_as_long_after_a_failed_commit() {
 
     let (store, _) = open(&disk.after_kill(), SMALL);
     let found = store.shared().get(b"large");
-    let Ok(Answer::Known(Found::Here(Some((Value::Large(_, value), _))))) = found else {
+    let Ok(Answer::Known(Some((Value::Large(_, value), _)))) = found else {
         panic!("this disk has the whole commit");
     };
     let mut found = Vec::new();

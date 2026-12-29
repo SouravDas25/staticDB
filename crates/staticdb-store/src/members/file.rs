@@ -1,48 +1,41 @@
-//! The `STORE` file: which store this is, which others belong to the database, and which collections
-//! there are. Its layout is described under "File formats" in the design document.
+//! The `STORE` file: which store this is, how the data is spread over all of them, and which
+//! collections there are. Its bytes are described under "File formats" in the design document.
 
 use std::collections::HashSet;
 
 use crate::collections::{CollectionNo, Entry, Keys, check_name};
+use crate::partitions::Run;
 use staticdb_files::{FileHeader, FileKind, HEADER};
-use staticdb_types::{Input, Problem};
+use staticdb_types::{Input, Partition, Problem};
 
 /// The contents of the `STORE` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoreFile {
-    pub database_id: [u8; 16],
-    pub hash_secret: [u8; 16],
-    pub members: Members,
-    /// The name of the [`Partitioner`](crate::partitions::Partitioner), at most 255 bytes.
-    pub partitioner: String,
-}
-
-/// Which stores belong to a database, and which collections it has.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Members {
-    /// The list with the highest version is right. 0 means that the database is still being
-    /// made.
+    pub layout: Layout,
+    /// The list of collections with the highest version is right. 0 means that the database is still
+    /// being made.
     pub version: u64,
-    /// The number of the next store that is added.
-    pub next_no: u32,
-    /// The number and the random id of each store.
-    pub stores: Vec<(u32, StoreId)>,
     /// The number of the next collection.
     pub next_collection: CollectionNo,
     /// In the order of their numbers.
     pub collections: Vec<Entry>,
 }
 
-/// Random bytes that tell a store from any other.
-pub(crate) type StoreId = [u8; 16];
+/// What is decided when a database is made. All of its stores have the same, and it never changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Layout {
+    /// Random bytes that tell the database from any other.
+    pub database_id: [u8; 16],
+    pub hash_secret: [u8; 16],
+    /// The name of the [`Partitioner`](crate::partitions::Partitioner), at most 255 bytes.
+    pub partitioner: String,
+    /// How many stores there are. The first one has the number 1.
+    pub stores: u32,
+    /// Which of them have which partitions.
+    pub runs: Vec<Run>,
+}
 
 impl StoreFile {
-    /// Whether this store is in the list.
-    pub fn has(&self, store_no: u32) -> bool {
-        let mut stores = self.members.stores.iter();
-        stores.any(|(number, _)| *number == store_no)
-    }
-
     pub fn encode(&self, store_no: u32) -> Vec<u8> {
         let header = FileHeader {
             kind: FileKind::Store,
@@ -51,25 +44,19 @@ impl StoreFile {
             store_no,
         };
         let mut out = header.encode().to_vec();
-        out.extend_from_slice(&self.database_id);
-        out.extend_from_slice(&self.hash_secret);
-        out.extend_from_slice(&self.members.version.to_le_bytes());
-        out.extend_from_slice(&self.members.next_no.to_le_bytes());
-        out.extend_from_slice(
-            &u32::try_from(self.members.stores.len())
-                .expect("there are few stores")
-                .to_le_bytes(),
-        );
-        for (number, id) in &self.members.stores {
-            out.extend_from_slice(&number.to_le_bytes());
-            out.extend_from_slice(id);
+        out.extend_from_slice(&self.layout.database_id);
+        out.extend_from_slice(&self.layout.hash_secret);
+        write_name(&mut out, &self.layout.partitioner);
+        out.extend_from_slice(&self.layout.stores.to_le_bytes());
+        write_count(&mut out, self.layout.runs.len());
+        for run in &self.layout.runs {
+            out.extend_from_slice(&run.store_no.to_le_bytes());
+            out.extend_from_slice(&run.count.to_le_bytes());
         }
-        write_name(&mut out, &self.partitioner);
-        let collections = &self.members.collections;
-        let count = u32::try_from(collections.len()).expect("their number is limited");
-        out.extend_from_slice(&self.members.next_collection.0.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        for collection in collections {
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.next_collection.0.to_le_bytes());
+        write_count(&mut out, self.collections.len());
+        for collection in &self.collections {
             out.extend_from_slice(&collection.number.0.to_le_bytes());
             out.push(match collection.keys {
                 Keys::Plain => 0,
@@ -95,18 +82,19 @@ impl StoreFile {
         let mut input = Input(checked);
         let database_id = input.array().ok_or(SHORT)?;
         let hash_secret = input.array().ok_or(SHORT)?;
-        let version = input.u64().ok_or(SHORT)?;
-        let next_no = input.u32().ok_or(SHORT)?;
-        let count = input.u32().ok_or(SHORT)?;
-        let mut stores = Vec::new();
-        for _ in 0..count {
-            stores.push((input.u32().ok_or(SHORT)?, input.array().ok_or(SHORT)?));
+        let partitioner = read_name(&mut input)?.to_owned();
+        let stores = input.u32().ok_or(SHORT)?;
+        let mut runs = Vec::new();
+        for _ in 0..input.u32().ok_or(SHORT)? {
+            runs.push(Run {
+                store_no: input.u32().ok_or(SHORT)?,
+                count: input.u32().ok_or(SHORT)?,
+            });
         }
-        let partitioner = read_name(&mut input)?;
+        let version = input.u64().ok_or(SHORT)?;
         let next_collection = CollectionNo(input.u32().ok_or(SHORT)?);
-        let count = input.u32().ok_or(SHORT)?;
         let mut collections = Vec::new();
-        for _ in 0..count {
+        for _ in 0..input.u32().ok_or(SHORT)? {
             let number = CollectionNo(input.u32().ok_or(SHORT)?);
             let keys = match input.array().ok_or(SHORT)? {
                 [0] => Keys::Plain,
@@ -124,10 +112,16 @@ impl StoreFile {
         if !input.0.is_empty() {
             return Err("the file is too long");
         }
-        if !stores.is_sorted_by(|(a, _), (b, _)| a < b)
-            || stores.last().is_none_or(|(last, _)| *last >= next_no)
+        let has = |store_no| (1..=stores).contains(&store_no);
+        if !has(store_no) {
+            return Err("the number of the store makes no sense");
+        }
+        let count: u64 = runs.iter().map(|run| u64::from(run.count)).sum();
+        if count != Partition::COUNT as u64
+            || !runs.iter().all(|run| run.count > 0 && has(run.store_no))
+            || !runs.is_sorted_by(|a, b| a.store_no != b.store_no)
         {
-            return Err("the list of stores makes no sense");
+            return Err("it makes no sense who has which partitions");
         }
         let names: HashSet<_> = collections.iter().map(|one| &one.name).collect();
         if !collections.is_sorted_by(|a, b| a.number < b.number)
@@ -138,24 +132,28 @@ impl StoreFile {
         {
             return Err("the list of collections makes no sense");
         }
-        let members = Members {
+        let file = Self {
+            layout: Layout {
+                database_id,
+                hash_secret,
+                partitioner,
+                stores,
+                runs,
+            },
             version,
-            next_no,
-            stores,
             next_collection,
             collections,
         };
-        let store = Self {
-            database_id,
-            hash_secret,
-            members,
-            partitioner: partitioner.to_owned(),
-        };
-        Ok((store_no, store))
+        Ok((store_no, file))
     }
 }
 
 const SHORT: Problem = "the file is too short";
+
+fn write_count(out: &mut Vec<u8>, count: usize) {
+    let count = u32::try_from(count).expect("all of these numbers are limited");
+    out.extend_from_slice(&count.to_le_bytes());
+}
 
 /// Nobody makes a name with more than 255 bytes.
 fn write_name(out: &mut Vec<u8>, name: &str) {
@@ -181,33 +179,80 @@ mod tests {
         }
     }
 
+    fn example() -> StoreFile {
+        let run = |store_no, count| Run { store_no, count };
+        StoreFile {
+            layout: Layout {
+                database_id: [1; 16],
+                hash_secret: [2; 16],
+                partitioner: "hash".to_owned(),
+                stores: 4,
+                runs: vec![run(4, 65_000), run(1, 535), run(4, 1)],
+            },
+            version: 3,
+            next_collection: CollectionNo(6),
+            collections: vec![
+                collection(2, Keys::Plain, &("é".repeat(127) + "a")),
+                collection(5, Keys::WithPartition, "with spaces, and Ü"),
+            ],
+        }
+    }
+
     #[test]
     fn the_store_file_is_checked() {
-        let longest = "é".repeat(127) + "a";
-        let store = StoreFile {
-            database_id: [1; 16],
-            hash_secret: [2; 16],
-            members: Members {
-                version: 3,
-                next_no: 9,
-                stores: vec![(1, [3; 16]), (4, [4; 16])],
-                next_collection: CollectionNo(6),
-                collections: vec![
-                    collection(2, Keys::Plain, &longest),
-                    collection(5, Keys::WithPartition, "with spaces, and Ü"),
-                ],
-            },
-            partitioner: "hash".to_owned(),
-        };
+        let store = example();
         let bytes = store.encode(4);
-        let collections = 4 + 4 + (4 + 1 + 1 + 255) + (4 + 1 + 1 + 19);
-        assert_eq!(bytes.len(), HEADER + 48 + 2 * 20 + 1 + 4 + collections + 4);
-        assert_eq!(StoreFile::read(&bytes), Ok((4, store.clone())));
-        for bad in [vec![], vec![(9, [3; 16])], vec![(4, [3; 16]), (4, [4; 16])]] {
-            let mut store = store.clone();
-            store.members.stores = bad;
-            assert!(StoreFile::read(&store.encode(4)).is_err());
+        let layout = 32 + (1 + 4) + 4 + (4 + 3 * 8);
+        let collections = 8 + 4 + 4 + (4 + 1 + 1 + 255) + (4 + 1 + 1 + 19);
+        assert_eq!(bytes.len(), HEADER + layout + collections + 4);
+        assert_eq!(StoreFile::read(&bytes), Ok((4, store)));
+        for bit in 0..bytes.len() * 8 {
+            let mut bad = bytes.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(StoreFile::read(&bad).is_err());
         }
+        for cut in 0..bytes.len() {
+            assert!(StoreFile::read(&bytes[..cut]).is_err());
+        }
+    }
+
+    /// Every partition has exactly one store, and all of these stores are there.
+    #[test]
+    fn stores_and_partitions_have_to_make_sense() {
+        for (stores, runs, is_good) in [
+            (4, &[(1, 1), (4, 65_535)][..], true),
+            // Most of them can have nothing.
+            (4, &[(1, 65_536)], true),
+            (9, &[(9, 65_536)], true),
+            // This is the file of a store that does not exist.
+            (0, &[], false),
+            (3, &[(1, 65_536)], false),
+            // Some partitions have no store, or there are too many.
+            (4, &[], false),
+            (4, &[(1, 1), (4, 65_534)], false),
+            (4, &[(1, 1), (4, 65_536)], false),
+            (4, &[(1, u32::MAX), (4, 65_537)], false),
+            // This store does not exist.
+            (4, &[(1, 1), (5, 65_535)], false),
+            (4, &[(0, 1), (1, 65_535)], false),
+            // Nobody writes it down like this.
+            (4, &[(1, 65_536), (4, 0)], false),
+            (4, &[(1, 1), (1, 65_535)], false),
+        ] {
+            let mut store = example();
+            store.layout.stores = stores;
+            let runs = runs.iter();
+            let runs = runs.map(|&(store_no, count)| Run { store_no, count });
+            store.layout.runs = runs.collect();
+            let result = StoreFile::read(&store.encode(4));
+            assert_eq!(result.is_ok(), is_good, "{:?}", store.layout);
+        }
+        // There is no store with this number.
+        assert!(StoreFile::read(&example().encode(0)).is_err());
+    }
+
+    #[test]
+    fn collections_have_to_make_sense() {
         let one = collection(2, Keys::Plain, "one");
         for (other, is_good) in [
             (collection(3, Keys::Plain, "two"), true),
@@ -220,35 +265,17 @@ mod tests {
             (collection(3, Keys::Plain, ""), false),
             (collection(3, Keys::Plain, "a\nb"), false),
         ] {
-            let mut store = store.clone();
-            store.members.collections = vec![one.clone(), other];
+            let mut store = example();
+            store.collections = vec![one.clone(), other];
             assert_eq!(StoreFile::read(&store.encode(4)).is_ok(), is_good);
-        }
-        for bit in 0..bytes.len() * 8 {
-            let mut bad = bytes.clone();
-            bad[bit / 8] ^= 1 << (bit % 8);
-            assert!(StoreFile::read(&bad).is_err());
-        }
-        for cut in 0..bytes.len() {
-            assert!(StoreFile::read(&bytes[..cut]).is_err());
         }
     }
 
     /// The checksum is right, so these are from a newer version, or from somebody else.
     #[test]
     fn collections_that_nobody_knows_are_refused() {
-        let store = StoreFile {
-            database_id: [1; 16],
-            hash_secret: [2; 16],
-            members: Members {
-                version: 3,
-                next_no: 2,
-                stores: vec![(1, [3; 16])],
-                next_collection: CollectionNo(2),
-                collections: vec![collection(1, Keys::Plain, "ab")],
-            },
-            partitioner: "hash".to_owned(),
-        };
+        let mut store = example();
+        store.collections = vec![collection(1, Keys::Plain, "ab")];
         let good = store.encode(1);
         let keys = good.len() - 4 - 2 - 1 - 1;
         for (at, byte, is_good) in [

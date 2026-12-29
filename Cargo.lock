@@ -197,7 +197,6 @@ version = "0.1.0"
 dependencies = [
  "mimalloc",
  "staticdb-files",
- "staticdb-joint",
  "staticdb-types",
  "tokio",
 ]
@@ -214,14 +213,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "staticdb-joint"
-version = "0.1.0"
-dependencies = [
- "staticdb-types",
- "tokio",
-]
-
-[[package]]
 name = "staticdb-store"
 version = "0.1.0"
 dependencies = [
@@ -229,7 +220,6 @@ dependencies = [
  "mimalloc",
  "staticdb-disk",
  "staticdb-files",
- "staticdb-joint",
  "staticdb-types",
  "tokio",
 ]

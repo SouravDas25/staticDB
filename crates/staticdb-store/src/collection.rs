@@ -9,7 +9,7 @@ use crate::address::Address;
 use crate::collections::{Entry, Keys};
 use crate::problems::{VALUE_TOO_LARGE, in_store};
 use crate::router::Router;
-use staticdb_disk::{Found, Upload, ValueStream};
+use staticdb_disk::{Upload, ValueStream};
 use staticdb_types::{Error, Object};
 
 /// A collection of objects, like a table. Made with [`Database::create_collection`] or found with
@@ -74,22 +74,16 @@ impl Collection {
     /// * [`Error::Invalid`] or [`Error::TooLarge`]: there can never be an object at this address.
     /// * [`Error::Damaged`]: the disk no longer has what was written to it. Other objects can still
     ///   be read.
-    /// * [`Error::Unavailable`]: the folder that has the object is missing, nobody can tell whether
-    ///   its last change was saved, or the database is closed.
+    /// * [`Error::Unavailable`]: the folder that has the object is missing, or the database is
+    ///   closed.
     /// * [`Error::Io`]: the disk could not be read.
     pub async fn get(&self, address: impl Into<Address<'_>>) -> Result<Option<Object>, Error> {
         let address = address.into();
         let key = address.key_in(&self.entry)?;
         let router = self.router()?;
-        let mut route = router.route(address.partition_key());
-        loop {
-            let store = router.next_store(&mut route)?;
-            let found = store.get(&key).await;
-            let found = found.map_err(|error| in_store(error, store.number()))?;
-            if let Found::Here(object) = found {
-                return Ok(object);
-            }
-        }
+        let store = router.store_for(address.partition_key())?;
+        let found = store.get(&key).await;
+        found.map_err(|error| in_store(error, store.number()))
     }
 
     /// The value at this address as a stream, or `None` if there is none. Large values are read
@@ -108,15 +102,9 @@ impl Collection {
         let address = address.into();
         let key = address.key_in(&self.entry)?;
         let router = self.router()?;
-        let mut route = router.route(address.partition_key());
-        loop {
-            let store = router.next_store(&mut route)?;
-            let found = store.get_stream(&key, router.buffers()).await;
-            let found = found.map_err(|error| in_store(error, store.number()))?;
-            if let Found::Here(value) = found {
-                return Ok(value);
-            }
-        }
+        let store = router.store_for(address.partition_key())?;
+        let found = store.get_stream(&key, router.buffers()).await;
+        found.map_err(|error| in_store(error, store.number()))
     }
 
     /// Reads a value from this stream and writes it to the disk while it arrives, so it
@@ -170,7 +158,7 @@ impl Collection {
         if size.is_some_and(|size| size > router.largest_value()) {
             return Err(VALUE_TOO_LARGE);
         }
-        let store = router.next_store(&mut router.route(address.partition_key()))?;
+        let store = router.store_for(address.partition_key())?;
         let upload = store.upload(input, size, router.largest_value(), router.buffers());
         router.count_refused(upload.await)
     }

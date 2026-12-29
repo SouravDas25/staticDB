@@ -21,21 +21,17 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::buffers::{BufferPool, read_full};
 use crate::changes::{Changes, Upload, Uploaded};
 use crate::clearing::IsNeeded;
-use crate::entries::{MAX_ENTRIES, MOST_ENTRY_HEAD};
-use crate::handover::{Copied, Handover, Note};
-use crate::queue::{Queue, QueuePlace, Received};
+use crate::entries::{ENTRY_HEAD, MAX_ENTRIES};
+use crate::queue::{Queue, QueuePlace};
 use crate::space::Fill;
 use crate::store;
 use crate::store::{
-    Answer, Attempt, Checks, Done, Found, LookUp, Looked, Shared, Ticket, Tried, Value, Waiting,
+    Answer, Attempt, Checks, Done, LookUp, Looked, Shared, Ticket, Tried, Value, Waiting,
 };
 use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
 use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
-use staticdb_joint::Wake;
-use staticdb_types::{
-    ClearingNo, CommitNo, Error, Leaving, MoveNo, Moving, Object, Partition, Territory, Version,
-};
+use staticdb_types::{ClearingNo, CommitNo, Error, Object, Version};
 
 /// How many commits can wait, and how many reads. Past that, callers wait for a place in the
 /// queue.
@@ -49,8 +45,6 @@ const MERGERS: usize = 4;
 const MERGE_ROUNDS: usize = 5;
 /// The longest that commits are held up at once so that merging can keep up.
 const MOST_PAUSE: Duration = Duration::from_millis(100);
-/// How long a store without new commits waits until it writes down how joint commits ended.
-const NOTE_AFTER: Duration = Duration::from_millis(100);
 
 /// What a store is doing, for monitoring.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,8 +60,6 @@ pub struct Status {
     pub free: u64,
     /// Whether it is time to make room.
     pub fill: Fill,
-    /// Which share of all keys the store has, from 0 to 1.
-    pub share: f64,
     /// How many commits and uploads were refused because the store was full.
     pub refused: u64,
     /// How many keys have a value over 256 KiB.
@@ -79,8 +71,7 @@ pub struct Status {
     pub saves: u64,
     /// See [`Status::saves`].
     pub save_time: Duration,
-    /// Whether commits are refused until the database is opened again, because a flush
-    /// failed or a store is missing that would have to be asked about a commit.
+    /// Whether commits are refused until the database is opened again, because a flush failed.
     pub is_stopped: bool,
 }
 
@@ -97,26 +88,21 @@ type Flush = oneshot::Receiver<Result<Flushed, Error>>;
 
 /// Something for the writer thread.
 enum Job {
-    /// It has a place in the queue until it is saved, unless it comes from the mover.
-    Commit(Waiting, Option<QueuePlace>),
+    /// It has a place in the queue until it is saved.
+    Commit(Waiting, QueuePlace),
     Compact(Answered<()>),
     /// Something was refused because there is too little room, so look for more.
     MakeRoom,
     /// Merging is as far as it can get without what is in memory: a full table that is not
     /// saved yet, or deletes that would make room.
     SaveEarly,
-    /// Save what is in memory as a sorted table, whatever it is.
-    SaveMemory,
     /// Only what this function says is needed from now on.
     ClearOut(ClearingNo, IsNeeded),
-    /// Another store has settled something.
-    Settled,
 }
 
 /// A store with its threads.
 pub struct Store {
     jobs: Arc<Queue<Job>>,
-    wake: Wake,
     disk: mpsc::WeakUnboundedSender<DiskJob>,
     flushes: mpsc::WeakUnboundedSender<Answered<Flushed>>,
     /// The threads that use the page file end once this is gone. So the store can be closed while
@@ -178,16 +164,8 @@ impl Store {
             drop(store);
             let _ = finished.send(());
         })?;
-        let to_writer = Arc::downgrade(&jobs);
-        let wake = move || {
-            if let Some(jobs) = to_writer.upgrade() {
-                // If the writer is gone, there is nothing to wake.
-                let _ = jobs.send(Job::Settled);
-            }
-        };
         Ok(Self {
             jobs,
-            wake: Arc::new(wake),
             disk: disk.downgrade(),
             flushes: flushes.downgrade(),
             senders: Mutex::new(Some(Senders {
@@ -202,7 +180,7 @@ impl Store {
         })
     }
 
-    /// Only for this crate and for tests.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) const fn shared(&self) -> &Arc<Shared> {
         &self.shared
     }
@@ -216,18 +194,9 @@ impl Store {
         self.shared.disk()
     }
 
-    pub fn territory(&self) -> Arc<Territory> {
-        self.shared.territory()
-    }
-
     /// Whether it accepts no commits any more.
     pub fn is_stopped(&self) -> bool {
         self.shared.is_stopped()
-    }
-
-    /// How many tables are waiting to be merged, with those that came from other stores.
-    pub fn waiting_tables(&self) -> usize {
-        self.shared.waiting_tables()
     }
 
     /// Changes how many bytes the store may take.
@@ -237,11 +206,6 @@ impl Store {
 
     pub const fn recovery(&self) -> Recovery {
         self.recovery
-    }
-
-    /// Makes the writer look again at joint commits.
-    pub fn wake(&self) -> Wake {
-        Arc::clone(&self.wake)
     }
 
     /// Does this on a disk thread, and waits for the result without holding a thread.
@@ -273,86 +237,21 @@ impl Store {
         self.jobs.place().await.ok_or(Error::Unavailable)
     }
 
-    /// Puts a commit into the queue. If the writer is gone, whoever waits for the commit gets
-    /// an error.
-    pub fn send(&self, changes: Changes, ticket: Ticket, place: Option<QueuePlace>) {
-        let _ = self
-            .jobs
-            .send(Job::Commit(Waiting::new(changes, ticket), place));
-    }
-
-    /// The first step of moving partitions away: no commit from after this can change them. Reads go
-    /// on. The answer comes once every commit from before is visible. With it, a
-    /// [`Transfer`](crate::Transfer) can copy everything.
-    ///
-    /// This is only in memory. After a restart, or with [`Store::open_partitions`], they can be
-    /// changed again. On each store, the numbers have to go up.
-    pub fn close_partitions(
+    /// Puts a commit into the queue, and gives what becomes of it. Large values have to be on the
+    /// disk already, see [`Store::prepare`]. If the writer is gone, nobody answers.
+    pub fn send(
         &self,
-        number: MoveNo,
-        partitions: impl IntoIterator<Item = Partition>,
-    ) -> oneshot::Receiver<Result<Moving, Error>> {
-        let (waiting, result) = Waiting::closing(number, partitions, self.number());
-        // If the writer is gone, nobody answers.
-        let _ = self.jobs.send(Job::Commit(waiting, None));
-        result
-    }
-
-    /// Gives a move up. The other store has to drop its copy, if it has one.
-    pub fn open_partitions(&self, number: MoveNo) -> oneshot::Receiver<Result<(), Error>> {
-        let (waiting, result) = Waiting::reopening(number);
-        let _ = self.jobs.send(Job::Commit(waiting, None));
-        result
-    }
-
-    /// The second step, on the new store: notes that it has a complete copy. Nobody can read it yet.
-    pub fn save_copy(&self, copy: Copied) -> oneshot::Receiver<Result<(), Error>> {
-        self.save_note(Ok(Handover::Copied(Arc::new(copy))))
-    }
-
-    /// The third step, on the old store. It decides the move, so the other store must have saved its
-    /// copy before. From now on, this store never changes the partitions again, but still reads
-    /// them.
-    ///
-    /// After [`Error::ResultUnknown`], nobody knows who has them. Then neither store may do anything
-    /// about this move until both were opened again. After any other error, nothing has happened.
-    pub fn give_partitions(
-        &self,
-        moving: &Moving,
-        to: u32,
+        changes: Changes,
+        place: QueuePlace,
     ) -> oneshot::Receiver<Result<(), Error>> {
-        self.save_note(Ok(Handover::Note(Note::Given(Leaving {
-            number: moving.number,
-            to,
-            ranges: moving.ranges.clone(),
-        }))))
-    }
-
-    /// The fourth step, on the new store: its copy counts from now on, and the partitions can be
-    /// changed here. New versions are higher than any on the old store.
-    pub fn own_copy(&self, number: MoveNo) -> oneshot::Receiver<Result<(), Error>> {
-        self.save_note(self.shared.owning(number))
-    }
-
-    /// Instead of the third step: the copy is gone. The old store must not have given the partitions
-    /// away.
-    pub fn drop_copy(&self, number: MoveNo) -> oneshot::Receiver<Result<(), Error>> {
-        self.save_note(Ok(Handover::Note(Note::Dropped(number))))
-    }
-
-    /// The last step, on the old store, once the new one has them and nobody reads them here any
-    /// more. Their data is cleaned up.
-    pub fn release_partitions(&self, number: MoveNo) -> oneshot::Receiver<Result<(), Error>> {
-        self.save_note(Ok(Handover::Note(Note::Released(number))))
-    }
-
-    fn save_note(&self, handover: Result<Handover, Error>) -> oneshot::Receiver<Result<(), Error>> {
         let (reply, result) = oneshot::channel();
-        match handover.and_then(Changes::handing_over) {
-            Ok(changes) => self.send(changes, Ticket::Own(reply), None),
-            Err(error) => drop(reply.send(Err(error))),
-        }
+        self.queue(changes, Ticket::Own(reply), place);
         result
+    }
+
+    fn queue(&self, changes: Changes, ticket: Ticket, place: QueuePlace) {
+        let waiting = Waiting::new(changes, ticket);
+        let _ = self.jobs.send(Job::Commit(waiting, place));
     }
 
     /// Saves these changes if all of these checks hold when it is their turn. If not, nothing is
@@ -371,7 +270,7 @@ impl Store {
             let place = self.place().await?;
             let (reply, result) = oneshot::channel();
             let attempt = Box::new(Attempt { looked, reply });
-            self.send(changes, Ticket::Checked(attempt), Some(place));
+            self.queue(changes, Ticket::Checked(attempt), place);
             let stopped = |_| {
                 let error = io::Error::other("the writer thread stopped");
                 Error::ResultUnknown(Arc::new(error))
@@ -401,27 +300,13 @@ impl Store {
         let _ = self.jobs.send(Job::MakeRoom);
     }
 
-    /// Says whether it is a good time to write tables again without what was given away.
-    pub fn set_cleaning(&self, is_wanted: bool) {
-        self.shared.set_cleaning(is_wanted);
-        if is_wanted {
-            // This also wakes the thread that merges.
-            let _ = self.jobs.send(Job::MakeRoom);
-        }
-    }
-
-    /// Saves what is in memory as a sorted table, without waiting for it.
-    pub fn save_memory(&self) {
-        let _ = self.jobs.send(Job::SaveMemory);
-    }
-
     /// From now on, only objects for which this function gives `true` are needed. The others are removed
     /// in the background, without waiting for it. Large values go first. A table is written again only
     /// if a tenth of it or more is not needed. The rest goes when it is merged anyway, or with
     /// [`Store::compact`].
     ///
-    /// The number stands for the answers of the function, and means the same on all stores. It has to be
-    /// higher than all before, or nothing happens.
+    /// The number stands for the answers of the function. It has to be higher than all before, or
+    /// nothing happens.
     ///
     /// Whoever calls this promises for each key that is not needed:
     ///
@@ -430,8 +315,8 @@ impl Store {
     /// - Every later opening is told the same number or a higher one. See [`Opening::clearing`]. So
     ///   the number has to be safely on a disk before this call.
     ///
-    /// The function is asked for keys of all kinds, also for those that belong to other stores by now,
-    /// by several threads at the same time. If it panics, the objects stay where they are.
+    /// The function is asked by several threads at the same time. If it panics, the objects stay where
+    /// they are.
     ///
     /// [`Opening::clearing`]: crate::Opening::clearing
     pub fn clear_out(&self, number: ClearingNo, is_needed: IsNeeded) {
@@ -440,8 +325,7 @@ impl Store {
     }
 
     /// Nothing that was not needed at this number can be on this disk any more. That stays true, also
-    /// after a crash, and if a copy arrives that another store made before. Once all stores say it,
-    /// it no longer matters what the function says about those keys.
+    /// after a crash. Then it no longer matters what the function says about those keys.
     ///
     /// In doubt, it is a lower number, so the same store can also say a lower one later. It is 0 after
     /// a failed flush, until the store is opened again.
@@ -449,8 +333,8 @@ impl Store {
         self.shared.cleared()
     }
 
-    /// Where the value of this key is, if the key belongs to this store.
-    async fn find(&self, key: &[u8]) -> Result<Found, Error> {
+    /// Where the value of this key is, and its version.
+    async fn find(&self, key: &[u8]) -> Result<Option<(Value, Version)>, Error> {
         let search = match self.shared.get(key)? {
             Answer::Known(found) => return Ok(found),
             Answer::OnDisk(search) => search,
@@ -461,23 +345,20 @@ impl Store {
             .await
     }
 
-    /// The object of this key, if the key belongs to this store. The whole value is read into
-    /// memory.
-    pub async fn get(&self, key: &[u8]) -> Result<Found<Object>, Error> {
+    /// The object of this key. The whole value is read into memory.
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Object>, Error> {
         let found = self.get_with_version(key).await?;
-        Ok(found.without_version())
+        Ok(found.map(|(object, _)| object))
     }
 
     /// The same, and which version of the object it is. A save can be based on that, see
     /// [`Store::save_if`].
-    pub async fn get_with_version(&self, key: &[u8]) -> Result<Found<(Object, Version)>, Error> {
-        let (value, version) = match self.find(key).await? {
-            Found::Elsewhere => return Ok(Found::Elsewhere),
-            Found::Here(None) => return Ok(Found::Here(None)),
-            Found::Here(Some(found)) => found,
+    pub async fn get_with_version(&self, key: &[u8]) -> Result<Option<(Object, Version)>, Error> {
+        let Some((value, version)) = self.find(key).await? else {
+            return Ok(None);
         };
         let (data_type, value) = match value {
-            Value::Small(object) => return Ok(Found::Here(Some((object, version)))),
+            Value::Small(object) => return Ok(Some((object, version))),
             Value::Large(data_type, value) => (data_type, value),
         };
         let read = move |_: &Shared, file: &mut PageFile| {
@@ -487,7 +368,7 @@ impl Store {
         };
         let bytes = self.on_disk(read).await?;
         let object = Object { data_type, bytes };
-        Ok(Found::Here(Some((object, version))))
+        Ok(Some((object, version)))
     }
 
     /// The same as a stream. A large value first waits for two of these buffers.
@@ -495,9 +376,9 @@ impl Store {
         &self,
         key: &[u8],
         buffers: &Arc<BufferPool>,
-    ) -> Result<Found<ValueStream>, Error> {
+    ) -> Result<Option<ValueStream>, Error> {
         let found = self.get_stream_with_version(key, buffers).await?;
-        Ok(found.without_version())
+        Ok(found.map(|(stream, _)| stream))
     }
 
     /// The same, and which version of the object it is.
@@ -505,24 +386,22 @@ impl Store {
         &self,
         key: &[u8],
         buffers: &Arc<BufferPool>,
-    ) -> Result<Found<(ValueStream, Version)>, Error> {
+    ) -> Result<Option<(ValueStream, Version)>, Error> {
         let mut pair = None;
         loop {
-            let (value, version) = match self.find(key).await? {
-                Found::Elsewhere => return Ok(Found::Elsewhere),
-                Found::Here(None) => return Ok(Found::Here(None)),
-                Found::Here(Some(found)) => found,
+            let Some((value, version)) = self.find(key).await? else {
+                return Ok(None);
             };
             let (data_type, value) = match value {
                 Value::Small(object) => {
                     let stream = ValueStream::small(object);
-                    return Ok(Found::Here(Some((stream, version))));
+                    return Ok(Some((stream, version)));
                 }
                 Value::Large(data_type, value) => (data_type, value),
             };
             if let Some(pair) = pair {
                 let stream = ValueStream::large(data_type, value, self.disk.clone(), pair);
-                return Ok(Found::Here(Some((stream, version))));
+                return Ok(Some((stream, version)));
             }
             // It is looked up again after waiting. Until then, its room can be used again.
             drop(value);
@@ -703,7 +582,6 @@ impl Store {
             used,
             free: space.free(used),
             fill: space.fill(used),
-            share: self.shared.territory().own.share(),
             refused: count(&self.counters.refused),
             large_values: self.shared.large_values(),
             unmerged_tables: self.shared.new_tables(),
@@ -1139,59 +1017,31 @@ fn pause(backlog: usize, last_commit: Duration) {
     }
 }
 
-/// The writer thread: saves commits until the queue is closed and everything is settled.
+/// The writer thread: does all jobs in order until the queue is closed.
 fn run(store: &mut store::Store, background: &Background, counters: &Counters, queue: &Queue<Job>) {
     let mut jobs = VecDeque::new();
-    loop {
-        // Other stores may have settled something.
-        store.settle();
-        wake_others(store, background);
-        // If a full memory table waits for another store, it cannot be saved yet, and nothing
-        // can be added.
-        if jobs.is_empty() || store.must_wait_for_others() {
-            let patience = store.has_note().then_some(NOTE_AFTER);
-            let can_end = jobs.is_empty() && !store.has_pending();
-            match queue.receive(&mut jobs, patience, can_end) {
-                Received::Items => {}
-                // If it fails, the next group tries it again.
-                Received::TimedOut => drop(store.save_note()),
-                Received::Closed => break,
-            }
-            continue;
-        }
+    while !jobs.is_empty() || queue.receive(&mut jobs) {
         let group = next_group(store, &mut jobs);
         if !group.is_empty() {
             let saver = &background.saver.signal;
             commit(store, saver, counters, group);
             save_early_if_worth(store, saver);
+            if store.shared().has_freed_space() {
+                background.merger.signal.wake();
+            }
         } else if let Some(job) = jobs.pop_front() {
             do_job(store, background, job);
         }
-    }
-    let _ = store.save_note();
-}
-
-/// Wakes the threads that have something to do now.
-fn wake_others(store: &store::Store, background: &Background) {
-    if store.shared().has_freed_space() {
-        background.merger.signal.wake();
-    }
-    // A full table may have waited for a joint commit.
-    if store.shared().has_full_table() {
-        background.saver.signal.wake();
     }
 }
 
 /// Takes the commits from the front of the queue that fit into one group. Those that need
 /// room in a full store will be refused.
-fn next_group(
-    store: &store::Store,
-    jobs: &mut VecDeque<Job>,
-) -> Vec<(Waiting, Option<QueuePlace>)> {
+fn next_group(store: &store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waiting, QueuePlace)> {
     let mut group = Vec::new();
     let mut size = 0;
     while let Some(Job::Commit(waiting, _)) = jobs.front() {
-        size += MOST_ENTRY_HEAD + waiting.changes.size();
+        size += ENTRY_HEAD + waiting.changes.size();
         if size > MAX_ENTRIES {
             break;
         }
@@ -1210,7 +1060,7 @@ fn do_job(store: &mut store::Store, background: &Background, job: Job) {
     let (saver, merger) = (&background.saver.signal, &background.merger.signal);
     match job {
         // There was nothing else in front.
-        Job::Commit(..) | Job::Settled => {}
+        Job::Commit(..) => {}
         Job::Compact(reply) => {
             match make_room(store, saver).and_then(|()| store.save_early()) {
                 Ok(()) => {
@@ -1242,11 +1092,6 @@ fn do_job(store: &mut store::Store, background: &Background, job: Job) {
             save_early_if_worth(store, saver);
             merger.wake();
         }
-        Job::SaveMemory => {
-            // If this fails, it is saved once it is full.
-            let _ = make_room(store, saver).and_then(|()| store.save_early());
-            saver.wake();
-        }
     }
 }
 
@@ -1254,12 +1099,12 @@ fn commit(
     store: &mut store::Store,
     saver: &Signal,
     counters: &Counters,
-    group: Vec<(Waiting, Option<QueuePlace>)>,
+    group: Vec<(Waiting, QueuePlace)>,
 ) {
     // The places are free again at the end.
     let (group, _places): (Vec<_>, Vec<_>) = group.into_iter().unzip();
     if let Err(error) = make_room(store, saver) {
-        return store.refuse(group, &error);
+        return group.into_iter().for_each(|waiting| waiting.refuse(&error));
     }
     let start = Instant::now();
     store.save(group);

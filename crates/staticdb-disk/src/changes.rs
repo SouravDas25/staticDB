@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::handover::Handover;
 use crate::stored::{MOST_SMALL, Pointer, Stored};
 use staticdb_files::{Place, PlaceInfo};
 use staticdb_types::{DataType, Error, Key, Object, check_key};
@@ -45,8 +44,6 @@ impl Upload {
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
     by_key: BTreeMap<Key, Change>,
-    /// What it says about keys that move to another store, or come from one.
-    handover: Option<Box<Handover>>,
     /// How many bytes the changes take in the WAL.
     size: usize,
 }
@@ -127,23 +124,6 @@ impl Changes {
         self.change(key.as_ref(), Change::Delete)
     }
 
-    /// What one store saves when keys move.
-    pub fn handing_over(handover: Handover) -> Result<Self, Error> {
-        let size = CHANGE_HEAD + handover.encode().len();
-        if size > MAX_CHANGES {
-            return Err(Error::TooLarge("one step has too many large values"));
-        }
-        Ok(Self {
-            by_key: BTreeMap::new(),
-            handover: Some(Box::new(handover)),
-            size,
-        })
-    }
-
-    pub fn handover(&self) -> Option<&Handover> {
-        self.handover.as_deref()
-    }
-
     /// The keys whose value was uploaded, but not to this place.
     pub fn uploaded_elsewhere(&self, is_here: impl Fn(&Place) -> bool) -> Vec<(Key, Arc<Place>)> {
         let mut elsewhere = Vec::new();
@@ -166,7 +146,7 @@ impl Changes {
     /// Whether there is nothing to save.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.by_key.is_empty() && self.handover.is_none()
+        self.by_key.is_empty()
     }
 
     pub const fn size(&self) -> usize {

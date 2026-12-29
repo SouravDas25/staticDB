@@ -106,8 +106,7 @@ fn a_read_that_looks_again_gives_the_new_version() {
         panic!("it is in a sorted table");
     };
     commit(&mut store, &[set("other", b"1"), set("key", &[2; BIG])]).unwrap();
-    let Found::Here(Some((value, version))) = store.shared().search(&search, &mut file).unwrap()
-    else {
+    let Some((value, version)) = store.shared().search(&search, &mut file).unwrap() else {
         panic!("it has a new value");
     };
     assert_eq!(read(value, &mut file).bytes[..], [2; BIG]);

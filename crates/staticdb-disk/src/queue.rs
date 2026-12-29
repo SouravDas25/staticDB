@@ -5,7 +5,6 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -20,15 +19,6 @@ struct State<T> {
     is_closed: bool,
     /// Nobody will ever take anything out again.
     is_gone: bool,
-}
-
-/// What the thread gets.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Received {
-    Items,
-    TimedOut,
-    /// It is closed and empty.
-    Closed,
 }
 
 /// Belongs to an item that is in the queue or being worked on.
@@ -56,8 +46,7 @@ impl<T> Queue<T> {
         Arc::clone(&self.places).acquire_owned().await.ok()
     }
 
-    /// Gives the item back if the thread is gone. A closed queue still takes items, because
-    /// the thread may be waiting for them to finish its work.
+    /// Gives the item back if the thread is gone. Until then, a closed queue still takes items.
     pub fn send(&self, item: T) -> Result<(), T> {
         let mut state = self.state();
         if state.is_gone {
@@ -75,39 +64,15 @@ impl<T> Queue<T> {
         self.changed.notify_one();
     }
 
-    /// Moves everything to `out`, and waits if there is nothing. If the thread `can_end`, it
-    /// is told when the queue is closed.
-    pub fn receive(
-        &self,
-        out: &mut VecDeque<T>,
-        patience: Option<Duration>,
-        can_end: bool,
-    ) -> Received {
-        let end = patience.map(|patience| Instant::now() + patience);
-        let mut state = self.state();
-        loop {
-            if !state.items.is_empty() {
-                out.append(&mut state.items);
-                return Received::Items;
-            }
-            if can_end && state.is_closed {
-                return Received::Closed;
-            }
-            state = match end {
-                None => {
-                    let state = self.changed.wait(state);
-                    state.unwrap_or_else(PoisonError::into_inner)
-                }
-                Some(end) => {
-                    let left = end.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Received::TimedOut;
-                    }
-                    let result = self.changed.wait_timeout(state, left);
-                    result.unwrap_or_else(PoisonError::into_inner).0
-                }
-            };
-        }
+    /// Moves everything to `out`, and waits if there is nothing. Gives `false` if the queue is closed
+    /// and empty.
+    pub fn receive(&self, out: &mut VecDeque<T>) -> bool {
+        let is_waiting = |state: &mut State<T>| state.items.is_empty() && !state.is_closed;
+        let state = self.changed.wait_while(self.state(), is_waiting);
+        let mut state = state.unwrap_or_else(PoisonError::into_inner);
+        let has_any = !state.items.is_empty();
+        out.append(&mut state.items);
+        has_any
     }
 
     /// The thread has ended. Whoever still waits for it gets an error.
@@ -125,21 +90,18 @@ impl<T> Queue<T> {
 mod tests {
     use super::*;
     use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn items_come_in_order_and_the_end_comes_last() {
         let queue = Queue::new(1);
         let mut out = VecDeque::new();
-        let now = Some(Duration::ZERO);
-        assert_eq!(queue.receive(&mut out, now, true), Received::TimedOut);
         queue.send(1).unwrap();
         queue.close();
         queue.send(2).unwrap();
-        assert_eq!(queue.receive(&mut out, now, true), Received::Items);
+        assert!(queue.receive(&mut out));
         assert_eq!(out, [1, 2]);
-        // It is closed, but the thread still waits for something.
-        assert_eq!(queue.receive(&mut out, now, false), Received::TimedOut);
-        assert_eq!(queue.receive(&mut out, None, true), Received::Closed);
+        assert!(!queue.receive(&mut out));
         queue.end();
         assert_eq!(queue.send(3), Err(3));
     }
@@ -150,8 +112,8 @@ mod tests {
         thread::scope(|scope| {
             let thread = scope.spawn(|| {
                 let mut out = VecDeque::new();
-                assert_eq!(queue.receive(&mut out, None, true), Received::Items);
-                assert_eq!(queue.receive(&mut out, None, true), Received::Closed);
+                assert!(queue.receive(&mut out));
+                assert!(!queue.receive(&mut out));
                 out
             });
             thread::sleep(Duration::from_millis(20));

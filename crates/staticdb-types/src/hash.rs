@@ -9,7 +9,7 @@ use siphasher::sip128;
 use crate::bytes::{Input, Problem};
 use crate::object::Key;
 
-/// The hash of a key. Partitions are ranges of these.
+/// The hash of a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KeyHash(pub u64);
 

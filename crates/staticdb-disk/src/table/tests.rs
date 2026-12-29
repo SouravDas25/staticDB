@@ -8,7 +8,7 @@ use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::{self, SLOT, slots_for, slots_in_use};
 use staticdb_files::{Disk, PAGES, Pages, SaveError, WriteError};
 use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, in_group, joined, odd_key};
-use staticdb_types::{Key, KeyHash, KeyHasher, Ranges};
+use staticdb_types::{Key, KeyHash, KeyHasher};
 
 const FIRST: CommitNo = CommitNo(1000);
 const NO_LIMIT: usize = usize::MAX;
@@ -463,7 +463,7 @@ fn use_slots(seed: u64) -> [u64; 5] {
     let mut random = Random(seed);
     let mut disk = FakeDisk::new(seed);
     Pages::create(&disk, 1).unwrap();
-    Manifest::create(&disk, 1, Ranges::default()).unwrap();
+    Manifest::create(&disk, 1).unwrap();
     // The contents of every table that was ever made.
     let mut contents = HashMap::new();
     // The tables that have to be there, and those that may be there instead.

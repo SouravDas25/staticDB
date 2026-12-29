@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
+use super::random::pull_the_plug;
 use super::*;
 use crate::collections::{CollectionNo, Collections, Entry, Keys};
 use crate::members::{List, StoreFile, write};
 use crate::opening::{Source, open_stores};
+use crate::partitions::Table;
 use staticdb_disk::OpenStore;
 use staticdb_files::fake::Work;
 use staticdb_types::testing::Random;
@@ -20,7 +22,7 @@ fn file_of(disk: &FakeDisk) -> StoreFile {
 }
 
 fn names_on(disk: &FakeDisk) -> Vec<String> {
-    let collections = file_of(disk).members.collections;
+    let collections = file_of(disk).collections;
     collections.iter().map(|one| one.name.to_string()).collect()
 }
 
@@ -29,6 +31,7 @@ fn names_on(disk: &FakeDisk) -> Vec<String> {
 pub(super) struct Quiet {
     list: List,
     usable: Collections,
+    pub(super) table: Table,
     pub(super) stores: Vec<(OpenStore, Recovery)>,
 }
 
@@ -49,6 +52,7 @@ impl Quiet {
         Ok(Self {
             list: opened.list,
             usable,
+            table: opened.table,
             stores: opened.stores,
         })
     }
@@ -174,7 +178,7 @@ fn reopen(disks: &[FakeDisk], story: &mut Story, left_out: Option<usize>) -> Qui
     story.after_opening(&database.collections());
     let all: Vec<_> = disks.iter().map(file_of).collect();
     assert!(all.iter().all(|file| *file == all[0]), "{all:?}");
-    assert_eq!(all[0].members.collections, database.list.collections());
+    assert_eq!(all[0].collections, database.list.collections());
     database
 }
 
@@ -341,14 +345,14 @@ fn fail_once(count: u64, bad: usize, fault: Fault, seed: u64, seen: &mut [usize;
     was_hit
 }
 
-/// Lives of a database that end in a crash each time. Collections are created while disks fail, are
-/// left out and added. `COLLECTION_LIVES` says how many of them, if not as many as usual.
+/// Lives of a database that end in a crash each time. Collections are created while disks fail and are
+/// left out. `COLLECTION_LIVES` says how many of them, if not as many as usual.
 #[test]
 fn random_lives_with_collections() {
     let lives = std::env::var("COLLECTION_LIVES");
     let lives: u64 = lives.map_or(800, |lives| lives.parse().unwrap());
     let run = |thread: u64| {
-        let mut seen = [0; 5];
+        let mut seen = [0; 4];
         for seed in (0..lives / 16).map(|seed| seed * 16 + thread) {
             let Ok(new) = std::panic::catch_unwind(|| random_lives(seed)) else {
                 panic!("seed {seed} failed, see above");
@@ -360,31 +364,27 @@ fn random_lives_with_collections() {
     let seen = thread::scope(|scope| {
         let threads: Vec<_> = (0..16).map(|at| scope.spawn(move || run(at))).collect();
         let seen = threads.into_iter().map(|thread| thread.join().unwrap());
-        seen.fold([0; 5], |a, b| std::array::from_fn(|at| a[at] + b[at]))
+        seen.fold([0; 4], |a, b| std::array::from_fn(|at| a[at] + b[at]))
     });
     println!("{seen:?}");
     assert!(seen.iter().all(|&count| count > 100), "{seen:?}");
 }
 
-fn random_lives(seed: u64) -> [usize; 5] {
-    let mut seen = [0; 5];
+fn random_lives(seed: u64) -> [usize; 4] {
+    let mut seen = [0; 4];
     let mut random = Random(seed);
     let count = 1 + random.below(3) as u64;
     let disks = (0..count).map(|at| FakeDisk::new(seed * 8 + at));
     let mut disks: Vec<_> = disks.collect();
     let mut story = Story::default();
     Quiet::open(&disks, false).unwrap();
-    for life in 0..6 {
+    for _ in 0..6 {
         let fail_some = |random: &mut Random, disks: &[FakeDisk], most: usize| {
             let faults = [Fault::PowerCut, Fault::Fail, Fault::Forget, Fault::Broken];
             let fault = faults[random.below(4)](1 + random.below(most) as u64);
             disks[random.below(disks.len())].plan(fault);
         };
-        // Opening can be interrupted too, also while it adds a disk.
-        let is_growing = disks.len() < 4 && life % 2 == 1;
-        if is_growing {
-            disks.push(FakeDisk::new(seed * 8 + 4 + life));
-        }
+        // Opening can be interrupted too.
         fail_some(&mut random, &disks, 40);
         match Quiet::open(&disks, false) {
             Ok(mut database) => {
@@ -400,9 +400,8 @@ fn random_lives(seed: u64) -> [usize; 5] {
                         Err(_) => seen[2] += 1,
                     }
                 }
-                seen[3] += usize::from(is_growing);
             }
-            Err(Error::Io(_) | Error::NotSaved(_) | Error::ResultUnknown(_)) => seen[4] += 1,
+            Err(Error::Io(_) | Error::NotSaved(_) | Error::ResultUnknown(_)) => seen[3] += 1,
             Err(error) => panic!("{error}"),
         }
         let is_cut = disks.iter().any(FakeDisk::power_is_off) || random.chance(50);
@@ -411,10 +410,6 @@ fn random_lives(seed: u64) -> [usize; 5] {
             false => disk.after_kill(),
         };
         disks = disks.iter().map(&mut end).collect();
-        // A disk that was just added does not have to be in any list until this has worked.
-        if is_growing {
-            story.after_opening(&Quiet::open(&disks, false).unwrap().collections());
-        }
         let left_out = (disks.len() > 1 && random.chance(40)).then(|| random.below(disks.len()));
         reopen(&disks, &mut story, left_out);
     }
@@ -456,32 +451,6 @@ async fn a_collection_that_was_seen_is_in_every_newer_list() {
     assert_eq!(value(&one, &key).await.unwrap(), b"value");
     assert!(database.collection("two").is_some());
     database.close().await;
-}
-
-/// A disk is emptied and taken off the list. It gets no new collections after that, and is not
-/// needed to create some.
-#[tokio::test]
-async fn a_removed_disk_is_not_needed_any_more() {
-    let disks = new_disks(3);
-    let database = open(&disks, Options::default()).await.unwrap();
-    let mut story = Story::default();
-    let result = story.create_in(&database, "first", Keys::Plain).await;
-    result.unwrap();
-    // The one that is not on every disk is finished without the disk that is gone.
-    disks[2].plan(Fault::Fail(1));
-    let result = story.create_in(&database, "second", Keys::Plain).await;
-    assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
-    database.drain(3).await.unwrap();
-    let before = disks[2].read(STORE);
-    disks[2].plan(Fault::Broken(1));
-    for name in ["third", "second"] {
-        let result = story.create_in(&database, name, Keys::Plain).await;
-        result.unwrap();
-    }
-    assert_eq!(disks[2].read(STORE), before);
-    database.close().await;
-    reopen(&disks[..2], &mut story, None);
-    assert_eq!(story.sure.len(), 3);
 }
 
 /// Creating something fails, at every step and on each disk. It can be tried again at once. The
@@ -548,7 +517,6 @@ async fn every_store_is_needed_to_create_something() {
 /// or dropped right after that.
 #[tokio::test]
 async fn nobody_has_to_wait_for_a_new_collection() {
-    // With one disk, there is nobody who moves data and also needs the list.
     for (count, end) in [1, 2]
         .into_iter()
         .flat_map(|count| [0, 1, 2].map(|end| (count, end)))
@@ -564,19 +532,27 @@ async fn nobody_has_to_wait_for_a_new_collection() {
         }
         // It is not on every disk, so nobody can use it yet.
         assert!(database.collection("orders").is_none());
-        let release = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            drop(gate);
-        });
         match end {
             0 => {
+                drop(gate);
                 while database.collection("orders").is_none() {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 database.close().await;
             }
-            1 => database.close().await,
-            _ => drop(database),
+            1 => {
+                let mut close = pin!(database.close());
+                let wait = Duration::from_millis(400);
+                let result = tokio::time::timeout(wait, close.as_mut()).await;
+                assert!(result.is_err(), "it did not wait for the disk");
+                drop(gate);
+                close.await;
+            }
+            _ => {
+                drop(database);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(gate);
+            }
         }
         // After closing, another program can open the folder, so nothing may be written any more.
         let start = Instant::now();
@@ -584,7 +560,6 @@ async fn nobody_has_to_wait_for_a_new_collection() {
             assert!(end == 2 && start.elapsed() < Duration::from_secs(10));
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        release.join().unwrap();
     }
 }
 
@@ -618,27 +593,86 @@ async fn many_tasks_create_the_same_collections() {
     Arc::into_inner(database).unwrap().close().await;
     let files: Vec<_> = disks.iter().map(file_of).collect();
     assert!(files.iter().all(|file| *file == files[0]));
-    assert_eq!(files[0].members.collections.len(), 20);
+    assert_eq!(files[0].collections.len(), 20);
 }
 
-/// The most that there can be are found at once, and also given to a new disk. One more is refused,
-/// and nothing is written.
+/// Tasks create collections and use them at once. Then the power goes off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_collections_are_used_at_once() {
+    const MADE: usize = 60;
+    let kind = |number: usize| [Keys::Plain, Keys::WithPartition][number % 2];
+    async fn find(made: &Collection, user: &str) -> Option<Vec<u8>> {
+        match made.keys() {
+            Keys::Plain => value(made, user).await,
+            Keys::WithPartition => value(made, (user, "one")).await,
+        }
+    }
+    for seed in 0..3 {
+        let disks = new_disks(3);
+        let database = open(&disks, some_cache(seed)).await.unwrap();
+        let database = Arc::new(database);
+        let tasks: Vec<_> = (0..12)
+            .map(|task| {
+                let database = Arc::clone(&database);
+                tokio::spawn(async move {
+                    let mut saved = Vec::new();
+                    for round in 0..40 {
+                        let number = (task * 7 + round) % MADE;
+                        let name = format!("made {number}");
+                        let made = database.create_collection(&name, kind(number)).await;
+                        let made = made.unwrap();
+                        let user = format!("user{task}-{round}");
+                        let text = format!("{name} {user}").into_bytes();
+                        let changes = match kind(number) {
+                            Keys::Plain => set(&made, &user, text.clone()),
+                            Keys::WithPartition => set(&made, (&user, "one"), text.clone()),
+                        };
+                        database.commit(changes).await.unwrap();
+                        assert_eq!(find(&made, &user).await.as_ref(), Some(&text));
+                        saved.push((name, user, text));
+                    }
+                    saved
+                })
+            })
+            .collect();
+        let mut saved = Vec::new();
+        for task in tasks {
+            saved.extend(task.await.unwrap());
+        }
+        let disks = pull_the_plug(&disks, &mut Random(seed));
+        drop(database);
+
+        let database = open(&disks, some_cache(seed)).await.unwrap();
+        assert_eq!(database.collections().len(), MADE);
+        // Each object is in its own collection only.
+        for (at, (name, user, text)) in saved.iter().enumerate() {
+            let made = database.collection(name).unwrap();
+            assert_eq!(find(&made, user).await.as_ref(), Some(text));
+            let other = database.collection(&saved[(at + 1) % MADE].0).unwrap();
+            assert!(other.name() == name || find(&other, user).await.is_none());
+        }
+        database.close().await;
+    }
+}
+
+/// The most that there can be are found at once, and also given to a disk that has an older list. One
+/// more is refused, and nothing is written.
 #[tokio::test]
 async fn there_can_be_ten_thousand_collections() {
     const COUNT: u32 = 10_000;
-    let mut disks = new_disks(1);
+    let disks = new_disks(2);
     drop(Quiet::open(&disks, false).unwrap());
     let name = |number: u32| format!("collection {number}");
     let mut file = file_of(&disks[0]);
-    file.members.next_collection = CollectionNo(COUNT);
+    file.next_collection = CollectionNo(COUNT);
     let entry = |number| Entry {
         number: CollectionNo(number),
         keys: Keys::WithPartition,
         name: name(number).into(),
     };
-    file.members.collections = (1..COUNT).map(entry).collect();
+    file.collections = (1..COUNT).map(entry).collect();
+    file.version += 1;
     write(&disks[0], 1, &file).unwrap();
-    disks.push(FakeDisk::new(9));
     let start = Instant::now();
     let database = open(&disks, Options::default()).await.unwrap();
     let last = name(COUNT);
@@ -666,7 +700,7 @@ fn numbers_can_run_out() {
     let disks = new_disks(1);
     drop(Quiet::open(&disks, false).unwrap());
     let mut file = file_of(&disks[0]);
-    file.members.next_collection = CollectionNo(u32::MAX - 1);
+    file.next_collection = CollectionNo(u32::MAX - 1);
     write(&disks[0], 1, &file).unwrap();
     let mut database = Quiet::open(&disks, false).unwrap();
     let last = database.create("last", Keys::Plain).unwrap();

@@ -1,8 +1,7 @@
 //! Objects that nobody needs any more. Every step is done by hand, on stores without threads.
 
+mod crashes;
 mod steps;
-
-pub(super) use steps::stopping;
 
 use std::collections::BTreeSet;
 
@@ -14,14 +13,14 @@ use staticdb_types::{KeyId, split_key};
 /// Which collections are gone, and from which number on. What comes after the group of a key, up to
 /// `/`, is its collection. Keys without a group are always needed.
 ///
-/// It does what a database does: it deletes a collection, tells it to all stores, and forgets it once
-/// they all say that nothing of it is left.
+/// It does what a database does: it deletes a collection, tells it to the store, and forgets it once
+/// the store says that nothing of it is left.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Gone {
     pub(super) number: ClearingNo,
     collections: BTreeMap<Key, ClearingNo>,
     /// A database does not know these any more. So if anything of them turned up again, it would stay
-    /// for ever. No store may have any of it, whatever it says.
+    /// for ever. The store may not have any of it, whatever it says.
     forgotten: BTreeSet<Key>,
 }
 
@@ -67,7 +66,7 @@ impl Gone {
         store.clear_out(self.number, self.function());
     }
 
-    /// Forgets what all stores have cleared out, and gives how many collections that were.
+    /// Forgets what the store has cleared out, and gives how many collections that were.
     pub(super) fn forget(&mut self, cleared: ClearingNo) -> usize {
         let done = self.collections.extract_if(.., |_, gone| *gone <= cleared);
         let done: Vec<_> = done.map(|(collection, _)| collection).collect();
@@ -83,7 +82,7 @@ pub(super) fn unneeded(store: &Store, gone: &Gone, number: ClearingNo) -> usize 
     let (mut count, mut large) = (0, BTreeSet::new());
     for (key, owner) in everything(store.shared()) {
         match gone.is_needed_at(number, &key) {
-            true => large.extend(owner.map(|owner| (store.hasher().id(&key).0, owner.0))),
+            true => large.extend(owner.map(|owner| (store.shared().hasher.id(&key).0, owner.0))),
             false => count += 1,
         }
     }

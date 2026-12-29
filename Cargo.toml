@@ -16,7 +16,6 @@ staticdb = { path = "crates/staticdb" }
 staticdb-bitmap = { path = "crates/staticdb-bitmap" }
 staticdb-disk = { path = "crates/staticdb-disk" }
 staticdb-files = { path = "crates/staticdb-files" }
-staticdb-joint = { path = "crates/staticdb-joint" }
 staticdb-store = { path = "crates/staticdb-store" }
 staticdb-types = { path = "crates/staticdb-types" }
 

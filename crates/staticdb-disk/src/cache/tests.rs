@@ -106,12 +106,6 @@ fn compare(seed: u64, limit: usize, most: usize) -> [usize; 3] {
                 too_slow += usize::from(since != cache.now());
                 cache.keep(&hasher.with_hashes(&key), commit, &stored, since);
             }
-            5 if random.chance(5) => {
-                let half = |key: &[u8]| hasher.hash(key) < KeyHash(1 << 63);
-                cache.change().retain(half);
-                let all = cache.objects();
-                assert!(all.iter().all(|(key, ..)| half(key)));
-            }
             _ => {
                 let expected = newest.get(&key);
                 match cache.get(&hashed, commit) {
@@ -292,7 +286,6 @@ fn without_a_limit_nothing_is_kept() {
     let key = key.with_hashes(b"a");
     cache.keep(&key, CommitNo(1), &small(b"1"), cache.now());
     cache.change().set(&key, CommitNo(2), None);
-    cache.change().retain(|_| false);
     assert_eq!((cache.find(b"a"), cache.objects()), (None, Vec::new()));
 }
 

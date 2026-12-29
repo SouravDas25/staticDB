@@ -1,7 +1,6 @@
 mod buffers;
 mod clearing;
 mod full;
-mod moves;
 mod space;
 mod streams;
 mod versions;
@@ -16,7 +15,7 @@ use super::*;
 use crate::changes::Upload;
 use crate::compaction::Limits;
 use crate::space::Reserve;
-use crate::store::testing::{waiting, with_cache};
+use crate::store::testing::with_cache;
 use crate::store::{Settings, Value};
 use crate::stream::ValueStream;
 use staticdb_files::fake::{FakeDisk, Fault};
@@ -101,8 +100,7 @@ impl Store {
         let result = async {
             self.store.prepare(&mut changes, &[], &self.buffers).await?;
             let place = self.store.place().await?;
-            let (reply, result) = oneshot::channel();
-            self.store.send(changes, Ticket::Own(reply), Some(place));
+            let result = self.store.send(changes, place);
             result.await.expect("the writer answers")
         };
         self.count_refused(result.await)
@@ -130,15 +128,14 @@ impl Store {
     }
 
     async fn get(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> Result<Option<Object>, Error> {
-        self.store.get(key.as_ref()).await.map(here)
+        self.store.get(key.as_ref()).await
     }
 
     async fn get_stream(
         &self,
         key: &(impl AsRef<[u8]> + ?Sized),
     ) -> Result<Option<ValueStream>, Error> {
-        let stream = self.store.get_stream(key.as_ref(), &self.buffers);
-        stream.await.map(here)
+        self.store.get_stream(key.as_ref(), &self.buffers).await
     }
 
     async fn compact(&self) -> Result<(), Error> {
@@ -173,22 +170,20 @@ impl Store {
     }
 }
 
-fn here<T>(found: Found<T>) -> Option<T> {
-    match found {
-        Found::Here(value) => value,
-        Found::Elsewhere => panic!("it has all keys"),
-    }
-}
-
 fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<(), Error>>) {
     commit_job(set(key, value))
 }
 
 fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<(), Error>>) {
     let (reply, result) = oneshot::channel();
-    let ticket = Ticket::Own(reply);
-    let place = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    (Job::Commit(waiting(changes, ticket), Some(place)), result)
+    let waiting = Waiting::new(changes, Ticket::Own(reply));
+    (Job::Commit(waiting, a_place()), result)
+}
+
+/// A place in no queue at all.
+fn a_place() -> QueuePlace {
+    let places = Arc::new(Semaphore::new(1));
+    places.try_acquire_owned().unwrap()
 }
 
 /// One check. `None` means that there has to be no object.
@@ -281,7 +276,7 @@ fn waiting_commits_share_one_flush() {
         let key = format!("key{i}");
         assert!(matches!(
             store.shared().get(key.as_bytes()),
-            Ok(Answer::Known(Found::Here(Some(_))))
+            Ok(Answer::Known(Some(_)))
         ));
     }
 }
@@ -384,7 +379,7 @@ async fn commit_from_many_tasks(store: &Arc<Store>, round: u64) -> Vec<(Key, Vec
                     } else {
                         let key = &last[0].0;
                         let found = store.store.get_with_version(key).await;
-                        let version = here(found.unwrap()).map(|(_, version)| version);
+                        let version = found.unwrap().map(|(_, version)| version);
                         let saved = store.save_if(changes, check(key, version)).await;
                         assert_ne!(Some(saved.unwrap()), version);
                     }
@@ -530,7 +525,7 @@ async fn endless_writer() {
     let pair = pair();
     let read_version = async || {
         let found = store.store.get_with_version(&pair[0]).await.unwrap();
-        here(found).map(|(_, version)| version)
+        found.map(|(_, version)| version)
     };
     let mut version = read_version().await;
     for round in 0..=u64::MAX {

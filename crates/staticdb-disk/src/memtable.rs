@@ -7,7 +7,7 @@ use std::ops::Bound;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use crate::stored::Stored;
-use staticdb_types::{CommitNo, HashRange, Key, KeyHash, Version};
+use staticdb_types::{CommitNo, Key, KeyHash, Version};
 
 /// How many changes are added before readers get a turn.
 const TURN: usize = 256;
@@ -69,10 +69,6 @@ impl Ord for dyn Sorted + '_ {
         self.target().cmp(&other.target())
     }
 }
-
-/// The newest change to each key, with the number of its commit. `None` means that the key
-/// was deleted.
-pub type Newest = BTreeMap<(KeyHash, Key), (CommitNo, Option<Stored>)>;
 
 /// Holds every change it was given, so that readers can ignore those that are newer
 /// than what they are looking for.
@@ -152,31 +148,6 @@ impl Memtable {
             last = Some(place);
         }
         Ok(())
-    }
-
-    /// Adds the newest change to each key in this range that is not newer than `limit`, unless
-    /// there is a newer one already.
-    pub fn newest_in(&self, range: HashRange, limit: CommitNo, newest: &mut Newest) {
-        let from = Place {
-            hash: range.first,
-            key: Key::default(),
-            commit_no: Reverse(limit),
-        };
-        let table = self.read();
-        for (place, stored) in table.changes.range(from..) {
-            if place.hash > range.last {
-                break;
-            }
-            let commit_no = place.commit_no.0;
-            if commit_no > limit {
-                continue;
-            }
-            let entry = newest.entry((place.hash, place.key.clone()));
-            let known = entry.or_insert_with(|| (commit_no, stored.clone()));
-            if known.0 < commit_no {
-                *known = (commit_no, stored.clone());
-            }
-        }
     }
 
     pub fn is_empty(&self) -> bool {

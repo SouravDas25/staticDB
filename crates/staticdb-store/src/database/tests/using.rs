@@ -171,8 +171,7 @@ async fn a_commit_has_one_partition_key() {
 
     // Not even two partition keys in the same partition can be together. Then it would only be up to
     // chance which commits work.
-    let store = &database.router;
-    let partition = |key: &str| store.route(key.as_bytes()).partition();
+    let partition = |key: &str| database.router.partition(key.as_bytes());
     let first = partition("user1");
     let mut others = (0..).map(|number| format!("other{number}"));
     let same = others.find(|key| partition(key) == first).unwrap();
