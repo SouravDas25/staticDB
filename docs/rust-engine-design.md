@@ -641,7 +641,7 @@ let order: Option<Order> = orders.get(("user1", "order-17")).await?;
 - **There are no data types any more.** What a photo is, the program knows, or it saves that in a struct
   next to it.
 
-### Python
+### Python package
 
 The package `staticdb` has the same API as Rust, with dataclasses instead of structs:
 
@@ -730,143 +730,195 @@ A review on 2026-12-27 left these to be decided:
 
 ## Planned: simpler commands and API
 
-Decided on 2026-12-29, and not built yet. The first command line and API worked, but looked bad: keys had to be
-written twice, there were too many words to learn, and nothing could be listed. Until this is built, the
-sections [Structs](#structs), [Python](#python), [Library API](#library-api) and [Command line](#command-line)
-describe what there is.
+Decided on 2026-12-29, and not built yet. The first command line and API worked, but were confusing: keys had to be
+written twice, nobody could see which value was what, and nothing could be listed. Until this is built, the sections
+[Structs](#structs), [Python package](#python-package), [Library API](#library-api) and [Command line](#command-line) describe what
+there is.
 
-Three ideas:
-
-1. **A collection knows its key fields.** `user/id` means that `user` is the partition key and `id` the key. So the
-   address of an object always comes from the object itself.
-2. **The same words everywhere.** `put`, `get`, `list` and `delete` do the same in Rust, in Python and on the command
-   line, for objects and for files. The HTTP server can use them too.
-3. **Listing.** All orders of a user, or everything in a collection.
-
-### New command line
+**Every command is one sentence:** what to do, on which collection, which one, and what changes.
 
 ```
-> create orders user/id
-> put orders {"user": "user1", "id": "order-17", "price": 50}
-> get orders user1/order-17
-{"user": "user1", "id": "order-17", "price": 50}
-> list orders user1
-{"user": "user1", "id": "order-16", "price": 20}
-{"user": "user1", "id": "order-17", "price": 50}
-> delete orders user1/order-17
-
-> create photos user/name files
-> put photos user1/beach.jpg C:/pictures/beach.jpg
-> list photos user1
-user1/beach.jpg  2104332 bytes
-> get photos user1/beach.jpg C:/copy.jpg
+update orders where user = user1, order_id = 17 set price = 60
 ```
 
-| Command | Effect | Today |
-|---|---|---|
-| `new` | Makes a database, only directly after the folders | Same |
-| `list` | All collections, with their key fields | `collections` |
-| `create <collection> <keys> [files]` | Creates a collection. The keys are `user/id`, or only `id` | `create <collection> [partition-key]` |
-| `drop <collection> forever` | Deletes a collection | Same |
-| `put <collection> <object>` | Saves an object. Its address comes from its fields | The address had to be written too |
-| `put <collection> <address> <file>` | Copies a file into the database | `upload` |
-| `get <collection> <address>` | Shows an object, or how large a file is | Same |
-| `get <collection> <address> <file>` | Copies a file out of the database | `download` |
-| `list <collection> <partition key>` | Everything with this partition key, sorted by key | New |
-| `list <collection>` | Everything in a collection. It reads the whole database | New |
-| `delete <collection> <address>` | Deletes an object or a file | Same |
-| `status` | How full each folder is | `stores` |
-| `compact`, `help`, `quit` | | Same |
+- **A collection is only a name,** like `orders`. It knows which fields are its partition key and its ID.
+- **Every value has its name,** the partition key and the ID too. So nothing depends on the order.
+- **The same words** in the shell, in Python and in Rust: `insert`, `get`, `update` and `delete`.
 
-- **An address is written like a path.** Only the first `/` divides it, so `user1/2026/beach.jpg` is the file
-  `2026/beach.jpg` of `user1`. If the collection has just a key, nothing is divided. A `/` or a space in quotes
-  belongs to the name: `"a/b"/order-17`.
-- **`put` tells objects and files apart** by the collection, not by looking at the bytes. An object without its key
-  fields, or with a key that is not text, is refused.
-- **A long list** stops after 100 lines in the shell and says how to go on: `list orders user1 after order-117`. As a
-  single command, `staticdb my-data list orders user1` gives everything, one object on each line, so other
-  programs can read it.
+Two other styles were dropped: paths like `orders/user1/order-17`, because nobody could tell what the parts are, and real
+SQL, because it promises searches and joins that would read everything.
 
-### New API
+### Commands
+
+| Command | Effect |
+|---|---|
+| `create orders with partition key = user, id = order_id number` | Makes a collection |
+| `create users with id = name` | The same without a partition key |
+| `create photos for files with partition key = user, id = name` | Makes a collection for files |
+| `insert orders user = user1, order_id = 17, price = 50` | Adds an object. If there is one already, that is an error |
+| `get orders where user = user1, order_id = 17` | Shows one object |
+| `get orders where user = user1` | Shows all of this partition key, sorted by ID |
+| `get orders` | Shows everything. It reads the whole database |
+| `update orders where user = user1, order_id = 17 set price = 60` | Changes these fields and leaves the others |
+| `delete orders where user = user1, order_id = 16` | Deletes one object |
+| `insert photos user = user1, name = beach.jpg from C:/beach.jpg` | Copies a file into the database |
+| `get photos where user = user1, name = beach.jpg to C:/copy.jpg` | Copies it out. It never replaces a file |
+| `begin`, `commit`, `rollback` | Several changes, all or nothing |
+| `drop orders forever` | Deletes a collection. Without the last word, it only says what would happen |
+| `show collections` | All collections, with their partition key and ID |
+| `show status` | How full each folder is |
+| `compact`, `help`, `quit` | As before |
+
+**How a sentence is read**
+
+- `where` and `set` can come in any order. Between two values is a comma or the word `and`. A `;` at the end does no harm.
+- Quotes are needed around spaces, commas and `=`: `name = "Anna B"`. Single and double quotes are the same. A quote inside
+  is written twice.
+- `50` is a number, `true` and `false` are what they are, `null` is nothing, `[1, 2]` and `{"city": "Dublin"}` are JSON, and
+  everything else is text. In quotes, it is always text: `zip = "01234"`. For the partition key and the ID, the collection
+  knows whether they are text or numbers.
+- Only `=` works after `where`, and only with the partition key and the ID. `where price = 50` is refused.
+
+**What it refuses, and what it says**
+
+| Sentence | Answer |
+|---|---|
+| `get order where user = user1` | There is no collection order. Did you mean orders? |
+| `get orders where order_id = 17` | Say which user too: where user = ..., order_id = ... |
+| `get orders where price = 50` | orders can only be searched by user and order_id, not by price. |
+| `insert orders user = user1, order_id = 17, price = 5` | There is one already with user = user1, order_id = 17. To change it, use update. |
+| `update orders where user = user1, order_id = 17 set price = cheap` | price is a number, so cheap does not fit. |
+| `update orders ... set order_id = 5` | order_id cannot change, because it says which one it is. |
+| `delete orders where user = user1` | Say which one: where user = ..., order_id = ... |
+
+An `update` compares with the value that the field has now. It can add a field, and change one that is `null`.
+
+**In the shell,** several objects are shown as a table and a single one as a list of its fields. After 100 rows, it waits for
+Enter before it shows more. Between `begin` and `commit`, `get` shows what is saved, without the changes that wait.
+
+**From the command line of the computer,** the whole sentence goes in double quotes, because PowerShell takes the commas out
+otherwise. Inside of it, single quotes work everywhere: `"get users where name = 'Anna B'"`.
+
+```
+staticdb my-data new
+staticdb my-data "get orders where user = user1, order_id = 17"
+staticdb my-data --json "get orders where user = user1"       # one object in each line
+staticdb my-data < commands.txt                                 # ends at the first problem
+```
+
+### New functions in Python
 
 ```python
 @dataclass
-class Order:
-    user: PartitionKey[str]
-    id: Key[str]
+class Order:                    # a normal class, nothing is marked
+    user: str
+    order_id: int
     price: int
 
 with staticdb.open("my-data") as db:
-    orders = db.collection("orders", Order)       # made if it is not there yet
-    orders.put(order)
-    order = orders.get("user1", "order-17")       # None if there is none
-    for order in orders.list("user1"):
-        ...
-    orders.delete("user1", "order-17")
+    orders = db.collection("orders", Order, partition_key="user", id="order_id")
 
-    photos = db.files("photos", "user/name")
-    photos.put("user1", "beach.jpg", file)        # bytes or an open file
-    with photos.get_stream("user1", "beach.jpg") as photo:
+    orders.insert(Order(user="user1", order_id=17, price=50))
+    order = orders.get(user="user1", order_id=17)             # None if there is none
+    for order in orders.list(user="user1"):                   # without user: everything
         ...
-    for address, size in photos.list():           # without a partition key: everything
+    orders.update(user="user1", order_id=17, set={"price": 60})
+    was_there = orders.delete(user="user1", order_id=16)
+
+    photos = db.files("photos", partition_key="user", id="name")
+    photos.insert(file, user="user1", name="beach.jpg")       # bytes or an open file
+    data = photos.get(user="user1", name="beach.jpg")         # or get_stream
+    for photo in photos.list(user="user1"):                   # {"user": ..., "name": ..., "size": ...}
         ...
 
-    with db.together() as t:                      # all or nothing, saved at the end
-        t.put(orders, order)
-        t.delete(orders, "user1", "order-16")
-        t.put(photos, "user1", "beach.jpg", file)
+    with db.transaction() as t:                               # saved at the end, or not at all after an error
+        t.delete(orders, user="user1", order_id=16)
+        t.insert(orders, order)
 ```
+
+- **`collection` finds a collection or makes it.** If it is there already, the two names can be left out. If they are given
+  and are other ones, that is an error right away. Today, a program with the wrong fields would only find nothing.
+- **The types of the keys** come from the class: `str`, `int` or `bytes`. `files` has text, or another type with
+  `id=("photo_id", int)`.
+- **`put(order)`** saves an object whether it is there or not, like today. It is only for programs.
+- **`get_with_version` and `replace`** stay for changes that depend on the old value, like adding 1.
+- **New errors:** `ExistsError` from `insert`, and `NotFoundError` from `update`.
+- `Key`, `PartitionKey`, `Changes`, `create_collection`, `create_files` and `delete_collection` go away. The last one is
+  `db.drop("orders")` now.
+
+### New functions in Rust
 
 ```rust
-let orders = db.collection::<Order>("orders").await?;
-orders.put(&order).await?;
-let order = orders.get(("user1", "order-17")).await?;
-let mut list = orders.list("user1");
-while let Some(order) = list.next().await? { /* ... */ }      // list_all() for the whole collection
+#[derive(Serialize, Deserialize, Record)]
+struct Order {
+    #[partition_key]
+    user: String,
+    #[id]
+    order_id: u64,
+    price: u32,
+}
 
-let mut t = db.together();
-t.put(&orders, &order)?;
-t.delete(&orders, ("user1", "order-16"))?;
-t.save().await?;
+let orders = db.collection::<Order>("orders").await?;
+orders.insert(&order).await?;
+let order = orders.get(("user1", 17)).await?;
+let mut all = orders.list("user1");
+while let Some(order) = all.next().await? { /* ... */ }      // list_all() for everything
+orders.update(("user1", 17), |order| order.price = 60).await?;
+let was_there = orders.delete(("user1", 16)).await?;
+
+let mut t = db.transaction();
+t.insert(&orders, &order)?;
+t.delete(&orders, ("user1", 16))?;
+t.commit().await?;
 ```
 
-| New | Today |
-|---|---|
-| `collection`, `files` | `create_collection` and `collection`, `create_files` and `files` |
-| `get("user1", "order-17")` in Python | `get(("user1", "order-17"))` |
-| `list` | |
-| `together` | `Changes` and `commit`. In Python, an error inside of `with` means that nothing is saved |
+Rust has no arguments with names. So the struct marks its keys, the partition key comes first, and the compiler checks their
+types. The function in `update` can run more than once. The macro refuses a key that is saved under another name.
 
-- **`collection` finds a collection or makes it.** If there is one with other key fields, or one with files, that is
-  an error right away. Today, a program with the wrong fields would only find nothing. A new one cannot be
-  made while an SSD is missing.
-- **The parts of an address stay apart in programs.** Python takes them one after the other, and Rust as a pair. They
-  are never put together as `user1/order-17`, because a user called `a/b` would then lead to the wrong object.
-- **The names come from the struct.** `#[partition_key]` and `#[key]` in Rust, and `PartitionKey` and `Key` in Python, stay.
-  The macro refuses a key field that is saved under another name.
-- **The same as today:** `replace` and versions, streams, `delete_collection`, and all errors.
+### How the commands work inside
+
+Most of it is there already. The new functions use the [versions](#two-saves-at-the-same-time) of objects:
+
+| Function | What happens |
+|---|---|
+| `insert` | A commit with the check that there is no such object. The disk can do that already |
+| `update` | Reads the object with its version, changes the fields, and saves it only if it still has this version. If somebody else was faster, it does all that again |
+| `delete` | The same way, so it can say whether there was one |
+| `put` | Checks nothing |
+
+- **Two people change the same order at once.** One changes the price and the other the address. Both changes are kept, because
+  the slower one starts again with the newer order.
+- **In a transaction,** `insert` checks at the end, and `update` reads right away. If something was changed meanwhile, nothing is
+  saved, and the program gets `ChangedError` or `ExistsError` and can do it all again. Everything needs the same partition key,
+  and what does not is refused at once.
+- **If the answer never arrives,** an `insert` can have worked. Trying it again then says that there is one already.
+- **`update` in Python** checks the new object against the class before it is saved, like `put`.
+
+**Numbers as keys.** A partition key or ID can be a whole number between -2^63 and 2^63 - 1. It is saved as 8 bytes, highest byte
+first, with the top bit flipped. A larger one is refused. So the order of the bytes is the order of the numbers, and 9 comes before 10. Nothing else
+in a [key](#from-a-key-to-its-data) changes. The number 5 and the text `5` are different partition keys.
 
 ### Listing
 
-On an SSD, objects are sorted by the hash of the partition key, then by partition key, collection and key. So all orders of
-a user already lie next to each other in each table, sorted by key. Listing them reads that part of
-every table and of the memory, and merges it like merging tables does.
+On an SSD, objects are sorted by the hash of the partition key, then by partition key, collection and ID. So all orders of a
+user already lie next to each other in each table, sorted by ID. Listing them reads that part of every table and of the
+memory, and merges it like merging tables does.
 
-- **In parts.** Each part has up to 1,000 objects or 256 KiB. It is read by a disk thread and copied, and then nothing is
-  held any more. The next part starts after the last key. So a slow reader keeps no table and no memory busy,
-  and a list of any length needs little memory.
-- **What a list promises.** Everything that is there all the time comes exactly once. What is saved or deleted meanwhile
-  can be in it or not. It is not a picture of one moment, so a commit can be in it by half.
-- **Never incomplete without saying so.** A damaged table, an object that does not fit the struct, a closed database or a
-  deleted collection ends the list with an error. If a folder is missing, the list of a whole collection fails before
-  it begins.
-- **The order** is that of the bytes of the key: `order-10` comes before `order-9`.
-- **Files** are listed with their address and size, without reading them. Objects over 256 KiB are read one by one.
+- **In parts.** Each part has up to 1,000 objects or 256 KiB. It is read by a disk thread and copied, and then nothing is held
+  any more. The next part starts after the last ID. So a slow reader keeps no table and no memory busy, and a list of any
+  length needs little memory.
+- **What a list promises.** Everything that is there all the time comes exactly once. What is saved or deleted meanwhile can be
+  in it or not. It is not a picture of one moment, so a transaction can be in it by half.
+- **Never incomplete without saying so.** A damaged table, an object that does not fit the class, a closed database or a
+  dropped collection ends the list with an error. If a folder is missing, the list of a whole collection fails before it
+  begins.
+- **Text is sorted by its bytes,** so `order-10` comes before `order-9`.
+- **Files** are listed with their size, without reading them. Objects over 256 KiB are read one by one.
 - **The cache** is used, but not filled, so a long list does not push out what is read often.
-- **A whole collection** has no such place, because the partition keys of all collections are mixed. So it reads
-  everything on every SSD, one after the other, and leaves out what belongs to others. With 1 TB, that takes
-  many minutes. It is fine for small databases, for the shell and for copying everything, and nothing that a
-  program should do for each request. Its order is not useful, but always the same.
+- **A whole collection** has no such place, because the partition keys of all collections are mixed. So `get orders` reads
+  everything on every SSD, one after the other, and leaves out what belongs to others. With 1 TB, that takes many
+  minutes. It is fine for small databases, for the shell and for copying everything, and nothing that a program should
+  do for each request.
 
 The layer of the disk gets one new function. It still knows only bytes:
 
@@ -875,29 +927,41 @@ The layer of the disk gets one new function. It still knows only bytes:
 disk.list(start, after).await?;      // one part: keys with their values, or with the size of large ones
 ```
 
-### What changes in the files
+### Who does what
 
-Only the list of collections in [`STORE`](#store-file). For each collection, it gets whether it has objects or files, and the
-names of its one or two key fields. Files get format version 10, and databases made before cannot be opened.
-Where objects are and what they look like stays the same.
+| Crate | New |
+|---|---|
+| `staticdb-disk` | `list` |
+| `staticdb-store` | Collections with the names and types of their keys, numbers in keys, lists over all disks |
+| `staticdb`, `staticdb-derive` | The new functions, and `#[id]` |
+| `staticdb-python` | Arguments with names, normal classes |
+| `staticdb-cli` | Reads the sentences, shows tables |
+
+**The files.** Only the list of collections in [`STORE`](#store-file) changes. For each collection, it has the number, whether it holds
+objects or files, whether it is being deleted, and for its one or two keys the name and the type: text, number or bytes. Files get
+format version 10, and databases made before cannot be opened.
+
+**The HTTP server** can use the same names later: `GET /orders?user=user1&order_id=17`.
 
 ### Steps for this
 
 From the bottom up, each with its own tests and pull request:
 
-12. **Listing in a disk.** Done when a list agrees with a simple model, while others save, tables are merged and the disk
-    fails.
-13. **The store.** The collections know their key fields, and lists go over all disks. Format version 10.
-14. **The API** in Rust and Python, with the new words.
-15. **The command line** with the new commands, and the new README.
+12. **Listing in a disk.** Done when a list agrees with a simple model, while others save, tables are merged and the disk fails.
+13. **The store.** Names and types of keys, numbers, and lists over all disks. Format version 10. Done when the tests with random
+    databases use numbers and lists too.
+14. **Rust and Python.** The new functions. Done when many threads insert and update the same objects, and no change gets lost.
+15. **The command line.** The sentences and tables, and the new README. Done when every sentence in this section is a test, the ones
+    that are refused included.
 
 ### Left out for now
 
-- Keys that are numbers.
-- A command that changes one field, and a function that reads, changes and saves an object in one go.
-- Lists from the last key to the first, or only between two keys.
-- A faster list of a whole collection. For that, objects would have to be sorted by collection first, which
-  changes much inside the disk.
+- Searching other fields, and `<` or `>`.
+- Changing a field inside of another one, and removing a field.
+- Changing or deleting several objects with one sentence.
+- How many objects a collection has. Nobody counts them.
+- A faster list of a whole collection. For that, objects would have to be sorted by collection first, which changes much inside
+  the disk.
 
 ## Partitions
 
@@ -2022,7 +2086,7 @@ two steps, but they are the hardest.
 8. **Command-line shell.** Done, except for listing keys, which comes with step 7.
 9. **HTTP server.** The requests above, with login and encrypted connections.
    Done when the streaming tests below pass and the shell can use a remote database.
-10. **Python package and cleanup.** The [package](#python) for a database on the same machine is done. What is
+10. **Python package and cleanup.** The [package](#python-package) for a database on the same machine is done. What is
     left is remote access. The C++ and Django code is removed.
     Done when the README examples run in Rust, in Python and over HTTP.
 
