@@ -638,6 +638,34 @@ fn a_disk_that_cannot_read_ends_the_list() {
     }
 }
 
+/// What begins with one first field is in a few tables only, and no others are read.
+#[test]
+fn a_short_list_reads_little() {
+    let disk = FakeDisk::new(1);
+    let settings = Settings {
+        heads: 1 << 20,
+        ..SMALL
+    };
+    let (mut store, _) = open(&disk, settings).unwrap();
+    for _ in 0..2 {
+        for number in 0..300 {
+            let key = in_group(format!("user{}", number % 30), number.to_string());
+            commit_all(&mut store, [(key, vec![1; 900])]);
+        }
+        save_all(&mut store).unwrap();
+        merge_all(&store, true);
+    }
+    let level = store.shared().now().0.tables.levels[0].len();
+    assert!(level > 50, "{level}");
+    // From here on, all heads are in memory.
+    assert_eq!(all_parts(store.shared(), &everything()).unwrap().len(), 300);
+    for user in 0..30 {
+        disk.fail_reads_after(Some(12));
+        let found = all_parts(store.shared(), &field(format!("user{user}")));
+        assert_eq!(found.unwrap().len(), 10);
+    }
+}
+
 /// A table can only have commits that were there when it was saved. Everything else is damage.
 #[test]
 fn a_commit_from_the_future_ends_the_list() {
