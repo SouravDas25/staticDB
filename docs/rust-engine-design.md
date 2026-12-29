@@ -641,6 +641,37 @@ let order: Option<Order> = orders.get(("user1", "order-17")).await?;
 - **There are no data types any more.** What a photo is, the program knows, or it saves that in a struct
   next to it.
 
+### Python
+
+The package `staticdb` has the same API as Rust, with dataclasses instead of structs:
+
+```python
+@dataclass
+class Order:
+    user: PartitionKey[str]
+    id: Key[str]
+    price: int
+
+with staticdb.open("my-data") as db:
+    orders = db.create_collection("orders", Order)
+    orders.put(Order("user1", "order-17", 50))
+    order = orders.get(("user1", "order-17"))
+```
+
+- **Rust and Python read the same objects.** Both save MessagePack with the names of the fields, and a test in
+  each of them has the same fixed bytes. One thing differs: a field of type `bytes` in Python is a
+  `Vec<u8>` with `serde_bytes` in Rust.
+- **What could not be read is not saved.** Python does not check the types of fields. So `put` reads the bytes
+  once before it saves them, and gives a `StructError` if they do not fit the dataclass.
+- **Two halves.** Python turns objects into bytes, with the library `msgspec`. The other half is in Rust, uses
+  `staticdb-store` directly, and gets only bytes.
+- **Functions simply wait.** Other threads of Python go on meanwhile, and Ctrl+C works. There is no `async`
+  version. No runtime is needed: the caller itself runs the future, and sleeps until a thread of the
+  store wakes it.
+- **Errors are exceptions,** with the names of the Rust ones, like `ChangedError`. If a file that is uploaded
+  cannot be read, the program gets its own exception back.
+- **A process that was forked** cannot use a database that was opened before, because the threads are missing.
+
 ### What goes away
 
 - **Gone.** Commits over several SSDs, ranges of any size, and key groups with `{braces}`. The partition
@@ -1438,7 +1469,9 @@ let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 - **Saving while the database closes.** A commit either gets into the queue before that and is saved, or it
   gives `Unavailable` and nothing has changed.
 - **`close`** waits for the commits that are in the queues and for a collection that is just being
-  created or deleted, but never for a client. Uploads and downloads that have begun give an error.
+  created or deleted, but never for a client. Uploads and downloads that have begun give an error. Others can
+  still have the database then, and use it or close it too. When one of them has closed it, its folders are
+  free, and everything gives `Unavailable`. Its memory is free once nobody has it any more.
 
 | Operation of the database | Result |
 |---|---|
@@ -1543,11 +1576,11 @@ A Rust workspace under `crates/`. The C++ code stays in `legacy/` until step 10:
 | `staticdb-derive` | The macro that says by which fields a struct is found | Everything else | Step 6 |
 | `staticdb-cli` | Command-line shell | | Step 1 |
 | `staticdb-server` | HTTP server, later replication and cluster | | Step 9 |
-| `staticdb-python` | Python package, using PyO3 | | Step 10 |
+| `staticdb-python` | The Python package, using PyO3. Turns the objects of dataclasses into bytes and back | Where data is | Step 6 |
 
 ```
-staticdb ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-bitmap
-                   └── opens the disks, and has the list of collections
+staticdb, staticdb-python ──► staticdb-store ──► staticdb-disk ──► staticdb-files ──► staticdb-bitmap
+                                    └── opens the disks, and has the list of collections
 
 All but staticdb-bitmap also use staticdb-types.
 ```
@@ -1564,8 +1597,8 @@ Rules for the borders between the crates:
   that is hashed, and makes and reads that. One module of `staticdb-store` knows what comes after it.
 - **Data is shared as the types of `staticdb-types`,** or as handles that say nothing about what is
   behind them, such as `Upload` and `ValueStream`.
-- **Programs only use `staticdb`.** It passes on what they need from the others. Those can change at
-  any time.
+- **Programs only use `staticdb`,** or the Python package. They pass on what programs need from the others.
+  Those can change at any time.
 - **Tests that have to look inside** use the feature `testing` of the lower crates. It is never on in
   a normal build.
 
@@ -1772,10 +1805,11 @@ HTTP.
 
 | Crate | Used for | Used by |
 |---|---|---|
-| `tokio` | Channels, semaphore and `AsyncRead` in the engine. The full runtime in the server, a small one in the shell and the Python package | All |
+| `tokio` | Channels, semaphore and `AsyncRead` in the engine. The full runtime in the server, a small one in the shell | All |
 | `tokio-util` | `StreamReader` and `ReaderStream` | Server |
 | `crc32fast` | Checksums | Disk, database |
 | `siphasher` | The key hash | Types |
+| `pyo3` | Lets Python call Rust | Python package |
 | `getrandom` | The database ID, the hash secret, file markers and the start of the owner numbers | Disk |
 | `fs4` | How much space is free on the SSD, and reserving it on Linux | Disk |
 | `mimalloc` | A faster memory allocator for the unit tests | Tests of the engine and the database |
@@ -1811,8 +1845,8 @@ two steps, but they are the hardest.
    Done when it can do everything `legacy/main.cpp` was meant to do.
 9. **HTTP server.** The requests above, with login and encrypted connections.
    Done when the streaming tests below pass and the shell can use a remote database.
-10. **Python package and cleanup.** PyO3 bindings, remote access and a new README, then
-    remove the C++ and Django code.
+10. **Python package and cleanup.** The [package](#python) for a database on the same machine is done. What is
+    left is remote access and a new README. Then the C++ and Django code is removed.
     Done when the README examples run in Rust, in Python and over HTTP.
 
 **Part two: several machines**
@@ -1993,6 +2027,10 @@ These need nothing above them:
 - **Structs.** All kinds of fields there and back, empty ones and ones over 256 KiB. Fields that are added, gone
   or have another type. Structs that do not fit their collection, or whose keys are empty. The saved bytes are
   compared with fixed ones. Wrong structs do not compile, and the message says why.
+- **Python.** Objects with all kinds of fields, wrong types, versions, streams, errors, many threads, and closing
+  while others save. The example in the README is run as it is. A real program is killed, or ends without
+  closing, while eight threads save. Then everything it had confirmed is there. All of it runs with
+  Python 3.10, 3.12 and 3.14.
 - **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
   kept after closing. Closing while uploads stand still and tasks commit and read.
 
@@ -2037,14 +2075,15 @@ These need nothing above them:
 ### Still to test
 
 - **Speed with two real SSDs,** to see whether they are faster than one.
-- **Real crashes of the newer parts.** No real program was killed while a collection was created or deleted,
-  or while something was cleared out. All crashes of these are simulated.
+- **Real crashes of the newer parts.** A test in Python kills a real program while it commits. But none was
+  killed while a collection was created or deleted, or while something was cleared out. All crashes of
+  these are simulated.
 - **Clearing out a large disk.** The largest one had 1 GB. How long it takes with 1 TB, and how much that
   slows down reads that really come from the SSD, was not measured.
 - **A disk that cannot read a table** for another reason than damage leaves it alone until the next number
   or the next opening, and tells nobody.
 - **A review** of collections, opening and clearing out by somebody who did not write them.
-- **Other systems.** Nothing was tried on Linux yet.
+- **Other systems.** Nothing was tried on Linux yet, also not the Python package.
 
 ## Building on Windows
 
