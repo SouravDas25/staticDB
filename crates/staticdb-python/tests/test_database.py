@@ -70,6 +70,29 @@ def test_what_cannot_be_opened(tmp_path: Path) -> None:
             db.files("photos", id="name").put(bytes(1001), name="a")
 
 
+def test_a_config_file_has_the_folders_and_settings(tmp_path: Path) -> None:
+    config = tmp_path / "shop.toml"
+    config.write_text("""
+        largest_value = "1 KB"
+        folders = [{ path = "one", limit = "5 GB" }, { path = "two" }]
+    """)
+    with staticdb.open(config) as db:
+        assert [store.limit == 5 << 30 for store in db.stores()] == [True, False]
+        with pytest.raises(staticdb.TooLargeError):
+            db.files("photos", id="name").put(bytes(1025), name="a")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["one", "shop.toml", "two"]
+
+    with pytest.raises(staticdb.InvalidError, match="alone"):
+        staticdb.open(config, cache_memory=0)
+    with pytest.raises(staticdb.InvalidError, match="alone"):
+        staticdb.open(config, tmp_path / "one")
+    config.write_text('folders = [{ path = "one", limit = 5 }]')
+    with pytest.raises(staticdb.ConfigError, match="shop.toml, line 1: .* like \"500 GB\""):
+        staticdb.open(config)
+    with pytest.raises(staticdb.ConfigError, match="could not be read"):
+        staticdb.open(tmp_path / "other.toml")
+
+
 def test_after_closing_nothing_can_be_used(tmp_path: Path) -> None:
     db = staticdb.open(tmp_path / "db")
     orders = db.collection("orders", Order, partition_key="user", id="order_id")

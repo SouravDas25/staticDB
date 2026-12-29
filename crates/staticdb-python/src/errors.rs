@@ -19,6 +19,7 @@ create_exception!(
 errors! {
     InvalidError: "Something that was given is not allowed, such as a key, name, size or limit. Also if the \
         collection was deleted.",
+    ConfigError: "The config file cannot be used. The text says where and why.",
     TooLargeError: "The key, value or commit is over its limit.",
     StructError: "An object and its bytes do not fit together: a field has a value of another type than \
         the dataclass says, or the collection has other objects. Nothing changed.",
@@ -49,6 +50,7 @@ pub fn to_python(py: Python<'_>, error: &staticdb_store::Error) -> PyErr {
             );
         }
         E::Invalid(_) => InvalidError::new_err,
+        E::Config(_) => ConfigError::new_err,
         E::TooLarge(_) => TooLargeError::new_err,
         E::Struct(_) => StructError::new_err,
         E::NotSaved(_) => NotSavedError::new_err,
