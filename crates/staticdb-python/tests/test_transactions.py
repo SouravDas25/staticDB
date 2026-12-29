@@ -171,10 +171,12 @@ def test_an_object_can_be_changed_only_once(db: Database, orders: Collection[Ord
         t.delete(photos, user="user1", name="a")
         seconds: list[Any] = [
             lambda: t.put(orders, Order("user1", 1, 3)),
+            lambda: t.insert(orders, Order("user1", 1, 3)),
             lambda: t.update(orders, user="user1", order_id=1, set={"price": 3}),
             lambda: t.replace(orders, Order("user1", 1, 3), found[1]),
             lambda: t.delete(orders, user="user1", order_id=1),
             lambda: t.put(photos, b"new", user="user1", name="a"),
+            lambda: t.insert(photos, b"new", user="user1", name="a"),
             lambda: t.put(photos, io.BytesIO(LARGE), user="user1", name="a"),
             lambda: t.delete(photos, user="user1", name="a"),
         ]
