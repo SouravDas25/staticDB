@@ -394,7 +394,6 @@ dependencies = [
 name = "staticdb-cli"
 version = "0.1.0"
 dependencies = [
- "rmp-serde",
  "rmpv",
  "serde",
  "serde_json",
