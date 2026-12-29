@@ -14,8 +14,8 @@ dynamic = ["version"]
 dev = ["mypy", "pytest"]
 
 [tool.uv]
-# `uv run pytest` builds the package again if something in Rust has changed.
-cache-keys = [{ file = "pyproject.toml" }, { file = "../*/Cargo.toml" }, { file = "../*/src/**/*.rs" }]
+# It cannot see if one of the other crates has changed, so it always builds the package again.
+reinstall-package = ["staticdb"]
 
 [tool.maturin]
 module-name = "staticdb._native"

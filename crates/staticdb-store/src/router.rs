@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crate::problems::{VALUE_TOO_LARGE, in_store, no_answer};
-use tokio::sync::{self, oneshot, watch};
+use tokio::sync::{self, OwnedMutexGuard, oneshot, watch};
 
 use crate::changes::{self, Common};
 use crate::collections::{CollectionNo, Collections, Entry, Keys, check_name};
@@ -31,8 +31,9 @@ pub(crate) struct Router {
     largest_value: u64,
     /// The memory for all streams.
     buffers: Arc<BufferPool>,
-    /// Which collections there are, on the disks. It is locked while they are written.
-    list: Arc<sync::Mutex<List>>,
+    /// Which collections there are, on the disks. It is locked while they are written, and gone once
+    /// the database is closed. So nobody can write them after that.
+    list: Arc<sync::Mutex<Option<List>>>,
     /// The collections that can be used.
     collections: Collections,
     /// The one that is being deleted right now. Commits to it wait until that is decided.
@@ -56,7 +57,7 @@ impl Router {
             buffers,
             collections,
             closing: watch::Sender::default(),
-            list: Arc::new(sync::Mutex::new(opened.list)),
+            list: Arc::new(sync::Mutex::new(Some(opened.list))),
         })
     }
 
@@ -82,8 +83,9 @@ impl Router {
         self: &Arc<Self>,
         change: impl FnOnce(&Self, &mut List) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let mut list = Arc::clone(&self.list).lock_owned().await;
-        self.check_running()?;
+        let list = Arc::clone(&self.list).lock_owned().await;
+        let list = OwnedMutexGuard::try_map(list, Option::as_mut);
+        let mut list = list.map_err(|_| Error::Unavailable)?;
         let router = Arc::clone(self);
         let (reply, result) = oneshot::channel();
         let work = move || {
@@ -166,7 +168,7 @@ impl Router {
 
     /// Waits until no collection is being created or deleted any more, and then ends.
     pub async fn finish(&self) {
-        let _list = self.list.lock().await;
+        self.list.lock().await.take();
         self.end();
     }
 
