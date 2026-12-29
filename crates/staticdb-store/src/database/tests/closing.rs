@@ -207,9 +207,9 @@ async fn nobody_waits_for_commits_that_stand_still() {
             true => None,
             false => Some(open(&disks, some_cache(0)).await.unwrap()),
         };
-        // If the database was dropped, they keep the folders until they end. The writer would give the
-        // places back.
-        drop(places);
+        // If the database was dropped, they keep the folders until they end. Then the writer still runs,
+        // and would give the places back.
+        let _places = (!is_dropped).then_some(places);
         assert_unavailable(timeout(LIMIT, waiting).await.unwrap());
         assert_unavailable(timeout(LIMIT, large).await.unwrap());
         drop(taken);

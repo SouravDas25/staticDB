@@ -8,7 +8,7 @@ use staticdb_files::fake::{FakeDisk, Fault};
 use staticdb_files::testing::{self, SLOT, slots_for, slots_in_use};
 use staticdb_files::{Disk, PAGES, Pages, SaveError, WriteError};
 use staticdb_types::testing::{ODD_GROUP, Random, all_kinds_of_keys, in_group, joined, odd_key};
-use staticdb_types::{Key, KeyHash, KeyHasher};
+use staticdb_types::{Key, KeyHash, KeyHasher, write_short};
 
 const FIRST: CommitNo = CommitNo(1000);
 const NO_LIMIT: usize = usize::MAX;
@@ -357,6 +357,56 @@ fn nonsense_never_panics() {
     }
     assert!(errors > 1000, "{errors}");
     check(&disk, &table, &objects);
+}
+
+/// Numbers that no object can have are damage, also if they are so large that adding them up goes
+/// wrong.
+#[test]
+fn impossible_numbers_are_damage() {
+    let hasher = hasher();
+    let disk = FakeDisk::new(1);
+    let stored = Some(Stored::Small([7; 10].into()));
+    let found = Found {
+        commit_no: FIRST,
+        stored,
+    };
+    let objects = Objects::from([((hasher.hash(b"a"), (*b"a").into()), found)]);
+    let table = build(&new_pages(&disk), &objects).unwrap();
+    let raw_file = disk.open(PAGES).unwrap();
+    let longest = MAX_KEY as u64;
+    // The length of the key, the distance of the commit and the length of the value.
+    for (kind, numbers, is_good) in [
+        (1, [1, 0, 10], true),
+        (0, [1, 0, 10], false),
+        (4, [1, 0, 10], false),
+        (1, [0, 0, 10], false),
+        (1, [longest + 1, 0, 10], false),
+        (1, [1, u64::MAX, 10], false),
+        (1, [1, 0, 100], false),
+        (1, [1, 0, u64::MAX], false),
+    ] {
+        let mut data = vec![0, 0, kind];
+        for number in numbers {
+            write_short(&mut data, number);
+        }
+        data.extend_from_slice(b"a\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07");
+        data.resize(BLOCK, 0);
+        let block = testing::forged_block(&table.place, 0, &data);
+        let position = testing::position(&table.place, 0);
+        raw_file.write_all_at(&block, position).unwrap();
+        *table.head.write().unwrap() = None;
+        let mut file = disk_file(&disk);
+        let heads = Heads::new(NO_LIMIT);
+        let found = table.get(&hasher.with_hashes(b"a"), &heads, &mut file);
+        let cursor = Cursor::open(&table, &Bound::START, &hasher, &mut file);
+        match is_good {
+            true => assert!(found.unwrap().is_some() && cursor.unwrap().is_some()),
+            false => {
+                assert!(matches!(found, Err(Error::Damaged { .. })), "{numbers:?}");
+                assert!(matches!(cursor, Err(Error::Damaged { .. })), "{numbers:?}");
+            }
+        }
+    }
 }
 
 /// A table that could not be finished leaves nothing behind.

@@ -154,6 +154,7 @@ mod tests {
         write_commit_group(&mut out, 7, [(CommitNo(9), &changes)]);
         // The change follows the heads of the group and the entry.
         assert_eq!(out.len(), 40 + 7 + 2 + 32);
+        assert_eq!(out.len(), 40 + changes.size());
         assert_eq!(out[40..47], [3, 2, 0, 32, 0, 0, 0]);
         assert_eq!(&out[47..49], b"ab");
         assert_eq!(out[49..57], 77_u64.to_le_bytes());
@@ -183,6 +184,7 @@ mod tests {
         write_commit_group(&mut out, 7, [(CommitNo(9), &changes)]);
 
         assert_eq!(out.len(), 24 + 16 + 7 + 2 + 3);
+        assert_eq!(out.len(), 24 + 16 + changes.size());
         assert_eq!(out[0..8], MARKER);
         assert_eq!(out[12..16], 28_u32.to_le_bytes());
         assert_eq!(out[16..24], 7_u64.to_le_bytes());
@@ -255,6 +257,23 @@ mod tests {
         out[12] -= 1;
         out[ENTRY_HEAD + 1] = 0;
         assert_eq!(read(&out), Err("a key is empty"));
+    }
+
+    /// A delete has no value.
+    #[test]
+    fn a_change_of_an_unknown_kind_is_an_error() {
+        let mut changes = Changes::new();
+        changes.set("a", *b"b").unwrap();
+        let mut entries = Vec::new();
+        write_commits(&mut entries, [(CommitNo(1), &changes)]);
+        for kind in [0, DELETE, 4, 0xFF] {
+            entries[ENTRY_HEAD] = kind;
+            let group = Group {
+                number: 1,
+                entries: &entries,
+            };
+            assert_eq!(read_commits(&group), Err("a change is of an unknown kind"));
+        }
     }
 
     /// Bytes that pass the checksum can still be nonsense from another version. They
