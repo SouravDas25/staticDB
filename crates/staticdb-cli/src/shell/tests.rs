@@ -252,6 +252,15 @@ my-data> quit
     );
 }
 
+#[test]
+fn the_session_in_the_readme_is_true() {
+    let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md");
+    let readme = files::read_to_string(readme).unwrap();
+    let from = readme.find("my-data> ").unwrap();
+    let to = readme[from..].find("```").unwrap();
+    session(&folder("readme"), &readme[from..][..to]);
+}
+
 /// What the plan does not have word for word.
 #[test]
 fn other_problems_are_said_plainly() {
