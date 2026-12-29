@@ -50,7 +50,8 @@ flowchart LR
 1. The partition key is hashed. The first 16 bits of the hash are the **partition**. Without a partition key, the ID is
    hashed instead.
 2. A table says which store has this partition. It was made together with the database, and gives each store as many
-   partitions as fit its share of all size limits. It never changes, so no folder can be added later.
+   partitions as fit its share of all size limits. With limits of 500 GB and 250 GB, the first one gets two thirds of
+   them, so both fill up at about the same time. It never changes, so no folder can be added later.
 3. The store gets one key, made from the partition key, the number of the collection and the ID. For it, that is just
    bytes.
 
@@ -68,7 +69,7 @@ my-data/
 └── pages.dat     all data
 ```
 
-- **`pages.dat`** is divided into slots of 64 KiB, and each slot into blocks of 4 KiB with a checksum. A slot that is in
+- **`pages.dat`** is divided into slots of 64 KB, and each slot into blocks of 4 KB with a checksum. A slot that is in
   use is never written over. New data goes into free slots, and the old ones become free after that.
 - **`wal/`** is the write-ahead log. It is only read when a database is opened.
 - **`STORE`** is the same in all folders, except for the number of the store. If they differ after a crash, the newest one
@@ -98,7 +99,7 @@ sequenceDiagram
    same time cost little more than one.
 3. Only then can others see the changes, and the program gets its answer. **Nobody ever reads something that a power cut
    could still take away.**
-4. Once the memory table has 128 MiB, it is written to `pages.dat` as a **sorted table**, and its part of the log is
+4. Once the memory table has 128 MB, it is written to `pages.dat` as a **sorted table**, and its part of the log is
    deleted.
 
 `insert`, `update` and `replace` say which version of the object they are based on. The writer checks that right before
@@ -134,7 +135,7 @@ If saving is faster than merging for a long time, commits are slowed down. `comp
 
 ## Large values
 
-A value over 255 KiB gets slots of its own in `pages.dat`, and the sorted table only says which value it is. So it can
+A value over 255 KB gets slots of its own in `pages.dat`, and the sorted table only says which value it is. So it can
 be streamed, merging does not copy it, and its room is free as soon as it is deleted.
 
 An upload is written to free slots while it arrives. Nobody can see it before the commit at the end. If it breaks off,
@@ -165,17 +166,18 @@ All of this relies on the SSD keeping what it says it has flushed. More is in
 
 ## Space and memory
 
-**Space.** Each store has a limit, 80% of its disk unless another one is given. It counts as full at 90% of that limit,
-or earlier if the limit is small, because deleting and merging need some room too.
+**Space.** Each store has a limit, 80% of its disk unless the program or the [config file](./api.md#config-file) gives
+another one. It counts as full at 90% of that limit, or earlier if the limit is small, because deleting and merging need
+some room too.
 
-**Memory,** with the normal [settings](./api.md#settings):
+**Memory,** with the normal [settings](./api.md#settings). 1 GB is 1,024 MB:
 
 | What | At most | For |
 |---|---|---|
-| Memory tables | about 256 MiB | each store |
-| Cache of objects | 256 MiB, `cache_memory` | each store |
-| Indexes and filters | 512 MiB | each store |
-| Buffers of all streams | 256 MiB, `stream_memory` | the database |
+| Memory tables | about 256 MB | each store |
+| Cache of objects | 256 MB, `cache_memory` | each store |
+| Indexes and filters | 512 MB | each store |
+| Buffers of all streams | 256 MB, `stream_memory` | the database |
 
 There are also about 150 bytes for each large value, and commits that are waiting. `get` reads a large file into
 memory as a whole, so use `get_stream` for those.
@@ -203,6 +205,7 @@ Creating, dropping and opening each use a thread that ends when it is done.
 | The functions for Python | `crates/staticdb-python/python/staticdb/__init__.py` |
 | The sentences of the command line | `crates/staticdb-cli/src/sentence.rs` reads them, `shell.rs` does them |
 | How a key is made | `crates/staticdb-store/src/address.rs` |
+| The config file | `crates/staticdb-store/src/config.rs` |
 | Which store gets what | `crates/staticdb-store/src/partitions.rs`, `placement.rs`, `router.rs` |
 | The threads and queues of a store | `crates/staticdb-disk/src/worker.rs` |
 | What a store does, without threads | `crates/staticdb-disk/src/store/` |

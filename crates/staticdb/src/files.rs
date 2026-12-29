@@ -32,7 +32,7 @@ impl Files {
     /// Give the size if it is known. Then there is certain to be room for all of it, and a file that ends too
     /// early is noticed.
     ///
-    /// Unless the size is known to be under 255 KiB, it waits if too many streams are open. See
+    /// Unless the size is known to be under 255 KB, it waits if too many streams are open. See
     /// [`Options::stream_memory`](crate::Options::stream_memory).
     ///
     /// ```no_run

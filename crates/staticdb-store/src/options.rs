@@ -10,7 +10,7 @@ use crate::placement::{ByRoom, Placement};
 pub struct Folder {
     /// Where it is. It is made if it does not exist.
     pub path: PathBuf,
-    /// How many bytes the store in it may take, at least 4 GiB. It covers everything that the
+    /// How many bytes the store in it may take, at least 4 GB. It covers everything that the
     /// store writes. Without a limit, it is 80% of the disk. New values are refused some
     /// way before the limit is reached, usually at 90% of it.
     ///
@@ -37,15 +37,15 @@ impl Folder {
     }
 }
 
-/// How a database is opened.
+/// How a database is opened. All sizes are numbers of bytes, and 1 GB is 1,024 MB.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Options {
-    /// The largest value that is accepted, 1 GiB by default. Larger ones that are there
+    /// The largest value that is accepted, 1 GB by default. Larger ones that are there
     /// already can still be read.
     pub largest_value: u64,
     /// How much memory the buffers for all uploads and all downloads of large values can take
-    /// together, 256 MiB by default. Each of them uses two buffers. If too few are free, new ones
+    /// together, 256 MB by default. Each of them uses two buffers. If too few are free, new ones
     /// wait until others have ended.
     ///
     /// There are always at least two buffers, even if they take more than this. A buffer is made
@@ -53,16 +53,16 @@ pub struct Options {
     /// uploads what it downloads at the same time needs four. If all buffers belong to such tasks
     /// that have only two yet, they wait for each other for ever.
     pub stream_memory: usize,
-    /// How large each of these buffers is, 255 KiB by default. That is also how much is read or
+    /// How large each of these buffers is, 255 KB by default. That is also how much is read or
     /// written at once. It is rounded down to a multiple of 4,080 bytes. If it is less than
-    /// 255 KiB, it counts as 255 KiB, and if it is more than half of
+    /// 255 KB, it counts as 255 KB, and if it is more than half of
     /// [`stream_memory`](Self::stream_memory), as that half.
     pub stream_buffer: usize,
     /// How much memory each folder can take to keep objects that are saved already, so that reading
-    /// them again does not need the disk. It is 256 MiB by default. The ones that are not read go
-    /// first. It covers objects of up to 256 KiB with their keys, and about 170 bytes more for each.
+    /// them again does not need the disk. It is 256 MB by default. The ones that are not read go
+    /// first. It covers objects of up to 256 KB with their keys, and about 170 bytes more for each.
     /// With 0, none are kept. The newest changes are always in memory and do not count. They take
-    /// up to about 256 MiB more for each folder.
+    /// up to about 256 MB more for each folder.
     pub cache_memory: usize,
     /// Open the database although some of its folders are missing. Everything that only they
     /// could tell gives [`Error::Unavailable`](crate::Error::Unavailable). Until all of them are

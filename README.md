@@ -15,7 +15,7 @@ This is what happens when a program changes an order, and what each step is good
 ![The six steps of a save, and what each one gives you. 1: the partition key picks the SSD, so all orders of a user are
 found at once. 2: versions are compared, so no change gets lost. 3: the log is flushed before the answer, so what is saved
 survives a power cut, and all who wait share one flush. 4: memory keeps what is used often. 5: everything else is only on
-the SSD, so there can be more data than fits in memory. 6: each 4 KiB has a checksum, so damaged data is an error and not
+the SSD, so there can be more data than fits in memory. 6: each 4 KB has a checksum, so damaged data is an error and not
 a wrong answer.](./docs/benefits.svg)
 
 The numbers were measured on one Windows computer with one SSD, with objects of 100 bytes. The reads are from 256 callers
