@@ -1,13 +1,14 @@
-//! A whole database against a simple model: collections are created, commits change several objects
-//! in several of them, disks are left out or nearly full, and every life ends in a crash. In most of
-//! them, a disk fails before that.
+//! A whole database against a simple model: collections are created and deleted, commits change
+//! several objects in several of them, disks are left out or nearly full, and every life ends in a
+//! crash. In most of them, a disk fails before that.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::collections::{Quiet, Story};
 use super::*;
 use crate::address::read_back;
-use staticdb_disk::testing::{Reserve, check_slots, objects};
+use crate::collections::CollectionNo;
+use staticdb_disk::testing::{Reserve, check_slots, everything, objects};
 use staticdb_types::Key;
 use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
 
@@ -43,7 +44,10 @@ pub(super) struct Seen {
     unknown: usize,
     unknown_but_there: usize,
     created: usize,
+    pub(super) deleted: usize,
     left_out: usize,
+    /// Commits to a collection of which nobody can tell whether it is deleted.
+    pub(super) unclear: usize,
     /// Large values that were saved, and how many of them were copied to another disk before.
     pub(super) large: usize,
     copied: usize,
@@ -53,14 +57,16 @@ pub(super) struct Seen {
 }
 
 impl Seen {
-    const fn all(self) -> [usize; 10] {
+    const fn all(self) -> [usize; 12] {
         [
             self.saved,
             self.refused,
             self.unknown,
             self.unknown_but_there,
             self.created,
+            self.deleted,
             self.left_out,
+            self.unclear,
             self.large,
             self.copied,
             self.full,
@@ -74,7 +80,7 @@ pub(super) struct World {
     limits: Vec<Option<u64>>,
     seed: u64,
     random: Random,
-    collections: Story,
+    pub(super) collections: Story,
     sure: Model,
     /// Nobody knows whether these commits were saved. No two of them have the same keys, because a
     /// store with such a commit takes no others.
@@ -170,6 +176,13 @@ impl World {
         self.seen.created += usize::from(result.is_ok());
     }
 
+    pub(super) async fn delete(&mut self, database: &Database) -> Result<bool, Error> {
+        let name = self.name();
+        let result = self.collections.delete_in(database, &name).await;
+        self.seen.deleted += usize::from(matches!(result, Ok(true)));
+        result
+    }
+
     /// One commit with one partition key, in all of the collections that there are.
     pub(super) async fn commit(&mut self, database: &Database) {
         let group = self.random.below(GROUPS);
@@ -223,8 +236,17 @@ impl World {
         if changed.is_empty() {
             return;
         }
+        let mut unclear = all.iter().filter(|one| one.entry().is_closing);
+        let is_unclear = unclear.any(|one| {
+            let mut keys = changed.keys();
+            keys.any(|key| number_in(key) == one.entry().number)
+        });
         let needs_room = changed.values().any(Option::is_some);
         match database.commit(changes).await {
+            Err(Error::Unavailable) if is_unclear => self.seen.unclear += 1,
+            Ok(()) | Err(Error::ResultUnknown(_)) if is_unclear => {
+                panic!("the collection can be deleted already")
+            }
             Ok(()) => {
                 self.seen.saved += 1;
                 self.seen.copied += copied.len();
@@ -283,6 +305,11 @@ impl World {
         let quiet = Quiet::open(&self.disks, false).unwrap();
         self.collections.after_opening(&quiet.collections());
         let numbers: BTreeSet<_> = quiet.collections().iter().map(|one| one.number).collect();
+        // Only what was deleted is gone. The list was compared before.
+        self.sure.retain(|key, _| numbers.contains(&number_in(key)));
+        for changed in &mut self.maybe {
+            changed.retain(|key, _| numbers.contains(&number_in(key)));
+        }
         let mut found = Model::new();
         for (at, (store, _)) in quiet.stores.iter().enumerate() {
             check_slots(store);
@@ -321,8 +348,12 @@ impl World {
 
     /// Opens the database without one of its disks. What can be read is right, and it can be changed.
     async fn leave_one_out(&mut self) {
+        let left_out = self.random.below(self.disks.len());
+        self.leave_out(left_out).await;
+    }
+
+    pub(super) async fn leave_out(&mut self, left_out: usize) {
         let (mut some, mut limits) = (self.disks.clone(), self.limits.clone());
-        let left_out = self.random.below(some.len());
         some.remove(left_out);
         limits.remove(left_out);
         let options = Options {
@@ -333,6 +364,8 @@ impl World {
         let database = database.unwrap();
         self.seen.left_out += 1;
         assert_eq!(database.missing().len(), 1);
+        self.collections
+            .after_opening_some(&database.router.collections().all());
         for _ in 0..10 {
             self.read(&database, true).await;
             // What is not certain can be there or not, so nothing is changed on top of it.
@@ -342,7 +375,34 @@ impl World {
         }
         let result = database.create_collection("too early", Keys::Plain).await;
         assert!(matches!(result, Err(Error::Missing(_))));
+        let result = self.delete(&database).await;
+        assert!(matches!(result, Err(Error::Missing(_))));
         database.close().await;
+    }
+
+    /// After some time, nothing of the deleted collections is on any disk.
+    pub(super) async fn clear_out(&mut self) {
+        let database = self.open().await;
+        database.compact().await.unwrap();
+        database.close().await;
+        let quiet = Quiet::open(&self.disks, false).unwrap();
+        let numbers: BTreeSet<_> = quiet.collections().iter().map(|one| one.number).collect();
+        for (store, _) in &quiet.stores {
+            let all = everything(store.shared()).into_iter();
+            for (key, _) in all {
+                assert!(numbers.contains(&number_in(&key)), "a deleted object");
+            }
+        }
+        drop(quiet);
+        self.inspect();
+    }
+
+    /// One of the disks fails in one of the next steps.
+    fn plan_fault(&mut self, most: usize) {
+        let step = 1 + self.random.below(most) as u64;
+        let faults = [Fault::PowerCut, Fault::Fail, Fault::Forget, Fault::Broken];
+        let fault = faults[self.random.below(4)](step);
+        self.disks[self.random.below(self.disks.len())].plan(fault);
     }
 
     async fn live(&mut self) {
@@ -350,22 +410,25 @@ impl World {
         self.collections
             .after_opening(&database.router.collections().all());
         if self.random.chance(80) {
-            let step = 1 + self.random.below(400) as u64;
-            let faults = [Fault::PowerCut, Fault::Fail, Fault::Forget, Fault::Broken];
-            let fault = faults[self.random.below(4)](step);
-            self.disks[self.random.below(self.disks.len())].plan(fault);
+            self.plan_fault(400);
         }
         let before = self.seen.full;
         for _ in 0..self.random.below(90) {
             match self.random.below(100) {
                 0..8 => self.create(&database).await,
-                8..70 => self.commit(&database).await,
+                8..11 => drop(self.delete(&database).await),
+                11..70 => self.commit(&database).await,
                 70..94 => self.read(&database, false).await,
                 94..97 => tokio::time::sleep(Duration::from_millis(3)).await,
                 _ => drop(database.compact().await),
             }
         }
         self.seen.full_lives += usize::from(self.seen.full > before);
+        if self.random.chance(30) {
+            // Something goes wrong while a collection is deleted.
+            self.plan_fault(12);
+            let _ = self.delete(&database).await;
+        }
         // The program ends in the middle of everything that goes on in the background.
         self.disks = match self.random.chance(70) {
             true => {
@@ -379,6 +442,12 @@ impl World {
             }
         };
     }
+}
+
+/// The number of the collection in a key.
+fn number_in(key: &[u8]) -> CollectionNo {
+    let (number, _) = read_back(key).expect("only addresses are saved");
+    number
 }
 
 fn address_in<'a>(collection: &Collection, first: &'a Key, second: &'a Key) -> Address<'a> {
@@ -408,6 +477,7 @@ fn run(seed: u64) -> Seen {
         }
         world.inspect();
     }
+    runtime.block_on(world.clear_out());
     world.seen
 }
 
@@ -425,7 +495,7 @@ fn a_database_is_the_same_as_a_simple_model() {
     };
     let start = |thread: u64| {
         let seeds = seeds.clone().filter(|seed| seed % THREADS == thread);
-        seeds.fold([0; 10], |sum, seed| {
+        seeds.fold([0; 12], |sum, seed| {
             let seen = std::panic::catch_unwind(|| run(seed));
             let seen = seen.unwrap_or_else(|_| panic!("seed {seed} failed, see above"));
             std::array::from_fn(|at| sum[at] + seen.all()[at])
@@ -436,10 +506,11 @@ fn a_database_is_the_same_as_a_simple_model() {
             .map(|thread| scope.spawn(move || start(thread)))
             .collect();
         let seen = threads.into_iter().map(|thread| thread.join().unwrap());
-        seen.fold([0; 10], |a, b| std::array::from_fn(|at| a[at] + b[at]))
+        seen.fold([0; 12], |a, b| std::array::from_fn(|at| a[at] + b[at]))
     });
     println!(
-        "saved, refused, unknown, but there, created, left out, large, copied, full, lives:\n{seen:?}"
+        "saved, refused, unknown, but there, created, deleted, left out, unclear, large, copied, \
+         full, lives:\n{seen:?}"
     );
     // All of this has to happen, but not always equally often.
     assert!(seen.iter().all(|&count| count > 2), "{seen:?}");

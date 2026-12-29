@@ -4,7 +4,7 @@ use super::random::{GROUPS, World, partition_key, pull_the_plug};
 use super::*;
 use staticdb_types::testing::Random;
 
-fn block_on<T>(future: impl Future<Output = T>) -> T {
+pub(super) fn block_on<T>(future: impl Future<Output = T>) -> T {
     let mut builder = tokio::runtime::Builder::new_current_thread();
     let runtime = builder.enable_time().build().unwrap();
     runtime.block_on(future)
