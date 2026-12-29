@@ -428,7 +428,7 @@ fn a_table_is_saved_while_the_writer_looks() {
         scope.spawn(|| merge_tables_until(&done, &shared));
         let commit = |store: &mut Store, key: &str| {
             while store.must_wait() {
-                std::thread::yield_now();
+                step_aside();
             }
             Version(store.commit(&[set(key, b"1")]).unwrap())
         };

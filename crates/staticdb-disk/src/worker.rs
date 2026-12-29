@@ -1081,11 +1081,12 @@ fn commit(
     if let Err(error) = make_room(store, saver) {
         return group.into_iter().for_each(|waiting| waiting.refuse(&error));
     }
+    // Whoever gets an answer is counted by then.
+    counters.saves.fetch_add(1, Ordering::Relaxed);
     let start = Instant::now();
     store.save(group);
     let time = start.elapsed();
     let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
-    counters.saves.fetch_add(1, Ordering::Relaxed);
     counters.save_nanos.fetch_add(nanos, Ordering::Relaxed);
     pause(store.shared().backlog(), time);
 }
