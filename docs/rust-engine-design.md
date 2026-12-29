@@ -644,28 +644,23 @@ let order: Option<Order> = orders.get(("user1", "order-17")).await?;
 
 ### Python package
 
-The package `staticdb` has the same API as Rust, with dataclasses instead of structs:
-
-```python
-@dataclass
-class Order:
-    user: PartitionKey[str]
-    id: Key[str]
-    price: int
-
-with staticdb.open("my-data") as db:
-    orders = db.create_collection("orders", Order)
-    orders.put(Order("user1", "order-17", 50))
-    order = orders.get(("user1", "order-17"))
-```
+The package `staticdb` saves objects of dataclasses, which need no marks. What its functions look like is in
+[New functions in Python](#new-functions-in-python).
 
 - **Rust and Python read the same objects.** Both save MessagePack with the names of the fields, and a test in
   each of them has the same fixed bytes. One thing differs: a field of type `bytes` in Python is a
-  `Vec<u8>` with `serde_bytes` in Rust.
-- **What could not be read is not saved.** Python does not check the types of fields. So `put` reads the bytes
-  once before it saves them, and gives a `StructError` if they do not fit the dataclass.
-- **Two halves.** Python turns objects into bytes, with the library `msgspec`. The other half is in Rust, uses
-  `staticdb-store` directly, and gets only bytes.
+  `Vec<u8>` with `serde_bytes` in Rust. Both can open the same collection if the names and types of its keys and
+  what it holds are the same.
+- **What could not be read is not saved.** Python does not check the types of fields. So everything that saves an
+  object reads its bytes once before that, and gives a `StructError` if they do not fit the dataclass.
+- **Keys are checked right away,** also for a list. Their type has to be exactly the one of the collection, so
+  `True` is not the number 1. A wrong name or type is a `TypeError`.
+- **`update` keeps what it does not know.** It takes the object apart into the bytes of its fields and replaces only
+  those in `set`. So the fields of a newer program stay as they are, byte by byte.
+- **Two halves.** Python turns objects into bytes, with the library `msgspec`, and checks names and types. The other half
+  is in Rust, uses `staticdb-store` directly, and gets only keys, bytes and open files.
+- **Every change is a transaction.** `orders.put(order)` is one with a single change, so there is only one way to
+  save something.
 - **Functions simply wait.** Other threads of Python go on meanwhile, and Ctrl+C works. There is no `async`
   version. No runtime is needed: the caller itself runs the future, and sleeps until a thread of the
   store wakes it.
@@ -827,6 +822,11 @@ with staticdb.open("my-data") as db:
     orders.update(user="user1", order_id=17, set={"price": 60})
     was_there = orders.delete(user="user1", order_id=16)
 
+    if found := orders.get_with_version(user="user1", order_id=17):
+        order, version = found
+        order.price += 1
+        orders.replace(order, version)                        # ChangedError if somebody was faster
+
     photos = db.files("photos", partition_key="user", id="name")
     photos.insert(file, user="user1", name="beach.jpg")       # bytes or an open file
     data = photos.get(user="user1", name="beach.jpg")         # or get_stream
@@ -839,14 +839,22 @@ with staticdb.open("my-data") as db:
 ```
 
 - **`collection` finds a collection or makes it.** If it is there already, the two names can be left out. If they are given
-  and are other ones, that is an error right away. Today, a program with the wrong fields would only find nothing.
+  and are other ones, that is an error right away, which says what the keys really are. Before, a program with the wrong
+  fields only found nothing.
 - **The types of the keys** come from the class: `str`, `int` or `bytes`. `files` has text, or another type with
   `id=("photo_id", int)`.
-- **`put(order)`** saves an object whether it is there or not, like today. It is only for programs.
+- **Two names cannot be keys:** `set`, and `size` for files. They have another meaning in `update`, `insert` and `list`.
+- **`put(order)`** saves an object whether it is there or not. It is only for programs.
 - **`get_with_version` and `replace`** stay for changes that depend on the old value, like adding 1.
+- **A list goes on after an error.** An object that does not fit the class gives a `StructError` once, and the next call
+  gives the next object. A list never ends early without an error.
+- **A transaction works only inside of its `with` block.** After that, using it is an error, also for a thread that is too
+  late. Each object can be changed only once in it.
+- **An open file is written to the disk right away,** also in a transaction. Before that, `insert` looks if there is one
+  already. So nobody waits for a large file that cannot be saved anyway.
 - **New errors:** `ExistsError` from `insert`, and `NotFoundError` from `update`.
-- `Key`, `PartitionKey`, `Changes`, `create_collection`, `create_files` and `delete_collection` go away. The last one is
-  `db.drop("orders")` now.
+- `Key`, `PartitionKey`, `Address`, `Changes`, `Upload`, `create_collection`, `create_files` and `delete_collection` are
+  gone. The last one is `db.drop("orders")` now.
 
 ### New functions in Rust
 
