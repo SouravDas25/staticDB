@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 staticdb = { path = "crates/staticdb" }
 staticdb-bitmap = { path = "crates/staticdb-bitmap" }
+staticdb-derive = { path = "crates/staticdb-derive" }
 staticdb-disk = { path = "crates/staticdb-disk" }
 staticdb-files = { path = "crates/staticdb-files" }
 staticdb-store = { path = "crates/staticdb-store" }
@@ -23,7 +24,12 @@ crc32fast = "1.5.6"
 fs4 = "1.1.1"
 getrandom = "0.4.4"
 mimalloc = "3.7.3"
+proc-macro2 = "1.0.112"
+quote = "1.0.47"
+rmp-serde = "1.3.1"
+serde = "1.0.230"
 siphasher = "1.0.6"
+syn = "3.0.10"
 tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
 
 # The tests go through thousands of crashes. This makes them ten times faster.

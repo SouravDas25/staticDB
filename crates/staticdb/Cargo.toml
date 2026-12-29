@@ -12,7 +12,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+rmp-serde.workspace = true
+serde.workspace = true
+staticdb-derive.workspace = true
 staticdb-store.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

@@ -1,29 +1,60 @@
 # StaticDB
 A key-value store for any kind of data.
 
-**StaticDB is being rewritten in Rust.** The engine works: commits survive crashes, data can be
-larger than memory, large values are streamed in and out, space from replaced and deleted data is
-reused, and a size limit is never passed. Objects are in collections, which are like tables. A
-database can be spread over several SSDs. Which one has what is decided when the database is made, so
-none can be added later. There is no shell or server yet.
+**StaticDB is being rewritten in Rust.** The engine works: programs save structs and get structs back,
+commits survive crashes, data can be larger than memory, large files are streamed in and out, space
+from replaced and deleted data is reused, and a size limit is never passed. Objects are in
+collections, which are like tables. A database can be spread over several SSDs. Which one has what is
+decided when the database is made, so none can be added later. There is no shell or server yet.
 See the [design and plan](./docs/rust-engine-design.md).
 
+A program needs these two, and any async runtime:
+
+```toml
+[dependencies]
+staticdb = { git = "https://github.com/SouravDas25/staticDB" }
+serde = { version = "1", features = ["derive"] }
+```
+
 ```rust
-use staticdb::{Changes, DataType, Database, Keys};
+use serde::{Deserialize, Serialize};
+use staticdb::{Changes, Database, Keys, Record};
+
+#[derive(Serialize, Deserialize, Record)]
+struct Order {
+    #[partition_key] // Optional. All orders of a user are on one SSD.
+    user: String,
+    #[key]
+    id: String,
+    price: u32,
+}
 
 let db = Database::open("my-data").await?;
-let orders = db.create_collection("orders", Keys::WithPartition).await?;
-let photos = db.create_collection("photos", Keys::Plain).await?;
+let orders = db.create_collection::<Order>("orders").await?;
+orders.put(&order).await?;
+let found: Option<Order> = orders.get(("user1", "order-17")).await?;
+orders.delete(("user1", "order-16")).await?;
 
-// All changes of a commit have the same partition key, so they are on one SSD.
+// Only if nobody has saved it since. Otherwise, this gives `Error::Changed`.
+if let Some((mut order, version)) = orders.get_with_version(("user1", "order-17")).await? {
+    order.price += 1;
+    orders.replace(&order, version).await?;
+}
+
+// Photos and other files are plain bytes, and can be streamed.
+let photos = db.create_files("photos", Keys::WithPartition).await?;
+let upload = photos.upload(("user1", "beach.jpg"), file, None).await?;
+
+// Several changes with the same partition key are saved together or not at all.
 let mut changes = Changes::new();
-changes.set(&orders, ("user1", "order-17"), *b"2 lamps", DataType::Block)?;
-changes.delete(&orders, ("user1", "order-16"))?;
+changes.put(&orders, &order)?;
+changes.set_uploaded(&photos, ("user1", "beach.jpg"), upload)?;
 db.commit(changes).await?;
-
-let order = orders.get(("user1", "order-17")).await?;
-let photo = photos.get_stream("beach.jpg").await?;
+let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 ```
+
+A struct can get new fields later, with `#[serde(default)]`, and lose old ones. See the documentation of
+`Record`.
 
 - `crates/`: the new Rust workspace.
 - `legacy/`: the original C++ version, described below.
