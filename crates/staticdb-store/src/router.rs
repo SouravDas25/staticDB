@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crate::problems::{VALUE_TOO_LARGE, no_answer};
+use crate::problems::{VALUE_TOO_LARGE, in_store, no_answer};
 use tokio::sync::{self, oneshot, watch};
 
-use crate::changes::Common;
+use crate::changes::{self, Common};
 use crate::collections::{CollectionNo, Collections, Entry, Keys, check_name};
 use crate::members::List;
 use crate::opening::Opened;
 use crate::partitions::Table;
-use staticdb_disk::{BufferPool, Changes, Store};
+use staticdb_disk::{BufferPool, Changes, Checks, Looked, Store, Tried};
 use staticdb_types::Error;
 
 /// What everybody shares who works for the database.
@@ -167,9 +167,20 @@ impl Router {
         drop(self.list.lock().await);
     }
 
-    /// From now on, nothing begins any more.
+    /// From now on, nothing begins any more. Every commit is in the queue of its store by now, or never
+    /// gets there.
     pub fn end(&self) {
         self.has_ended.store(true, Ordering::Release);
+        // This waits until nobody is in the middle of [`Router::send`]. Whoever comes there later can
+        // see that it has ended.
+        self.closing.send_replace(None);
+    }
+
+    fn check_running(&self) -> Result<(), Error> {
+        match self.has_ended.load(Ordering::Acquire) {
+            true => Err(Error::Unavailable),
+            false => Ok(()),
+        }
     }
 
     pub fn stores(&self) -> &[Arc<Store>] {
@@ -184,10 +195,14 @@ impl Router {
 
     /// The store that has everything with this partition key.
     pub fn store_for(&self, partition_key: &[u8]) -> Result<&Arc<Store>, Error> {
-        if self.has_ended.load(Ordering::Acquire) {
-            return Err(Error::Unavailable);
-        }
+        self.check_running()?;
         Ok(&self.stores[self.table.find(partition_key)?])
+    }
+
+    /// Until this is dropped, it is as if somebody was just about to send a commit.
+    #[cfg(test)]
+    pub fn sending(&self) -> watch::Ref<'_, Option<CollectionNo>> {
+        self.closing.borrow()
     }
 
     #[cfg(test)]
@@ -197,7 +212,19 @@ impl Router {
 
     /// Saves a commit in the store that has its partition key. Once it is in the queue there, it is
     /// saved even if the caller stops waiting.
-    pub async fn commit(&self, common: Common, mut changes: Changes) -> Result<(), Error> {
+    pub async fn commit(self: &Arc<Self>, changes: changes::Changes) -> Result<(), Error> {
+        let Some((common, changes, checks)) = changes.for_disk(self)? else {
+            return Ok(());
+        };
+        self.count_refused(self.save(common, changes, checks).await)
+    }
+
+    async fn save(
+        &self,
+        common: Common,
+        mut changes: Changes,
+        checks: Checks,
+    ) -> Result<(), Error> {
         if changes.largest() > self.largest_value {
             return Err(VALUE_TOO_LARGE);
         }
@@ -205,18 +232,41 @@ impl Router {
         store
             .prepare(&mut changes, &self.stores, &self.buffers)
             .await?;
-        let result = loop {
+        let checks = Arc::new(checks);
+        loop {
+            // If a collection is deleted meanwhile, this can be wrong. Then nothing is sent.
+            let looked = store.look_up(&checks).await;
+            let looked = looked.map_err(|error| in_store(error, store.number()))?;
+            let result = self.send(store, &common, changes, looked).await?;
+            match result.await.map_err(|_| no_answer())?? {
+                Tried::Saved(_) => return Ok(()),
+                Tried::LookAgain(back) => changes = back,
+            }
+        }
+    }
+
+    /// Puts a commit into the queue of its store. If one of its collections is being deleted, it first
+    /// waits until that is decided.
+    async fn send(
+        &self,
+        store: &Store,
+        common: &Common,
+        changes: Changes,
+        looked: Looked,
+    ) -> Result<oneshot::Receiver<Result<Tried, Error>>, Error> {
+        loop {
             let place = store.place().await?;
             let number = {
-                // As long as this is held, nobody can begin to delete something. There is no `await` in
-                // here, because the program may never go on with this commit.
+                // As long as this is held, nobody can begin to delete something or close the database.
+                // There is no `await` in here, because the program may never go on with this commit.
                 let closing = self.closing.borrow();
+                self.check_running()?;
                 match *closing {
                     Some(number) if common.collections.contains_key(&number) => number,
                     _ => {
                         let mut collections = common.collections.values();
                         collections.try_for_each(Entry::check_changes)?;
-                        break store.send(changes, place);
+                        return Ok(store.send(changes, looked, place));
                     }
                 }
             };
@@ -225,10 +275,10 @@ impl Router {
             let mut closing = self.closing.subscribe();
             // The other end belongs to the router, so there is always an answer.
             let _ = closing.wait_for(|now| *now != Some(number)).await;
-        };
-        result.await.map_err(|_| no_answer())?
+        }
     }
 
+    /// If there was no room, the store looks for some.
     pub fn count_refused<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
         if let Err(Error::StoreFull(store_no)) = result
             && let Ok(store) = self.numbered(store_no)

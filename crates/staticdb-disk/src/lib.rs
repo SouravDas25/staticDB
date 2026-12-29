@@ -45,7 +45,7 @@ pub use changes::{Changes, Upload};
 pub use clearing::IsNeeded;
 pub use queue::QueuePlace;
 pub use space::Fill;
-pub use store::{Checks, Opening, Settings, Store as OpenStore, create};
+pub use store::{Checks, Looked, Opening, Settings, Store as OpenStore, Tried, create};
 pub use stream::ValueStream;
 pub use wal::Recovery;
 pub use worker::{Status, Store};

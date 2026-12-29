@@ -212,10 +212,13 @@ impl Database {
     ///
     /// Commits that are waiting at the same time are saved with one flush.
     ///
-    /// If the caller stops waiting, a commit that is already queued is still saved.
+    /// If the caller stops waiting, a commit that is already queued is still saved. Only one with checks
+    /// may need another try, and then it is not.
     ///
     /// # Errors
     ///
+    /// * [`Error::Changed`]: nothing changed, because an object does not have the version any more that
+    ///   [`Changes::check`] wants.
     /// * [`Error::NotSaved`]: nothing changed, and it is safe to try again. To do so,
     ///   keep a clone of the changes.
     /// * [`Error::StoreFull`]: nothing changed. Deleting still works.
@@ -228,11 +231,7 @@ impl Database {
     ///   database has to be opened again, or a collection may be deleted, which only a missing folder
     ///   could tell.
     pub async fn commit(&self, changes: Changes) -> Result<(), Error> {
-        let Some((common, changes)) = changes.for_disk(&self.router)? else {
-            return Ok(());
-        };
-        let result = self.router.commit(common, changes).await;
-        self.router.count_refused(result)
+        self.router.commit(changes).await
     }
 
     /// Merges everything, so that replaced and deleted data takes no space any more. It
@@ -297,10 +296,11 @@ impl Database {
 
     /// Saves the commits that are waiting and unlocks the folders. A [`Collection`] that somebody
     /// still has does not keep them locked. It gives [`Error::Unavailable`] from now on, and so do
-    /// reads and uploads that have begun, if they still need the disk.
+    /// reads and uploads that have begun, if they still need the disk. Commits that are not in the
+    /// queue yet give it too, and have changed nothing.
     ///
-    /// Dropping the database does the same in the background, but then reads and uploads that have
-    /// begun keep the folders locked until they end. No confirmed commit is lost either way, but
+    /// Dropping the database does the same in the background, but then reads, uploads and commits that
+    /// have begun keep the folders locked until they end. No confirmed commit is lost either way, but
     /// only after `close` is it certain that the folders can be opened again.
     pub async fn close(self) {
         self.router.finish_list().await;

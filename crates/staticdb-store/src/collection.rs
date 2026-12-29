@@ -6,11 +6,12 @@ use std::sync::{Arc, Weak};
 use tokio::io::AsyncRead;
 
 use crate::address::Address;
+use crate::changes::Changes;
 use crate::collections::{Entry, Keys};
 use crate::problems::{VALUE_TOO_LARGE, in_store};
 use crate::router::Router;
 use staticdb_disk::{Upload, ValueStream};
-use staticdb_types::Error;
+use staticdb_types::{Error, Version};
 
 /// A collection of objects, like a table. Made with [`Database::create_collection`] or found with
 /// [`Database::collection`].
@@ -82,11 +83,24 @@ impl Collection {
     ///   closed.
     /// * [`Error::Io`]: the disk could not be read.
     pub async fn get(&self, address: impl Into<Address<'_>>) -> Result<Option<Arc<[u8]>>, Error> {
+        let found = self.get_with_version(address).await?;
+        Ok(found.map(|(value, _)| value))
+    }
+
+    /// The same, and which version of the object it is. See [`Changes::check`](crate::Changes::check).
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`Collection::get`].
+    pub async fn get_with_version(
+        &self,
+        address: impl Into<Address<'_>>,
+    ) -> Result<Option<(Arc<[u8]>, Version)>, Error> {
         let address = address.into();
         let key = address.key_in(&self.entry)?;
         let router = self.router()?;
         let store = router.store_for(address.partition_key())?;
-        let found = store.get(&key).await;
+        let found = store.get_with_version(&key).await;
         // If it was deleted meanwhile, the object can be gone although it was never deleted itself.
         self.entry.check_exists()?;
         found.map_err(|error| in_store(error, store.number()))
@@ -168,6 +182,16 @@ impl Collection {
         let store = router.store_for(address.partition_key())?;
         let upload = store.upload(input, size, router.largest_value(), router.buffers());
         router.count_refused(upload.await)
+    }
+
+    /// The same as [`Database::commit`](crate::Database::commit), also for changes in other collections.
+    ///
+    /// # Errors
+    ///
+    /// The same, and [`Error::Unavailable`] if the database is closed.
+    pub async fn commit(&self, changes: Changes) -> Result<(), Error> {
+        let router = self.router.upgrade().ok_or(Error::Unavailable)?;
+        router.commit(changes).await
     }
 }
 

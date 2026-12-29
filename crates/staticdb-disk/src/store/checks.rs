@@ -14,13 +14,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::oneshot;
-
 use crate::changes::{Change, Changes};
 use staticdb_files::PageFile;
 use staticdb_types::{CommitNo, Error, Key, KeyHasher, Version, check_key};
 
-use super::commits::{Store, Ticket, Waiting};
+use super::commits::{Store, Waiting};
 use super::layers::Layers;
 use super::shared::{Answer, Search, Shared};
 
@@ -35,8 +33,6 @@ type Check = (Key, Option<Version>);
 
 /// Which versions of some objects a commit is based on. It is only saved if they are the current
 /// ones.
-///
-/// They are not a part of [`Changes`], because programs make those, and cannot use checks yet.
 #[derive(Debug, Clone, Default)]
 pub struct Checks {
     all: Vec<Check>,
@@ -69,25 +65,15 @@ impl Checks {
     }
 }
 
-/// Which versions the keys of some checks had at one moment.
+/// Which versions the keys of some checks had at one moment. Every commit has this, and most of them
+/// have no checks.
+#[derive(Default)]
 pub struct Looked {
     checks: Arc<Checks>,
     /// In the same order.
     found: Vec<Option<Version>>,
     /// The last commit that counted.
     since: CommitNo,
-}
-
-impl Looked {
-    /// Whether a check had already failed at that moment.
-    pub fn has_changed(&self) -> bool {
-        let mut pairs = self.checks.all.iter().zip(&self.found);
-        pairs.any(|((_, expected), found)| expected != found)
-    }
-
-    pub(super) fn checks(&self) -> &Checks {
-        &self.checks
-    }
 }
 
 /// What can be looked up without using the disk.
@@ -144,13 +130,7 @@ impl Shared {
     }
 }
 
-/// What a commit with checks waits with.
-pub struct Attempt {
-    pub looked: Looked,
-    pub reply: oneshot::Sender<Result<Tried, Error>>,
-}
-
-/// What becomes of a commit with checks if nothing is wrong with it.
+/// What becomes of a commit if nothing is wrong with it.
 #[derive(Debug)]
 pub enum Tried {
     /// It is saved. Every object that it changed has this version now.
@@ -183,12 +163,7 @@ struct Last(Option<Version>);
 impl Newest {
     /// Gives `None` if no commit in this group has checks. Then there is nothing to know.
     pub(super) fn before(store: &Store, group: &[Waiting]) -> Option<Self> {
-        let keys = || {
-            group.iter().filter_map(|waiting| match &waiting.ticket {
-                Ticket::Checked(attempt) => Some(attempt.looked.checks().keys()),
-                _ => None,
-            })
-        };
+        let keys = || group.iter().map(|waiting| waiting.looked.checks.keys());
         let count = keys().map(|keys| keys.len()).sum();
         if count == 0 {
             return None;

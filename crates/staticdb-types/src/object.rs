@@ -12,7 +12,7 @@ pub type Key = Vec<u8>;
 pub const MAX_KEY: usize = u16::MAX as usize;
 
 /// The number of a commit. In each store, the first one is 1, and each one is 1 higher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitNo(pub u64);
 
 /// Stands for a moment from which on some objects are no longer needed. It goes up each time that more

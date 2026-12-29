@@ -69,10 +69,6 @@ pub type Versioned = BTreeMap<Key, (Arc<[u8]>, Version)>;
 /// The newest change to each key in some layers.
 type Newest = BTreeMap<Key, (CommitNo, Option<Stored>)>;
 
-pub fn waiting(changes: Changes, ticket: Ticket) -> Waiting {
-    Waiting::new(changes, ticket)
-}
-
 impl Store {
     /// Opens a store that is alone, and makes a new one if there is none.
     pub fn open(
@@ -114,9 +110,8 @@ impl Store {
             .iter()
             .map(|changes| {
                 let (reply, result) = tokio::sync::oneshot::channel();
-                let changes = changes.clone();
-                let ticket = Ticket::Own(reply);
-                (waiting(changes, ticket), result)
+                let waiting = Waiting::new(changes.clone(), Looked::default(), reply);
+                (waiting, result)
             })
             .unzip();
         let count = results.len() as u64;

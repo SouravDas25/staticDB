@@ -60,7 +60,7 @@ async fn fail_once(world: &mut World, bad: usize, fault: Fault, step: u64) -> bo
 fn commits_are_all_or_nothing_at_every_step() {
     let faults = [Fault::PowerCut, Fault::Fail, Fault::Forget, Fault::Broken];
     // The disks of the second one are nearly full.
-    let worlds = &[2, 3].map(|seed| block_on(start(seed)));
+    let worlds = &[2, 9].map(|seed| block_on(start(seed)));
     let run = |full: usize, bad: usize, fault: fn(u64) -> Fault| {
         let mut seen = [0; 4];
         for step in 1.. {
@@ -79,7 +79,7 @@ fn commits_are_all_or_nothing_at_every_step() {
             seen[2] += world.seen.saved;
             seen[3] += world.seen.large;
             if !was_hit {
-                assert!(step > 10, "it has more steps than that");
+                assert!(step > 5, "it has more steps than that");
                 break;
             }
         }

@@ -9,8 +9,8 @@ use super::*;
 use crate::address::read_back;
 use crate::collections::CollectionNo;
 use staticdb_disk::testing::{Reserve, check_slots, everything, objects};
-use staticdb_types::Key;
 use staticdb_types::testing::{ODD_GROUP, Random, odd_key};
+use staticdb_types::{Key, Version};
 
 /// Larger than what sorted tables have.
 const BIG: usize = SMALL.most_small + 1000;
@@ -54,10 +54,13 @@ pub(super) struct Seen {
     /// Commits that were refused because a disk was full, and lives in which that has happened.
     full: usize,
     full_lives: usize,
+    /// Commits with a check that were saved, and those whose object had changed.
+    checked: usize,
+    changed: usize,
 }
 
 impl Seen {
-    const fn all(self) -> [usize; 12] {
+    const fn all(self) -> [usize; 14] {
         [
             self.saved,
             self.refused,
@@ -71,6 +74,8 @@ impl Seen {
             self.copied,
             self.full,
             self.full_lives,
+            self.checked,
+            self.changed,
         ]
     }
 }
@@ -85,6 +90,8 @@ pub(super) struct World {
     /// Nobody knows whether these commits were saved. No two of them have the same keys, because a
     /// store with such a commit takes no others.
     maybe: Vec<Changed>,
+    /// Versions that somebody has read once, and the values that belong to them.
+    versions: BTreeMap<Key, (Version, Vec<u8>)>,
     /// Goes into every value, so that no two are the same.
     count: u64,
     pub(super) seen: Seen,
@@ -140,6 +147,7 @@ impl World {
             collections: Story::default(),
             sure: Model::new(),
             maybe: Vec::new(),
+            versions: BTreeMap::new(),
             count: 0,
             seen: Seen::default(),
         }
@@ -154,6 +162,7 @@ impl World {
             collections: self.collections.clone(),
             sure: self.sure.clone(),
             maybe: self.maybe.clone(),
+            versions: self.versions.clone(),
             seen: Seen::default(),
             ..*self
         }
@@ -236,9 +245,14 @@ impl World {
         if changed.is_empty() {
             return;
         }
+        let check = match self.random.chance(40) {
+            true => self.check(&all, &first, &mut changes).await,
+            false => None,
+        };
+        let holds = check.as_ref().is_none_or(|(_, holds)| *holds);
         let mut unclear = all.iter().filter(|one| one.entry().is_closing);
         let is_unclear = unclear.any(|one| {
-            let mut keys = changed.keys();
+            let mut keys = changed.keys().chain(check.as_ref().map(|(key, _)| key));
             keys.any(|key| number_in(key) == one.entry().number)
         });
         let needs_room = changed.values().any(Option::is_some);
@@ -247,8 +261,13 @@ impl World {
             Ok(()) | Err(Error::ResultUnknown(_)) if is_unclear => {
                 panic!("the collection can be deleted already")
             }
+            Err(Error::Changed) if !holds => self.seen.changed += 1,
+            Ok(()) | Err(Error::ResultUnknown(_)) if !holds => {
+                panic!("it was based on something else")
+            }
             Ok(()) => {
                 self.seen.saved += 1;
+                self.seen.checked += usize::from(check.is_some());
                 self.seen.copied += copied.len();
                 let values = changed.values().flatten();
                 let large = values.filter(|value| value.len() >= SMALL.most_small);
@@ -274,6 +293,39 @@ impl World {
         }
     }
 
+    /// Adds a check for one object with this partition key. Its version is the current one, or was read
+    /// some time ago. Gives its key and whether the check holds.
+    async fn check(
+        &mut self,
+        all: &[Collection],
+        first: &Key,
+        changes: &mut Changes,
+    ) -> Option<(Key, bool)> {
+        let known = self.versions.iter().filter_map(|(key, seen)| {
+            let (number, address) = read_back(key)?;
+            let collection = all.iter().find(|one| one.entry().number == number)?;
+            (address.partition_key() == *first).then_some((collection, address, key, seen))
+        });
+        let known: Vec<_> = known.collect();
+        if known.is_empty() {
+            return None;
+        }
+        let (collection, address, key, seen) = known[self.random.below(known.len())];
+        let now = collection.get_with_version(address).await.ok()?;
+        let now = now.map(|(value, version)| (version, value.to_vec()));
+        let holds = now.as_ref().is_some_and(|(version, _)| *version == seen.0);
+        assert!(
+            !holds || now.as_ref() == Some(seen),
+            "a version of two values"
+        );
+        let (version, holds) = match now {
+            Some((version, _)) if self.random.chance(50) => (version, true),
+            _ => (seen.0, holds),
+        };
+        changes.check(collection, address, version).unwrap();
+        Some((key.clone(), holds))
+    }
+
     /// Reads one object. A commit that is not certain cannot be seen.
     pub(super) async fn read(&mut self, database: &Database, can_be_missing: bool) {
         let first = partition_key(self.random.below(GROUPS));
@@ -281,8 +333,13 @@ impl World {
         for collection in database.collections() {
             let address = address_in(&collection, &first, &second);
             let key = address.key_in(collection.entry()).unwrap();
-            let found = match collection.get(address).await {
-                Ok(found) => found.map(|object| object.to_vec()),
+            let found = match collection.get_with_version(address).await {
+                Ok(Some((value, version))) => {
+                    let value = value.to_vec();
+                    self.versions.insert(key.clone(), (version, value.clone()));
+                    Some(value)
+                }
+                Ok(None) => None,
                 Err(Error::Unavailable) if can_be_missing => continue,
                 Err(error) => panic!("{error}"),
             };
@@ -495,7 +552,7 @@ fn a_database_is_the_same_as_a_simple_model() {
     };
     let start = |thread: u64| {
         let seeds = seeds.clone().filter(|seed| seed % THREADS == thread);
-        seeds.fold([0; 12], |sum, seed| {
+        seeds.fold([0; 14], |sum, seed| {
             let seen = std::panic::catch_unwind(|| run(seed));
             let seen = seen.unwrap_or_else(|_| panic!("seed {seed} failed, see above"));
             std::array::from_fn(|at| sum[at] + seen.all()[at])
@@ -506,15 +563,16 @@ fn a_database_is_the_same_as_a_simple_model() {
             .map(|thread| scope.spawn(move || start(thread)))
             .collect();
         let seen = threads.into_iter().map(|thread| thread.join().unwrap());
-        seen.fold([0; 12], |a, b| std::array::from_fn(|at| a[at] + b[at]))
+        seen.fold([0; 14], |a, b| std::array::from_fn(|at| a[at] + b[at]))
     });
     println!(
         "saved, refused, unknown, but there, created, deleted, left out, unclear, large, copied, \
-         full, lives:\n{seen:?}"
+         full, lives, checked, changed:\n{seen:?}"
     );
     // All of this has to happen, but not always equally often.
     assert!(seen.iter().all(|&count| count > 2), "{seen:?}");
-    let [.., large, copied, full, full_lives] = seen;
+    let [.., large, copied, full, full_lives, checked, changed] = seen;
     let lives = 6 * (seeds.end - seeds.start) as usize;
     assert!(large > 4 * lives && copied > lives / 3 && full > 3 * lives && full_lives > lives / 6);
+    assert!(checked > lives && changed > lives / 4);
 }

@@ -29,8 +29,8 @@ use crate::compaction::Limits;
 use crate::space::Reserve;
 use crate::stored::MOST_SMALL;
 
-pub use checks::{Attempt, Checks, LookUp, Looked, Tried};
-pub use commits::{Store, Ticket, Waiting};
+pub use checks::{Checks, LookUp, Looked, Tried};
+pub use commits::{Store, Waiting};
 pub use opening::{Opening, create};
 pub use shared::{Answer, Done, Shared, Value};
 

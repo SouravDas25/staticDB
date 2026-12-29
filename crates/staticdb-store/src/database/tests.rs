@@ -1,5 +1,6 @@
 //! Tests with several stores.
 
+mod closing;
 mod collections;
 mod crashes;
 mod deleting;
@@ -7,6 +8,7 @@ mod folders;
 mod random;
 mod streams;
 mod using;
+mod versions;
 
 use std::pin::pin;
 use std::time::Duration;

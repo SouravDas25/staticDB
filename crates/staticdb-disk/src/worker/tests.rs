@@ -93,23 +93,28 @@ impl Store {
         })
     }
 
-    async fn commit(&self, mut changes: Changes) -> Result<(), Error> {
+    async fn commit(&self, changes: Changes) -> Result<(), Error> {
+        self.save_if(changes, Checks::new()).await.map(drop)
+    }
+
+    /// Saves these changes if all of these checks hold, and gives the version that all of the changed
+    /// objects have now. As long as the writer cannot tell, it looks again.
+    async fn save_if(&self, mut changes: Changes, checks: Checks) -> Result<Version, Error> {
         if changes.largest() > self.largest_value {
             return Err(Error::TooLarge("the value is too large"));
         }
+        let checks = Arc::new(checks);
         let result = async {
             self.store.prepare(&mut changes, &[], &self.buffers).await?;
-            let place = self.store.place().await?;
-            let result = self.store.send(changes, place);
-            result.await.expect("the writer answers")
-        };
-        self.count_refused(result.await)
-    }
-
-    async fn save_if(&self, mut changes: Changes, checks: Checks) -> Result<Version, Error> {
-        let result = async {
-            self.store.prepare(&mut changes, &[], &self.buffers).await?;
-            self.store.save_if(changes, checks).await
+            loop {
+                let looked = self.store.look_up(&checks).await?;
+                let place = self.store.place().await?;
+                let result = self.store.send(changes, looked, place).await;
+                match result.expect("the writer answers")? {
+                    Tried::Saved(version) => return Ok(version),
+                    Tried::LookAgain(back) => changes = back,
+                }
+            }
         };
         self.count_refused(result.await)
     }
@@ -128,7 +133,8 @@ impl Store {
     }
 
     async fn get(&self, key: &(impl AsRef<[u8]> + ?Sized)) -> Result<Option<Arc<[u8]>>, Error> {
-        self.store.get(key.as_ref()).await
+        let found = self.store.get_with_version(key.as_ref()).await?;
+        Ok(found.map(|(object, _)| object))
     }
 
     async fn get_stream(
@@ -170,13 +176,13 @@ impl Store {
     }
 }
 
-fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<(), Error>>) {
+fn job(key: &str, value: Vec<u8>) -> (Job, oneshot::Receiver<Result<Tried, Error>>) {
     commit_job(set(key, value))
 }
 
-fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<(), Error>>) {
+fn commit_job(changes: Changes) -> (Job, oneshot::Receiver<Result<Tried, Error>>) {
     let (reply, result) = oneshot::channel();
-    let waiting = Waiting::new(changes, Ticket::Own(reply));
+    let waiting = Waiting::new(changes, Looked::default(), reply);
     (Job::Commit(waiting, a_place()), result)
 }
 

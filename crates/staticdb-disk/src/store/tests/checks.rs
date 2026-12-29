@@ -14,8 +14,7 @@ const BIG: usize = SMALL.most_small + 1000;
 /// What the caller of a commit was told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Told {
-    /// With the version, if it had checks.
-    Saved(Option<Version>),
+    Saved(Version),
     Changed,
     LookAgain,
     NotSaved,
@@ -40,46 +39,31 @@ impl Told {
 }
 
 /// Somebody who waits for a commit.
-pub(super) enum Caller {
-    Plain(oneshot::Receiver<Result<(), Error>>),
-    Checked(oneshot::Receiver<Result<Tried, Error>>),
-}
+pub(super) type Caller = oneshot::Receiver<Result<Tried, Error>>;
 
-impl Caller {
-    /// Gives `None` if there is no answer yet.
-    pub(super) fn told(&mut self) -> Option<Told> {
-        let result = match self {
-            Self::Plain(result) => result.try_recv().ok()?.map(|()| Told::Saved(None)),
-            Self::Checked(result) => result.try_recv().ok()?.map(|tried| match tried {
-                Tried::Saved(version) => Told::Saved(Some(version)),
-                Tried::LookAgain(_) => Told::LookAgain,
-            }),
-        };
-        Some(result.unwrap_or_else(Told::failed))
-    }
+/// Gives `None` if there is no answer yet.
+pub(super) fn told(caller: &mut Caller) -> Option<Told> {
+    Some(match caller.try_recv().ok()? {
+        Ok(Tried::Saved(version)) => Told::Saved(version),
+        Ok(Tried::LookAgain(_)) => Told::LookAgain,
+        Err(error) => Told::failed(error),
+    })
 }
 
 /// A commit for the writer. With a lookup, it is only saved if the checks hold.
 pub(super) fn send(changes: Changes, looked: Option<Looked>) -> (Waiting, Caller) {
-    match looked {
-        None => {
-            let (reply, result) = oneshot::channel();
-            let ticket = Ticket::Own(reply);
-            (waiting(changes, ticket), Caller::Plain(result))
-        }
-        Some(looked) => {
-            let (reply, result) = oneshot::channel();
-            let ticket = Ticket::Checked(Box::new(Attempt { looked, reply }));
-            (waiting(changes, ticket), Caller::Checked(result))
-        }
-    }
+    let (reply, result) = oneshot::channel();
+    (
+        Waiting::new(changes, looked.unwrap_or_default(), reply),
+        result,
+    )
 }
 
 /// Saves these together, and gives what everybody was told.
 fn save(store: &mut Store, group: Vec<(Waiting, Caller)>) -> Vec<Option<Told>> {
     let (group, mut callers): (Vec<_>, Vec<_>) = group.into_iter().unzip();
     store.save(group);
-    callers.iter_mut().map(Caller::told).collect()
+    callers.iter_mut().map(told).collect()
 }
 
 /// Looks up what the keys of these checks have now.
@@ -102,11 +86,7 @@ pub(super) fn look_up<K: AsRef<[u8]>>(store: &Store, checks: &[(K, Option<Versio
 fn save_if(store: &mut Store, mut changes: Changes, checks: &[(&str, Option<Version>)]) -> Told {
     prepare(store, &mut changes).unwrap();
     let looked = look_up(store, checks);
-    let has_changed = looked.has_changed();
-    let told = save(store, vec![send(changes, Some(looked))])[0].expect("it is answered");
-    // Nothing came in between, so the lookup knew it already.
-    assert_eq!(has_changed, told == Told::Changed);
-    told
+    save(store, vec![send(changes, Some(looked))])[0].expect("it is answered")
 }
 
 const fn version(commit: u64) -> Option<Version> {
@@ -193,7 +173,7 @@ fn a_commit_needs_the_current_versions() {
             let told = save_if(&mut store, changes.clone(), checks);
             if *holds {
                 let next = CommitNo(last.0 + 1);
-                assert_eq!(told, Told::Saved(Some(Version(next))), "{checks:?}");
+                assert_eq!(told, Told::Saved(Version(next)), "{checks:?}");
                 let after = versions_after(&before, &[changes], next);
                 assert_eq!(versioned_objects(&store), after);
             } else {
@@ -228,7 +208,7 @@ fn a_save_gives_the_version_for_the_next_one() {
                 assert_eq!(too_late, Told::Changed, "{round}");
             }
             let told = save_if(&mut store, changes, &[("key", last)]);
-            let Told::Saved(Some(new)) = told else {
+            let Told::Saved(new) = told else {
                 panic!("{told:?}");
             };
             before = last;
@@ -267,7 +247,7 @@ fn one_of_a_hundred_is_saved() {
         let group = group.collect();
         let first = CommitNo(store.last_saved().0 + 1);
         let told = save(&mut store, group);
-        assert_eq!(told[0], Some(Told::Saved(Some(Version(first)))));
+        assert_eq!(told[0], Some(Told::Saved(Version(first))));
         assert!(told[1..].iter().all(|told| *told == Some(Told::Changed)));
         assert_eq!((store.last_saved(), disk.flushes()), (first, flushes + 1));
         let all = versioned_objects(&store);
@@ -311,7 +291,7 @@ fn a_commit_can_be_based_on_another_one_in_its_group() {
             last.0 += 1;
             expected = versions_after(&expected, &[changes], last);
             now = expected.get(&b"key"[..]).map(|(_, version)| *version);
-            told.push(Some(Told::Saved(base.map(|_| Version(last)))));
+            told.push(Some(Told::Saved(Version(last))));
         }
         group.push((waiting, caller));
     }
@@ -391,8 +371,6 @@ fn check_lookup(
                     shared.finish_look_up(unfinished, &mut file).unwrap()
                 }
             };
-            // It gives what was there when it began.
-            assert!(!looked.has_changed());
             let last_sorted = shared.now().0.last_sorted;
             let is_in_memory = has_key && last_change > last_sorted;
             let is_certain = is_in_memory || last_sorted <= since;
@@ -409,7 +387,7 @@ fn check_lookup(
                 assert_eq!(again == Told::Changed, now != base);
             } else if now == base {
                 let next = store.last_saved();
-                assert_eq!(told, Some(Told::Saved(Some(Version(next)))));
+                assert_eq!(told, Some(Told::Saved(Version(next))));
                 let after = versions_after(&before, &[changes], next);
                 assert_eq!(versioned_objects(&store), after);
                 outcomes[0] += 1;
@@ -462,12 +440,9 @@ fn a_table_is_saved_while_the_writer_looks() {
             commit(&mut store, "other");
             let (waiting, _) = send(set("x", b"1"), Some(looked));
             let group = [waiting];
-            let Ticket::Checked(attempt) = &group[0].ticket else {
-                panic!("it has checks");
-            };
             loop {
                 let newest = Newest::before(&store, &group).unwrap();
-                match newest.verify(&attempt.looked, &shared.hasher) {
+                match newest.verify(&group[0].looked, &shared.hasher) {
                     Verified::Yes => panic!("the key has changed"),
                     Verified::No => {}
                     Verified::Unknown => break,
@@ -494,9 +469,8 @@ fn a_commit_comes_back_if_nobody_can_tell() {
     let told = save(&mut store, vec![send(changes.clone(), Some(sure))]);
     assert_eq!(told, [Some(Told::Changed)]);
     // Here, the second one holds, because the newest change is in memory.
-    let (reply, mut result) = oneshot::channel();
-    let ticket = Ticket::Checked(Box::new(Attempt { looked, reply }));
-    store.save(vec![waiting(changes.clone(), ticket)]);
+    let (waiting, mut result) = send(changes.clone(), Some(looked));
+    store.save(vec![waiting]);
     let Ok(Ok(Tried::LookAgain(back))) = result.try_recv() else {
         panic!("only the disk can tell");
     };
@@ -545,12 +519,13 @@ fn a_group_fails_as_a_whole() {
             let changes = [set(changes[0], changes[1].as_bytes())];
             after = versions_after(&after, &changes, CommitNo(number));
         }
+        let saved_as = |number| Told::Saved(Version(CommitNo(number)));
         let good = [
-            Told::Saved(version(3)),
-            Told::Saved(version(4)),
+            saved_as(3),
+            saved_as(4),
             Told::Changed,
             Told::Changed,
-            Told::Saved(None),
+            saved_as(5),
         ];
         disk.plan(Fault::Fail(step));
         let commits = group(&store);
@@ -643,11 +618,7 @@ fn everybody_is_told_in_order() {
         let (shared, log) = (Arc::clone(store.shared()), Arc::clone(&log));
         let waker = Waker::from(Arc::new(Watcher { name, shared, log }));
         let mut context = Context::from_waker(&waker);
-        let has_answer = match &mut caller {
-            Caller::Plain(result) => Pin::new(result).poll(&mut context).is_ready(),
-            Caller::Checked(result) => Pin::new(result).poll(&mut context).is_ready(),
-        };
-        assert!(!has_answer);
+        assert!(Pin::new(&mut caller).poll(&mut context).is_pending());
         (waiting, caller)
     });
     let (group, _callers): (Vec<_>, Vec<_>) = commits.into_iter().unzip();
@@ -715,14 +686,12 @@ fn there_is_a_limit_for_checks() {
         .map(|number| (name(number), version_of(&store, &name(number))))
         .collect();
     let looked = look_up(&store, &checks);
-    assert!(!looked.has_changed());
     let told = save(&mut store, vec![send(set("x", b"1"), Some(looked))]);
-    assert_eq!(told, [Some(Told::Saved(version(1301)))]);
+    assert_eq!(told, [Some(Told::Saved(Version(CommitNo(1301))))]);
     for at in [0, 1, 598, 600, 1999] {
         let right = checks[at].1;
         checks[at].1 = version(1500);
         let looked = look_up(&store, &checks);
-        assert!(looked.has_changed());
         let told = save(&mut store, vec![send(set("x", b"1"), Some(looked))]);
         assert_eq!(told, [Some(Told::Changed)], "{at}");
         checks[at].1 = right;

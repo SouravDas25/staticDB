@@ -7,8 +7,8 @@ use crate::address::Address;
 use crate::collection::Collection;
 use crate::collections::{CollectionNo, Entry};
 use crate::router::Router;
-use staticdb_disk::Upload;
-use staticdb_types::{Error, Key};
+use staticdb_disk::{Checks, Upload};
+use staticdb_types::{Error, Key, Version};
 
 /// Changes that are saved together or not at all.
 ///
@@ -41,6 +41,7 @@ pub struct Changes {
     common: Option<Common>,
     /// The disk only sees bytes.
     changes: staticdb_disk::Changes,
+    checks: Checks,
 }
 
 /// What a database has to know about a commit. The disk does not need it.
@@ -49,7 +50,7 @@ pub(crate) struct Common {
     /// The database of the collections. If they are from several, it is none that exists.
     database: Weak<Router>,
     pub partition_key: Key,
-    /// All in which something is changed.
+    /// All in which something is changed or checked.
     pub collections: BTreeMap<CollectionNo, Entry>,
 }
 
@@ -81,8 +82,8 @@ impl Changes {
         value: impl Into<Arc<[u8]>>,
     ) -> Result<(), Error> {
         let value = value.into();
-        self.change(collection, address.into(), |changes, key| {
-            changes.set(key, value)
+        self.change(collection, address.into(), |all, key| {
+            all.changes.set(key, value)
         })
     }
 
@@ -97,8 +98,8 @@ impl Changes {
         address: impl Into<Address<'a>>,
         value: Upload,
     ) -> Result<(), Error> {
-        self.change(collection, address.into(), |changes, key| {
-            changes.set_uploaded(key, value)
+        self.change(collection, address.into(), |all, key| {
+            all.changes.set_uploaded(key, value)
         })
     }
 
@@ -112,8 +113,25 @@ impl Changes {
         collection: &Collection,
         address: impl Into<Address<'a>>,
     ) -> Result<(), Error> {
-        self.change(collection, address.into(), |changes, key| {
-            changes.delete(key)
+        self.change(collection, address.into(), |all, key| {
+            all.changes.delete(key)
+        })
+    }
+
+    /// The commit is only saved if this object still has this version. Otherwise it gives
+    /// [`Error::Changed`].
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`Changes::set`]. All checks together can take 1 MiB.
+    pub fn check<'a>(
+        &mut self,
+        collection: &Collection,
+        address: impl Into<Address<'a>>,
+        version: Version,
+    ) -> Result<(), Error> {
+        self.change(collection, address.into(), |all, key| {
+            all.checks.add(key, Some(version))
         })
     }
 
@@ -123,17 +141,17 @@ impl Changes {
         self.changes.len()
     }
 
-    /// Whether there is nothing to save.
+    /// Whether there is nothing to commit, not even a check.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty()
+        self.common.is_none()
     }
 
     fn change(
         &mut self,
         collection: &Collection,
         address: Address<'_>,
-        change: impl FnOnce(&mut staticdb_disk::Changes, &Key) -> Result<(), Error>,
+        change: impl FnOnce(&mut Self, &Key) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let entry = collection.entry();
         let key = address.key_in(entry)?;
@@ -144,7 +162,7 @@ impl Changes {
             let problem = "all changes of one commit need the same partition key";
             return Err(Error::Invalid(problem));
         }
-        change(&mut self.changes, &key)?;
+        change(self, &key)?;
         let common = self.common.get_or_insert_with(|| Common {
             database: Weak::clone(collection.database()),
             partition_key: address.partition_key().into(),
@@ -161,12 +179,12 @@ impl Changes {
         Ok(())
     }
 
-    /// What the changes have in common, and what the disk has to save. There is nothing if there are
-    /// no changes.
+    /// What the changes have in common, and what the disk has to save and to check. There is nothing if
+    /// there are no changes.
     pub(crate) fn for_disk(
         self,
         database: &Arc<Router>,
-    ) -> Result<Option<(Common, staticdb_disk::Changes)>, Error> {
+    ) -> Result<Option<(Common, staticdb_disk::Changes, Checks)>, Error> {
         let Some(common) = self.common else {
             return Ok(None);
         };
@@ -174,6 +192,6 @@ impl Changes {
             let problem = "a change is for a collection of another database";
             return Err(Error::Invalid(problem));
         }
-        Ok(Some((common, self.changes)))
+        Ok(Some((common, self.changes, self.checks)))
     }
 }

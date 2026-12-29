@@ -23,7 +23,7 @@ use crate::wal;
 use staticdb_files::Disk;
 use staticdb_types::{ClearingNo, CommitNo, Error, Key, MAX_KEY, Version};
 
-use checks::{Caller, Told, look_up, send};
+use checks::{Told, look_up, send, told};
 use clearing::{Gone, check_cleared};
 
 use crate::entries::write_commits;
@@ -259,7 +259,7 @@ fn judge(
                 last.0 += 1;
                 now = versions_after(&now, std::slice::from_ref(changes), last);
                 if let Told::Saved(version) = told {
-                    assert_eq!(*version, checks.as_ref().map(|_| Version(last)));
+                    assert_eq!(*version, Version(last));
                 }
             }
             Told::Changed => assert!(!holds, "nothing had changed"),
@@ -295,7 +295,7 @@ fn commit_checked(
     }
     save_table_if_full(store)?;
     store.save(commits);
-    let told = callers.iter_mut().map(Caller::told);
+    let told = callers.iter_mut().map(told);
     Ok(told.map(|told| told.expect("it is answered")).collect())
 }
 
@@ -497,8 +497,9 @@ fn live(seed: u64) -> [u64; COUNTS] {
                                 }
                                 saved += 1;
                             }
-                            for told in told {
-                                held += u64::from(matches!(told, Told::Saved(Some(_))));
+                            for (told, (_, checks)) in told.into_iter().zip(&group) {
+                                let is_saved = matches!(told, Told::Saved(_));
+                                held += u64::from(is_saved && checks.is_some());
                                 changed += u64::from(told == Told::Changed);
                                 looked_again += u64::from(told == Told::LookAgain);
                             }

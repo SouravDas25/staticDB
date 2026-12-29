@@ -18,9 +18,9 @@ use staticdb_disk::testing::everything;
 use staticdb_files::fake::Work;
 use staticdb_types::testing::Random;
 
-const LIMIT: Duration = Duration::from_secs(20);
+pub(super) const LIMIT: Duration = Duration::from_secs(20);
 
-fn assert_deleted<T: std::fmt::Debug>(result: Result<T, Error>) {
+pub(super) fn assert_deleted<T: std::fmt::Debug>(result: Result<T, Error>) {
     let expected = "the collection was deleted";
     assert!(
         matches!(result, Err(Error::Invalid(problem)) if problem == expected),
@@ -29,7 +29,7 @@ fn assert_deleted<T: std::fmt::Debug>(result: Result<T, Error>) {
 }
 
 /// Goes on with this until it waits for the disk.
-async fn go_on_until_held<T: std::fmt::Debug>(
+pub(super) async fn go_on_until_held<T: std::fmt::Debug>(
     mut work: Pin<&mut impl Future<Output = T>>,
     disk: &FakeDisk,
 ) {
@@ -74,6 +74,10 @@ async fn a_deleted_collection_is_gone_and_all_others_stay() {
     let ready = set(&orders, (user, "one"), *b"too late");
     let mut mixed = set(&notes, (user, "one"), *b"too late");
     mixed.delete(&orders, (user, "one")).unwrap();
+    let found = orders.get_with_version((user, "one")).await.unwrap();
+    let (_, version) = found.unwrap();
+    let mut checked = set(&notes, (user, "one"), *b"too late");
+    checked.check(&orders, (user, "one"), version).unwrap();
     let stream = orders.get_stream((user, "two")).await.unwrap();
 
     assert!(database.delete_collection("orders").await.unwrap());
@@ -96,9 +100,10 @@ async fn a_deleted_collection_is_gone_and_all_others_stay() {
             assert_deleted(changes.set(orders, address, *b"new"));
             assert_deleted(changes.set_uploaded(orders, address, upload.unwrap()));
             assert_deleted(changes.delete(orders, address));
+            assert_deleted(changes.check(orders, address, version));
             assert!(changes.is_empty());
         }
-        for changes in [&ready, &mixed] {
+        for changes in [&ready, &mixed, &checked] {
             assert_deleted(database.commit(changes.clone()).await);
         }
     };
@@ -216,6 +221,12 @@ async fn commits_wait_until_it_is_decided() {
         let mut both = set(&notes, (&user, "both"), *b"new");
         let result = both.set(&orders, (&user, "one"), *b"new");
         result.unwrap();
+        let (_, version) = orders
+            .get_with_version((&user, "one"))
+            .await
+            .unwrap()
+            .unwrap();
+        both.check(&orders, (&user, "one"), version).unwrap();
         go_on_until_held(delete.as_mut(), &disks[1]).await;
         let mut commit = pin!(database.commit(both));
         let short = Duration::from_millis(50);
@@ -485,7 +496,14 @@ async fn no_commit_comes_too_late() {
     let mut seen = [0; 2];
     for round in 0..80 {
         let made = database.create_collection("one", Keys::Plain).await;
-        let changes = set(&made.unwrap(), "key", *b"value");
+        let made = made.unwrap();
+        let mut changes = set(&made, "key", *b"value");
+        if round % 2 == 0 {
+            // It never says that this has changed. By then, it is too late too.
+            database.commit(changes.clone()).await.unwrap();
+            let (_, version) = made.get_with_version("key").await.unwrap().unwrap();
+            changes.check(&made, "key", version).unwrap();
+        }
         let other = Arc::clone(&database);
         let commit = tokio::spawn(async move {
             // Deleting takes about as long as the longest of these.

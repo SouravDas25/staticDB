@@ -554,9 +554,11 @@ async fn a_value_can_be_uploaded_to_another_store() {
         .await
         .unwrap();
     let place = second.place().await.unwrap();
-    second.send(changes, place).await.unwrap().unwrap();
-    assert!(second.get(b"key").await.unwrap().unwrap()[..] == bytes);
-    assert!(first.get(b"key").await.unwrap().is_none());
+    let result = second.send(changes, Looked::default(), place).await;
+    result.unwrap().unwrap();
+    let (found, _) = second.get_with_version(b"key").await.unwrap().unwrap();
+    assert!(found[..] == bytes);
+    assert!(first.get_with_version(b"key").await.unwrap().is_none());
     for store in stores {
         assert_eq!(store.shared().unknown_slots(), 0);
         let closed = store.close().unwrap();
@@ -586,7 +588,7 @@ async fn closing_waits_for_nobody() {
     client.write_all(&bytes[..2 * PART]).await.unwrap();
     // A commit that is in the queue is still saved.
     let place = store.place().await.unwrap();
-    let result = store.send(set("key", vec![7; 100]), place);
+    let result = store.send(set("key", vec![7; 100]), Looked::default(), place);
     let closed = store.close().expect("nobody has closed it before");
     let limit = Duration::from_secs(10);
     tokio::time::timeout(limit, closed).await.unwrap().unwrap();

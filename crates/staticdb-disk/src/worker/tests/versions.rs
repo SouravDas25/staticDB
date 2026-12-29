@@ -9,20 +9,17 @@ use super::*;
 use staticdb_files::fake::Work;
 use staticdb_types::Version;
 
-/// The object of this key and its version. A stream has to say the same.
+/// The object of this key and its version. A stream has to give the same object.
 async fn read(store: &Store, key: &str) -> Option<(Vec<u8>, Version)> {
     let found = store.store.get_with_version(key.as_bytes()).await;
     let found = found
         .unwrap()
         .map(|(object, version)| (object.to_vec(), version));
-    let stream = store
-        .store
-        .get_stream_with_version(key.as_bytes(), &store.buffers);
-    let stream = match stream.await.unwrap() {
-        Some((stream, version)) => Some((read_all(stream).await.unwrap(), version)),
+    let stream = match store.get_stream(key).await.unwrap() {
+        Some(stream) => Some(read_all(stream).await.unwrap()),
         None => None,
     };
-    assert!(found == stream);
+    assert!(found.as_ref().map(|(bytes, _)| bytes) == stream.as_ref());
     found
 }
 
@@ -65,10 +62,9 @@ async fn every_read_can_give_the_version() {
     }
 }
 
-/// A stream may have to wait for buffers. If its value is replaced meanwhile, it gives the new one,
-/// with the version of that one.
+/// A stream may have to wait for buffers. If its value is replaced meanwhile, it gives the new one.
 #[tokio::test]
-async fn a_stream_that_waited_gives_the_new_version() {
+async fn a_stream_that_waited_gives_the_new_value() {
     let disk = FakeDisk::new(1);
     let options = Options {
         stream_memory: 2 * PART,
@@ -80,14 +76,13 @@ async fn a_stream_that_waited_gives_the_new_version() {
     let (old, new) = (vec![1; 2 * PART], vec![2; 2 * PART]);
     store.commit(set("key", old)).await.unwrap();
     let taken = store.buffers.take_pair().await;
-    let mut stream = Box::pin(store.store.get_stream_with_version(b"key", &store.buffers));
+    let mut stream = Box::pin(store.get_stream("key"));
     let waits = timeout(Duration::from_millis(50), &mut stream).await;
     assert!(waits.is_err(), "it has no buffers");
     store.commit(set("key", new.clone())).await.unwrap();
     drop(taken);
-    let (stream, version) = stream.await.unwrap().unwrap();
+    let stream = stream.await.unwrap().unwrap();
     assert!(read_all(stream).await.unwrap() == new);
-    assert_eq!(version, Version(CommitNo(2)));
     store.close().await;
 }
 
@@ -361,12 +356,7 @@ fn saves_with_checks_share_one_flush() {
         // Three of them want to be the first one for each key.
         let key = format!("key{}", number / 3);
         let (reply, result) = oneshot::channel();
-        let attempt = Attempt {
-            looked: look_up(&key),
-            reply,
-        };
-        let ticket = Ticket::Checked(Box::new(attempt));
-        let waiting = Waiting::new(set(&key, vec![1; 100]), ticket);
+        let waiting = Waiting::new(set(&key, vec![1; 100]), look_up(&key), reply);
         jobs.push(Job::Commit(waiting, a_place()));
         results.push(result);
     }
