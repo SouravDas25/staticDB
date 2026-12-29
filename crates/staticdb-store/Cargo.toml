@@ -13,10 +13,12 @@ workspace = true
 
 [dependencies]
 crc32fast.workspace = true
+serde = { workspace = true, features = ["derive"] }
 staticdb-disk.workspace = true
 staticdb-files.workspace = true
 staticdb-types.workspace = true
 tokio.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 mimalloc.workspace = true

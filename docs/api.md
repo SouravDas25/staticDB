@@ -10,6 +10,7 @@ can open the same database, one after the other, and read what the others have s
 - [Rust](#rust)
 - [Errors](#errors)
 - [Settings](#settings)
+- [Config file](#config-file)
 - [Monitoring](#monitoring)
 - [Limits](#limits)
 
@@ -63,8 +64,8 @@ staticdb <folder>... "<sentence>"           does one sentence
 staticdb <folder>... --json "<sentence>"    the same, with one JSON object in each line
 ```
 
-Give one folder for each SSD, and always all of them. If something fails, the exit code is not 0. Sentences from a file end
-at the first problem.
+Give one folder for each SSD, and always all of them, or a [config file](#config-file) instead: `staticdb shop.toml`. If
+something fails, the exit code is not 0. Sentences from a file end at the first problem.
 
 | Sentence | What it does |
 |---|---|
@@ -115,6 +116,8 @@ with staticdb.open("my-data") as db:  # Makes the database if there is none. Clo
 
 db = staticdb.open(Folder("D:/data", limit=500 * 2**30), "E:/data", cache_memory=2**30)  # See Settings
 db.close()
+
+db = staticdb.open("shop.toml")  # The same from a config file, see there
 ```
 
 ### Objects
@@ -227,6 +230,8 @@ let mut options = Options::default(); // see Settings
 options.cache_memory = 1 << 30;
 let folders = [Folder::with_limit("D:/data", 500 << 30), Folder::new("E:/data")];
 let db = Database::open_with(folders, options).await?;
+
+let db = Database::open("shop.toml").await?; // the same from a config file, see there
 ```
 
 ### Structs
@@ -331,6 +336,7 @@ In Python, all of them are a `staticdb.Error`.
 | `NotFound` | `NotFoundError` | `update`: there is none with these keys | |
 | `Changed` | `ChangedError` | Somebody else has changed the object since it was read | Read it again and try again |
 | `Invalid` | `InvalidError` | Something that was given is not allowed, or the collection was dropped | |
+| `Config` | `ConfigError` | The [config file](#config-file) cannot be used | The text says which line is wrong, and why |
 | `TooLarge` | `TooLargeError` | Something is over its [limit](#limits) | |
 | `Struct` | `StructError` | The object does not fit the struct or class | |
 | `Input` | The exception of the file | The file that is saved could not be read | |
@@ -350,19 +356,47 @@ If a program never got the answer, for example because it stopped waiting, the c
 
 ## Settings
 
-They are given each time the database is opened, and are not saved. In Rust, they are fields of `Options`, and in Python,
-arguments of `staticdb.open` with the same names. The command line uses the normal ones.
+They are given each time the database is opened, and are not saved in it. The best place for them is a
+[config file](#config-file), because then all programs and the command line use the same ones. In Rust, they are also fields
+of `Options`, and in Python, arguments of `staticdb.open` with the same names. There, sizes are numbers of bytes.
 
 | Setting | Normal | What it does |
 |---|---|---|
-| `limit` of a folder | 80% of the disk | How much it may take, at least 4 GiB. New values are refused at 90% of it, or a bit earlier if it is small |
-| `cache_memory` | 256 MiB | How much memory each folder can take to keep objects, so that reading them again needs no disk |
-| `stream_memory` | 256 MiB | How much memory all streams can take together. If it is used up, new ones wait |
-| `stream_buffer` | 255 KiB | How much a stream reads or writes at once. Each stream has two of these buffers |
-| `largest_value` | 1 GiB | The largest object or file |
+| `limit` of a folder | 80% of the disk | How much it may take, at least 4 GB. New values are refused at 90% of it, or a bit earlier if it is small |
+| `cache_memory` | 256 MB | How much memory each folder can take to keep objects, so that reading them again needs no disk |
+| `stream_memory` | 256 MB | How much memory all streams can take together. If it is used up, new ones wait |
+| `stream_buffer` | 255 KB | How much a stream reads or writes at once. Each stream has two of these buffers |
+| `largest_value` | 1 GB | The largest object or file |
 | `without_missing` | No | Opens the database although a folder is missing. What is in it gives `Unavailable`, and no collection can be made or dropped |
 
 The limits when a database is made also decide which share of the data each folder gets. That does not change later.
+
+## Config file
+
+One file says where the database is and how it is opened. Its name ends with `.toml`, and it is opened instead of the folders:
+
+```toml
+# shop.toml
+folders = [
+  { path = "D:/data", limit = "500 GB" },  # At most this much is stored here.
+  { path = "E:/data" },                    # Without a limit, it is 80% of the disk.
+]
+
+# All of these can be left out. This is what they are then.
+cache_memory = "256 MB"    # For each folder: objects that are kept in memory
+stream_memory = "256 MB"   # For all uploads and downloads of large files together
+stream_buffer = "255 KB"   # How much of a file is read or written at once
+largest_value = "1 GB"     # The largest object or file
+without_missing = false    # Whether it opens although a folder is missing
+```
+
+- **Sizes** are a whole number and `KB`, `MB`, `GB` or `TB`, in quotes. As in Windows, 1 GB is 1,024 MB. A number without a unit
+  is an error, so nobody has to guess what it means.
+- **Paths** are written with `/`, also in Windows. One like `data` begins at the folder of the config file, wherever the program
+  is started.
+- **Mistakes** are errors that name the line, also a setting that does not exist.
+- **Limits** can be changed later, and count from the next time the database is opened. Folders cannot be added, and always have
+  to be all there. If one is lost, take it out of the file and set `without_missing = true` to read the rest.
 
 ## Monitoring
 
@@ -375,17 +409,19 @@ The limits when a database is made also decide which share of the data each fold
 | `fill` | Normal, a warning from 80% on, or full |
 | `is_stopped` | A flush has failed, so changes are refused until the database is opened again |
 | `refused` | How many changes were refused because it was full |
-| `large_values` | How many values are over 255 KiB |
+| `large_values` | How many values are over 255 KB |
 | `unmerged_tables` | How many tables wait to be merged. With more than 8, saving is slowed down |
 | `saves`, `save_time` | How many times it has flushed commits, and how long that took in total |
 
 ## Limits
+
+1 GB is 1,024 MB here, and 1 MB is 1,024 KB.
 
 | What | Limit |
 |---|---|
 | Partition key and ID together | 65,529 bytes. Neither can be empty |
 | Name of a collection or a key | 1 to 255 bytes, without control characters |
 | Collections | 10,000. For one per user, use a partition key instead |
-| Object or file | 1 GiB, see `largest_value` |
-| Transaction | 64 MiB, without the values over 255 KiB |
+| Object or file | 1 GB, see `largest_value` |
+| Transaction | 64 MB, without the values over 255 KB |
 | Programs that have a database open | One at a time |

@@ -23,11 +23,25 @@ impl Database {
     /// Opens the database in this folder, and makes a new one if there is none. It may take
     /// 80% of the disk.
     ///
+    /// If the path ends with `.toml`, it is a config file with all folders and settings, so that every
+    /// program opens the database in the same way:
+    ///
+    /// ```toml
+    /// cache_memory = "1 GB"
+    /// folders = [
+    ///   { path = "D:/data", limit = "500 GB" },
+    ///   { path = "E:/data" },
+    /// ]
+    /// ```
+    ///
+    /// The other settings have the same names as in [`Options`]. A path that is not a whole one begins at the
+    /// folder of the file. 1 GB is 1,024 MB.
+    ///
     /// # Errors
     ///
-    /// The same as for [`Database::open_with`].
-    pub async fn open(folder: impl AsRef<Path>) -> Result<Self, Error> {
-        staticdb_store::Database::open(folder).await.map(Self)
+    /// The same as for [`Database::open_with`], and [`Error::Config`] if the config file cannot be used.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        staticdb_store::Database::open(path).await.map(Self)
     }
 
     /// Opens the database that is spread over these folders, and makes a new one if there is
@@ -43,7 +57,7 @@ impl Database {
     ///   [`Options::without_missing`].
     /// * [`Error::Damaged`]: a file does not contain what was written to it.
     /// * [`Error::Invalid`]: the folders do not belong together, one of them is empty and the others
-    ///   are not, a limit is below 4 GiB, or the database is from a newer version that divides its
+    ///   are not, one of them is a config file, a limit is below 4 GiB, or the database is from a newer version that divides its
     ///   keys in another way.
     /// * [`Error::Io`]: a folder cannot be used.
     pub async fn open_with(

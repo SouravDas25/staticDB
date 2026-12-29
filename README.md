@@ -74,7 +74,8 @@ staticdb my-data < commands.txt
 `Get-Content commands.txt | staticdb my-data`. But the PowerShell of Windows itself makes a `?` out of letters like `é`
 on the way, so for them it has to be `cmd /c "staticdb my-data < commands.txt"`.
 
-For several SSDs, give a folder on each of them, every time: `staticdb D:/data E:/data new`.
+For several SSDs, give a folder on each of them, every time: `staticdb D:/data E:/data new`. Or write the folders and how much
+each can take into a [config file](./docs/api.md#config-file) once, and give that to all programs: `staticdb shop.toml new`.
 
 ## Python
 
@@ -128,7 +129,8 @@ with staticdb.open("my-data") as db:
         t.delete(photos, user="user1", name="old.jpg")
 ```
 
-For several SSDs, give one folder on each: `staticdb.open("D:/data", "E:/data")`. Several threads can use
+For several SSDs, give one folder on each: `staticdb.open("D:/data", "E:/data")`, or a
+[config file](./docs/api.md#config-file): `staticdb.open("shop.toml")`. Several threads can use
 everything at once, and `help(staticdb)` says more. To test the package, run `uv run pytest` in
 `crates/staticdb-python`.
 
