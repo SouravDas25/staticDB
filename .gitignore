@@ -1,12 +1,6 @@
 
-
-
 *.pyc
 .idea
-colors
-_windows/*
-
-cmake-build-debug/*
 
 # Rust build output
 /target
