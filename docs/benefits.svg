@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 818" role="img" aria-labelledby="title description" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14">
+  <title id="title">What each step of a save gives you</title>
+  <desc id="description">The way of a changed order through StaticDB, from the program to the SSD, with the benefit of each of the six steps next to it.</desc>
+  <style>
+    .back { fill: #ffffff; stroke: #d1d9e0; }
+    .box { fill: #f6f8fa; stroke: #afb8c1; }
+    .chip { fill: #ffffff; stroke: #afb8c1; }
+    .chosen { fill: #0b6e4f; stroke: #0b6e4f; }
+    .on-chosen { fill: #ffffff; }
+    .bad { fill: none; stroke: #cf222e; stroke-width: 1.5; }
+    .store { fill: none; stroke: #afb8c1; stroke-dasharray: 2 4; }
+    .way { fill: none; stroke: #59636e; stroke-width: 1.5; }
+    .read { stroke-dasharray: 6 4; }
+    .head { fill: #59636e; }
+    .to { stroke: #0b6e4f; stroke-width: 1.5; }
+    .dot { fill: #0b6e4f; }
+    text { fill: #1f2328; }
+    .soft { fill: #59636e; }
+    .fact { fill: #0b6e4f; font-weight: 600; }
+    .name { font-weight: 600; font-size: 15px; }
+    .gain { font-weight: 600; font-size: 17px; }
+    .small { font-size: 13px; }
+    .middle { text-anchor: middle; }
+    @media (prefers-color-scheme: dark) {
+      .back { fill: #0d1117; stroke: #3d444d; }
+      .box { fill: #151b23; stroke: #59636e; }
+      .chip { fill: #0d1117; stroke: #59636e; }
+      .chosen { fill: #4cc38a; stroke: #4cc38a; }
+      .on-chosen { fill: #0d1117; }
+      .bad { stroke: #ff7b72; }
+      .store { stroke: #59636e; }
+      .way { stroke: #9198a1; }
+      .head { fill: #9198a1; }
+      .to { stroke: #4cc38a; }
+      .dot { fill: #4cc38a; }
+      text { fill: #f0f6fc; }
+      .soft { fill: #9198a1; }
+      .fact { fill: #4cc38a; }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto">
+      <path class="head" d="M0 0 L8 4 L0 8 Z"/>
+    </marker>
+  </defs>
+
+  <rect class="back" x="0.5" y="0.5" width="879" height="817" rx="8"/>
+
+  <!-- The program -->
+  <rect class="box" x="150" y="20" width="250" height="48" rx="6"/>
+  <text class="name middle" x="275" y="49">Your program</text>
+
+  <!-- The way down -->
+  <path class="way" d="M275 68 V103" marker-end="url(#arrow)"/>
+  <text class="small soft" x="285" y="90">order 17 of anna, price = 60</text>
+  <path class="way" d="M275 188 V221" marker-end="url(#arrow)"/>
+  <path class="way" d="M275 306 V339" marker-end="url(#arrow)"/>
+  <path class="way" d="M275 424 V457" marker-end="url(#arrow)"/>
+  <path class="way" d="M275 542 V575" marker-end="url(#arrow)"/>
+  <text class="small soft" x="285" y="563">later</text>
+
+  <!-- The ways back -->
+  <path class="way" d="M150 480 H100 V54 H149" marker-end="url(#arrow)"/>
+  <text class="small soft" x="107" y="90">saved</text>
+  <path class="way read" d="M150 618 H60 V34 H149" marker-end="url(#arrow)"/>
+  <path class="way read" d="M150 520 H60"/>
+  <text class="small soft" x="53" y="90" text-anchor="end">reads</text>
+
+  <!-- Each SSD has all of this -->
+  <rect class="store" x="136" y="206" width="278" height="566" rx="10"/>
+  <text class="small soft middle" x="275" y="794">Each SSD has all of this for itself.</text>
+
+  <!-- 1 -->
+  <rect class="box" x="150" y="104" width="250" height="84" rx="6"/>
+  <text class="name" x="164" y="128">1  Pick the SSD for anna</text>
+  <rect class="chip" x="164" y="142" width="68" height="30" rx="4"/>
+  <text class="small middle" x="198" y="162">SSD 1</text>
+  <rect class="chosen" x="241" y="142" width="68" height="30" rx="4"/>
+  <text class="small middle on-chosen" x="275" y="162">SSD 2</text>
+  <rect class="chip" x="318" y="142" width="68" height="30" rx="4"/>
+  <text class="small middle" x="352" y="162">SSD 3</text>
+
+  <!-- 2 -->
+  <rect class="box" x="150" y="222" width="250" height="84" rx="6"/>
+  <text class="name" x="164" y="246">2  Compare the versions</text>
+  <rect class="chip" x="164" y="260" width="96" height="30" rx="4"/>
+  <text class="small middle" x="212" y="280">you read 7</text>
+  <text class="name middle" x="275" y="280">=</text>
+  <rect class="chip" x="290" y="260" width="96" height="30" rx="4"/>
+  <text class="small middle" x="338" y="280">it is still 7</text>
+
+  <!-- 3 -->
+  <rect class="box" x="150" y="340" width="250" height="84" rx="6"/>
+  <text class="name" x="164" y="364">3  Write to the log on the SSD</text>
+  <rect class="chip" x="164" y="378" width="14" height="30" rx="3"/>
+  <rect class="chip" x="182" y="378" width="14" height="30" rx="3"/>
+  <rect class="chosen" x="200" y="378" width="14" height="30" rx="3"/>
+  <rect class="chip" x="218" y="378" width="14" height="30" rx="3"/>
+  <rect class="chip" x="236" y="378" width="14" height="30" rx="3"/>
+  <path class="way" d="M256 393 H285" marker-end="url(#arrow)"/>
+  <rect class="chip" x="290" y="378" width="96" height="30" rx="4"/>
+  <text class="small middle" x="338" y="398">one flush</text>
+
+  <!-- 4 -->
+  <rect class="box" x="150" y="458" width="250" height="84" rx="6"/>
+  <text class="name" x="164" y="482">4  Keep it in memory</text>
+  <rect class="chip" x="164" y="496" width="107" height="30" rx="4"/>
+  <text class="small middle" x="217.500" y="516">new changes</text>
+  <rect class="chip" x="279" y="496" width="107" height="30" rx="4"/>
+  <text class="small middle" x="332.500" y="516">used often</text>
+
+  <!-- 5 and 6 -->
+  <rect class="box" x="150" y="576" width="250" height="180" rx="6"/>
+  <text class="name" x="164" y="600">5  Put it in its place on the SSD</text>
+  <rect class="chip" x="164" y="614" width="107" height="30" rx="4"/>
+  <text class="small middle" x="217.500" y="634">sorted tables</text>
+  <rect class="chip" x="279" y="614" width="107" height="30" rx="4"/>
+  <text class="small middle" x="332.500" y="634">large files</text>
+  <text class="name" x="164" y="696">6  Check each 4 KiB</text>
+  <rect class="chip" x="164" y="710" width="30" height="30" rx="4"/>
+  <rect class="chip" x="202.400" y="710" width="30" height="30" rx="4"/>
+  <rect class="chip" x="240.800" y="710" width="30" height="30" rx="4"/>
+  <rect class="chip" x="279.200" y="710" width="30" height="30" rx="4"/>
+  <rect class="bad" x="317.600" y="710" width="30" height="30" rx="4"/>
+  <rect class="chip" x="356" y="710" width="30" height="30" rx="4"/>
+  <g class="way">
+    <path d="M173 725 l4 4 l8 -8"/>
+    <path d="M211.400 725 l4 4 l8 -8"/>
+    <path d="M249.800 725 l4 4 l8 -8"/>
+    <path d="M288.200 725 l4 4 l8 -8"/>
+    <path d="M365 725 l4 4 l8 -8"/>
+  </g>
+  <path class="bad" d="M327.600 720 l10 10 M337.600 720 l-10 10"/>
+
+  <!-- What each step gives -->
+  <g class="to">
+    <path d="M400 122 H440"/>
+    <path d="M400 240 H440"/>
+    <path d="M400 358 H440"/>
+    <path d="M400 476 H440"/>
+    <path d="M400 594 H440"/>
+    <path d="M400 690 H440"/>
+  </g>
+  <g class="dot">
+    <circle cx="440" cy="122" r="4"/>
+    <circle cx="440" cy="240" r="4"/>
+    <circle cx="440" cy="358" r="4"/>
+    <circle cx="440" cy="476" r="4"/>
+    <circle cx="440" cy="594" r="4"/>
+    <circle cx="440" cy="690" r="4"/>
+  </g>
+
+  <text class="gain" x="456" y="128">All orders of a user are found at once</text>
+  <text x="456" y="149">They are next to each other on one SSD.</text>
+  <text class="fact" x="456" y="170">Up to 21,000 lists of 100 orders per second</text>
+
+  <text class="gain" x="456" y="246">No change gets lost</text>
+  <text x="456" y="267">If somebody else was faster, nothing is saved,</text>
+  <text x="456" y="286">and the update starts again with the newer order.</text>
+
+  <text class="gain" x="456" y="364">Saved means saved, also after a power cut</text>
+  <text x="456" y="385">The answer comes after the flush. All who wait share it.</text>
+  <text class="fact" x="456" y="406">One save at a time: 400 per second</text>
+  <text class="fact" x="456" y="425">4,096 at the same time: 170,000 per second</text>
+
+  <text class="gain" x="456" y="482">What is used often needs no SSD</text>
+  <text x="456" y="503">And a read never waits for a save.</text>
+  <text class="fact" x="456" y="524">Without the cache: 280,000 reads per second</text>
+  <text class="fact" x="456" y="543">With it: 4,600,000 reads per second</text>
+
+  <text class="gain" x="456" y="600">More data than fits in memory</text>
+  <text x="456" y="621">Memory only knows where to look.</text>
+  <text x="456" y="640">Large files go straight there, in pieces.</text>
+  <text class="fact" x="456" y="661">1 GiB in and out with 23 MiB of memory, without the cache</text>
+
+  <text class="gain" x="456" y="696">Damaged data is an error, not a wrong answer</text>
+  <text x="456" y="717">If a checksum does not fit, only what is in that place</text>
+  <text x="456" y="736">cannot be read. Everything else still can.</text>
+</svg>
