@@ -18,8 +18,8 @@ mod _native {
     use crate::database::{Database, Status, open};
     #[pymodule_export]
     use crate::errors::{
-        ChangedError, DamagedError, Error, ExistsError, InvalidError, IoError, LockedError,
-        MissingError, NotFoundError, NotSavedError, ResultUnknownError, StoreFullError,
-        StructError, TooLargeError, UnavailableError,
+        ChangedError, ConfigError, DamagedError, Error, ExistsError, InvalidError, IoError,
+        LockedError, MissingError, NotFoundError, NotSavedError, ResultUnknownError,
+        StoreFullError, StructError, TooLargeError, UnavailableError,
     };
 }

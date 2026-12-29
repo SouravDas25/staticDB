@@ -13,6 +13,8 @@ use std::sync::Arc;
 pub enum Error {
     /// Something that was given is not allowed, such as a key, name, size or limit.
     Invalid(&'static str),
+    /// The config file cannot be used. The text says where and why.
+    Config(Arc<str>),
     /// The key, value or commit is over its limit.
     TooLarge(&'static str),
     /// A struct and its bytes do not fit together, for example because the collection has other
@@ -81,6 +83,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(problem) | Self::TooLarge(problem) => f.write_str(problem),
+            Self::Config(problem) => f.write_str(problem),
             Self::Struct(problem) => write!(f, "the struct does not fit: {problem}"),
             Self::Input(error) => write!(f, "the value could not be read: {error}"),
             Self::NotSaved(error) => write!(f, "nothing was saved: {error}"),

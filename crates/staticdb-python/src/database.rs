@@ -37,6 +37,13 @@ pub fn open(
     cache_memory: Option<usize>,
     without_missing: bool,
 ) -> PyResult<Database> {
+    let sizes = [stream_memory, stream_buffer, cache_memory];
+    let is_normal = largest_value.is_none() && sizes == [None; 3] && !without_missing;
+    // It can be a config file, which has all settings itself.
+    if let ([(path, None)], true) = (&folders[..], is_normal) {
+        let database = wait(py, staticdb_store::Database::open(path))?;
+        return Ok(Database(Mutex::new(Some(Arc::new(database)))));
+    }
     let mut options = Options::default();
     options.largest_value = largest_value.unwrap_or(options.largest_value);
     options.stream_memory = stream_memory.unwrap_or(options.stream_memory);

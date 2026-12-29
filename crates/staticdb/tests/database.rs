@@ -32,6 +32,32 @@ fn is_invalid<T>(result: &Result<T, Error>) -> bool {
 }
 
 #[tokio::test]
+async fn a_config_file_opens_the_same_database_as_its_folders() {
+    let folder = folder("config");
+    std::fs::create_dir_all(&folder).unwrap();
+    let config = folder.join("shop.toml");
+    let text = "folders = [{ path = \"one\", limit = \"5 GB\" }, { path = \"two\" }]";
+    std::fs::write(&config, text).unwrap();
+    let database = Database::open(&config).await.unwrap();
+    assert_eq!(database.stores()[0].limit, 5 << 30);
+    put(&files(&database).await, "a", b"data").await;
+    database.close().await;
+
+    let folders = ["one", "two"].map(|name| Folder::new(folder.join(name)));
+    let database = Database::open_with(folders, Options::default());
+    let database = database.await.unwrap();
+    let data = files(&database).await.get("a").await.unwrap();
+    assert_eq!(data.as_deref(), Some(&b"data"[..]));
+    database.close().await;
+
+    let alone = Database::open_with([Folder::new(&config)], Options::default());
+    assert!(is_invalid(&alone.await));
+    std::fs::write(&config, "folders = [").unwrap();
+    let wrong = Database::open(&config).await;
+    assert!(matches!(wrong, Err(Error::Config(_))));
+}
+
+#[tokio::test]
 async fn data_is_still_there_after_opening_again() {
     let folder = folder("again").join("made").join("by the database");
 

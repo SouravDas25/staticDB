@@ -130,7 +130,7 @@ fn make(
         };
         // The limits decide for ever how the data is spread, so they have to be right from the start.
         if limit < smallest_limit {
-            return Err(Error::Invalid("a store needs a limit of at least 4 GiB"));
+            return Err(Error::Invalid("a store needs a limit of at least 4 GB"));
         }
         limits.push((store_no, limit));
     }

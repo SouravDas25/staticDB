@@ -1820,7 +1820,7 @@ t.commit().await?;                                     // `Changed` or `Exists` 
 
 | Operation of the database | Result |
 |---|---|
-| `open(folder)`, `open_with(folders, options)` | Opens the database, creating it if needed. Each folder has a size limit |
+| `open(folder)`, `open(config file)`, `open_with(folders, options)` | Opens the database, creating it if needed. Each folder has a size limit |
 | `collection`, `files`, `transaction` | See above |
 | `names()` | The names of all collections |
 | `drop_collection(name)` | Deletes a collection with everything in it, and gives whether there was one |
@@ -1890,11 +1890,12 @@ file (`staticdb my-data`).
 - **Files are streams,** in both directions. A copy that fails leaves nothing behind, and a file on the computer is never
   replaced.
 - **Nothing in an object can control the terminal.** Control characters are written like `\u001b`.
-- **Limits.** Each program gives the limits when it opens the database, and they are not saved. The command
-  line uses the normal one, which is 80% of each disk.
+- **Limits.** They are given when the database is opened, and are not saved in it. A
+  [config file](./api.md#config-file) gives every program the same ones. With folders only, the command line uses the normal
+  limit, which is 80% of each disk.
 
 It took the place of the query language that was sketched here, which was like the one of the C++ version. Not possible yet:
-opening a database although a folder is missing, and what is in [Left out for now](#left-out-for-now).
+what is in [Left out for now](#left-out-for-now).
 
 ## Code layout
 
@@ -2126,6 +2127,7 @@ There is one error type. The server turns it into HTTP codes:
 | Error | HTTP | Meaning |
 |---|---|---|
 | `Invalid` | 400 | Bad address, name, query or import, two partition keys in one commit, or a size that does not match |
+| `Config` | none | The config file cannot be used. The error names the line |
 | `Input` | none | The value could not be read from its stream, usually because the client is gone |
 | `TooLarge` | 413 | The key, value or commit is over its limit |
 | `Damaged` | 500 | A checksum is wrong. The error names the file and position |
@@ -2152,6 +2154,7 @@ HTTP.
 | `crc32fast` | Checksums | Disk, database |
 | `siphasher` | The key hash | Types |
 | `pyo3` | Lets Python call Rust | Python package |
+| `toml` | Reads the config file | Database |
 | `getrandom` | The database ID, the hash secret, file markers and the start of the owner numbers | Disk |
 | `fs4` | How much space is free on the SSD, and reserving it on Linux | Disk |
 | `mimalloc` | A faster memory allocator for the unit tests | Tests of the engine and the database |

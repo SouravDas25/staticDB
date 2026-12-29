@@ -40,6 +40,7 @@ import msgspec
 from . import _native
 from ._native import (
     ChangedError,
+    ConfigError,
     DamagedError,
     Error,
     ExistsError,
@@ -61,6 +62,7 @@ from ._native import (
 __all__ = [
     "ChangedError",
     "Collection",
+    "ConfigError",
     "DamagedError",
     "Database",
     "Error",
@@ -514,6 +516,18 @@ def open(
 
     Each SSD should have one of them. Which folder has what is decided when the database is made, and never
     changes. So it always needs the same folders, and no other one can be added later.
+
+    Instead of folders and settings, it can be a config file that ends with `.toml`, so that every program
+    opens the database in the same way: `staticdb.open("shop.toml")`.
+
+        cache_memory = "1 GB"
+        folders = [
+          { path = "D:/data", limit = "500 GB" },
+          { path = "E:/data" },
+        ]
+
+    The settings in it have the same names as here. A path that is not a whole one begins at the folder of the
+    file. 1 GB is 1,024 MB. If something in it is wrong, it raises `ConfigError`.
 
     A process that was forked cannot use it. Open it in the process that needs it.
 

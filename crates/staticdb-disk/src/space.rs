@@ -74,7 +74,7 @@ impl Space {
 
     pub fn set_limit(&self, limit: u64) -> Result<(), Error> {
         if limit < self.reserve.smallest_limit {
-            return Err(Error::Invalid("a store needs a limit of at least 4 GiB"));
+            return Err(Error::Invalid("a store needs a limit of at least 4 GB"));
         }
         self.limit.store(limit, Ordering::Relaxed);
         Ok(())

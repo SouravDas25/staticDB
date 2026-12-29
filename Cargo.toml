@@ -35,6 +35,7 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 siphasher = "1.0.6"
 syn = "3.0.10"
 tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 # The tests go through thousands of crashes. This makes them ten times faster.
 [profile.test]

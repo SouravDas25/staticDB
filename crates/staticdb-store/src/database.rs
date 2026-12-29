@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 
+use crate::config::{Config, is_config};
 use crate::options::{Folder, Options, Settings};
 use tokio::sync::oneshot;
 
@@ -29,10 +30,11 @@ pub struct Database {
 }
 
 impl Database {
-    /// Opens the database in this folder, and makes a new one if there is none.
-    pub async fn open(folder: impl AsRef<Path>) -> Result<Self, Error> {
-        let folder = Folder::new(folder.as_ref());
-        Self::open_with([folder], Options::default()).await
+    /// Opens the database in this folder, or the one of this config file if the path ends with `.toml`.
+    /// Makes a new one if there is none.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let Config { folders, options } = Config::at(path.as_ref())?;
+        Self::open_with(folders, options).await
     }
 
     /// Opens the database that is spread over these folders, and makes a new one if there is none.
@@ -44,6 +46,13 @@ impl Database {
         folders: impl IntoIterator<Item = Folder>,
         options: Options,
     ) -> Result<Self, Error> {
+        let folders: Vec<_> = folders.into_iter().collect();
+        // Otherwise, it would become a folder with this name.
+        if folders.iter().any(|folder| is_config(&folder.path)) {
+            return Err(Error::Invalid(
+                "a config file is opened alone, because all folders and settings are in it",
+            ));
+        }
         let source = |folder: Folder| Source {
             name: folder.path.display().to_string(),
             open: Box::new(move || Ok(Arc::new(RealDisk::new(&folder.path)?))),
