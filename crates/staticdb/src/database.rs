@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
-use crate::changes::Changes;
 use crate::collection::Collection;
 use crate::files::Files;
-use crate::keys::Keys;
-use crate::record::Record;
+use crate::key::FileKeys;
+use crate::record::{Record, kind};
+use crate::transaction::Transaction;
 use staticdb_store::{Error, Folder, Options, Recovery, Status};
 
 /// An open database.
@@ -14,9 +14,9 @@ use staticdb_store::{Error, Folder, Options, Recovery, Status};
 /// It works with any async runtime. To use it from several tasks, put it in an
 /// [`Arc`](std::sync::Arc).
 ///
-/// All collections have different names, whether they have structs or files. The database only knows
-/// what [kind of keys](Keys) each one has. What is in them has to be known to the program: with the
-/// wrong struct, reading gives [`Error::Struct`].
+/// All collections have different names, whether they have structs or files. The database knows which of the
+/// two each one has, and the names and types of its partition key and ID. The other fields of a struct are
+/// only known to the program: with the wrong ones, reading gives [`Error::Struct`].
 pub struct Database(staticdb_store::Database);
 
 impl Database {
@@ -54,55 +54,43 @@ impl Database {
         database.await.map(Self)
     }
 
-    /// Creates a collection for this struct. If there is one already with this name and the same kind
-    /// of keys, this gives that one. The name is text of 1 to 255 bytes without control characters.
+    /// The collection of these structs with this name. If there is none, it is made. The name is text of 1
+    /// to 255 bytes without control characters.
     ///
-    /// Once this returns `Ok`, the collection is on every SSD, and survives a crash or power cut.
-    /// If the caller stops waiting, it is created all the same.
+    /// Finding one only looks in memory. Once a new one is returned, it is on every SSD, and survives a
+    /// crash or power cut. If the caller stops waiting, it is made all the same.
     ///
     /// # Errors
     ///
-    /// * [`Error::Invalid`]: this cannot be a name, or there is a collection with this name and
-    ///   another kind of keys.
+    /// * [`Error::Invalid`]: this cannot be a name, or there is a collection with this name that has another
+    ///   partition key or ID, or files.
     /// * [`Error::ResultUnknown`]: it is not there now, but it can be there once another one was
-    ///   created or deleted, or the database was opened again. Creating the same one again finishes
-    ///   it.
+    ///   made or dropped, or the database was opened again. Asking for it again finishes it.
     /// * [`Error::NotSaved`]: there was no thread for it, and nothing has changed.
-    /// * [`Error::Missing`]: this is not possible while a store is missing.
-    /// * [`Error::Unavailable`]: nothing has changed. A flush has failed before, so the database
-    ///   has to be opened again.
+    /// * [`Error::Missing`]: a new one cannot be made while a store is missing.
+    /// * [`Error::Unavailable`]: the database is closed, or a flush has failed before, so it has to be opened
+    ///   again. Nothing has changed.
     /// * [`Error::TooLarge`]: there are 10,000 collections already.
-    pub async fn create_collection<T: Record>(&self, name: &str) -> Result<Collection<T>, Error> {
-        let collection = self.0.create_collection(name, &T::KEYS.kind()).await?;
-        Ok(Collection::new(collection))
+    pub async fn collection<T: Record>(&self, name: &str) -> Result<Collection<T>, Error> {
+        let collection = self.0.create_collection(name, &kind::<T>()).await;
+        collection.map(Collection::new)
     }
 
-    /// Creates a collection for files, with this kind of keys.
+    /// The files with this name, and the names of their partition key and ID, like `("user", "name")`, or
+    /// only of the ID. If there are none, the collection is made. See [`FileKeys`] for keys that are not
+    /// text.
     ///
     /// # Errors
     ///
-    /// The same as for [`Database::create_collection`].
-    pub async fn create_files(&self, name: &str, keys: Keys) -> Result<Files, Error> {
-        self.0
-            .create_collection(name, &keys.kind())
-            .await
-            .map(Files)
+    /// The same as for [`Database::collection`].
+    pub async fn files(&self, name: &str, keys: impl FileKeys) -> Result<Files, Error> {
+        let files = self.0.create_collection(name, &keys.kind()).await;
+        files.map(Files)
     }
 
-    /// The collection with this name, or `None` if there is none, or if it has another kind of keys
-    /// than this struct. It only looks in memory.
-    #[must_use]
-    pub fn collection<T: Record>(&self, name: &str) -> Option<Collection<T>> {
-        let collection = self.0.collection(name)?;
-        (Keys::of(&collection) == T::KEYS).then(|| Collection::new(collection))
-    }
-
-    /// The files with this name, or `None` if there are none. It only looks in memory.
-    ///
-    /// For a collection of structs, this gives their bytes, which are MessagePack.
-    #[must_use]
-    pub fn files(&self, name: &str) -> Option<Files> {
-        self.0.collection(name).map(Files)
+    /// Begins a transaction: several changes that are saved together or not at all.
+    pub fn transaction(&self) -> Transaction<'_> {
+        Transaction::new(&self.0)
     }
 
     /// The names of all collections, of structs and of files, in order.
@@ -115,6 +103,9 @@ impl Database {
     /// Deletes the collection with this name and all that is in it, whether it has structs or files.
     /// Gives `false` if there is none.
     ///
+    /// If the database is in an [`Arc`](std::sync::Arc), this has to be written as
+    /// `Database::drop(&database, "orders")`, because the `Arc` has a `drop` of its own.
+    ///
     /// Once this returns `Ok`, it is gone for ever, however much was in it. The space is freed in the
     /// background. A new collection with the same name is empty. Whoever still has the deleted one gets
     /// [`Error::Invalid`], and so do commits that have not begun yet. Those that have are finished. If
@@ -124,39 +115,13 @@ impl Database {
     ///
     /// * [`Error::NotSaved`]: nothing has changed, and the collection can still be used.
     /// * [`Error::ResultUnknown`]: nobody can use it any more, but it can be there again after the
-    ///   database was opened again. Deleting it again finishes it, and gives `false` then. So does
-    ///   creating or deleting another one.
+    ///   database was opened again. Dropping it again finishes it, and gives `false` then. So does
+    ///   making or dropping another one.
     /// * [`Error::Missing`]: this is not possible while a store is missing.
     /// * [`Error::Unavailable`]: nothing has changed. A flush has failed before, so the database
     ///   has to be opened again.
-    pub async fn delete_collection(&self, name: &str) -> Result<bool, Error> {
+    pub async fn drop(&self, name: &str) -> Result<bool, Error> {
         self.0.delete_collection(name).await
-    }
-
-    /// Saves all of these changes together or none of them. Once it returns `Ok`, they survive a
-    /// crash or power cut.
-    ///
-    /// Commits that are waiting at the same time are saved with one flush.
-    ///
-    /// If the caller stops waiting, a commit that is already queued is still saved.
-    ///
-    /// # Errors
-    ///
-    /// * [`Error::Changed`]: nothing changed, because one of the structs to
-    ///   [replace](Changes::replace) has another version now.
-    /// * [`Error::NotSaved`]: nothing changed, and it is safe to try again. To do so,
-    ///   keep a clone of the changes.
-    /// * [`Error::StoreFull`]: nothing changed. Deleting still works.
-    /// * [`Error::TooLarge`]: a value is over [`Options::largest_value`], or the places of all
-    ///   large values together do not fit in one commit.
-    /// * [`Error::Invalid`]: a collection or an uploaded file is from another database, or a
-    ///   collection was deleted.
-    /// * [`Error::ResultUnknown`]: opening the database again shows whether it was saved.
-    /// * [`Error::Unavailable`]: nothing changed. The folder for this partition key is missing, the
-    ///   database has to be opened again, or a collection may be deleted, which only a missing folder
-    ///   could tell.
-    pub async fn commit(&self, changes: Changes) -> Result<(), Error> {
-        self.0.commit(changes.0).await
     }
 
     /// Merges everything, so that replaced and deleted data takes no space any more. It

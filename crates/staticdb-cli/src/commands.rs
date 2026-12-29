@@ -1,6 +1,8 @@
 //! What the shell can do.
 
-use staticdb::{Address, Changes, Database, Files, Fill, Keys, Status};
+use staticdb_store::{
+    Address, Changes, Collection, Database, Fill, Holds, KeyField, KeyType, Kind, Part, Status,
+};
 use tokio::fs::{self, File};
 use tokio::io::{self, AsyncReadExt, BufReader};
 
@@ -107,11 +109,11 @@ pub async fn run(database: &Database, words: &[String]) -> Result<String> {
             return Ok(stores.join("\n"));
         }
         ["create", name] => {
-            database.create_files(name, Keys::Plain).await?;
+            database.create_collection(name, &kind(false)).await?;
             "created"
         }
         ["create", name, "partition-key"] => {
-            database.create_files(name, Keys::WithPartition).await?;
+            database.create_collection(name, &kind(true)).await?;
             "created"
         }
         ["drop", name] => {
@@ -127,22 +129,21 @@ pub async fn run(database: &Database, words: &[String]) -> Result<String> {
         },
         ["get", name, ref keys @ ..] => return get(&find(database, name)?, keys).await,
         ["put", name, ref keys @ .., object] => {
-            let files = find(database, name)?;
-            let address = address(&files, keys)?;
+            let collection = find(database, name)?;
+            let keys = parts(&collection, keys)?;
             let mut changes = Changes::new();
-            changes.set(&files, address, to_bytes(object, keys)?)?;
+            changes.set(&collection, address(&keys), to_bytes(object, &keys)?)?;
             database.commit(changes).await?;
             "saved"
         }
         ["delete", name, ref keys @ ..] => {
-            let files = find(database, name)?;
-            let mut changes = Changes::new();
-            changes.delete(&files, address(&files, keys)?)?;
-            database.commit(changes).await?;
+            let collection = find(database, name)?;
+            let keys = parts(&collection, keys)?;
+            collection.delete(address(&keys)).await?;
             "deleted"
         }
         ["upload", name, ref keys @ .., path] => {
-            upload(database, &find(database, name)?, keys, path).await?;
+            upload(&find(database, name)?, keys, path).await?;
             "saved"
         }
         ["download", name, ref keys @ .., path] => {
@@ -167,32 +168,65 @@ pub async fn run(database: &Database, words: &[String]) -> Result<String> {
     Ok(done.to_owned())
 }
 
-fn find(database: &Database, name: &str) -> Result<Files> {
-    // Objects and files are the same kind of collection for the database.
-    let files = database.files(name);
-    files.ok_or_else(|| format!("there is no collection {name}").into())
-}
-
-fn address<'a>(files: &Files, keys: &[&'a str]) -> Result<Address<'a>> {
-    match (files.keys(), keys) {
-        (Keys::Plain, [key]) => Ok((*key).into()),
-        (Keys::WithPartition, [partition_key, key]) => Ok((*partition_key, *key).into()),
-        (keys, _) => Err(format!("an address in {} is {}", files.name(), parts(keys)).into()),
+/// What the shell creates. Files can be in it as well.
+fn kind(has_partition_key: bool) -> Kind {
+    let field = |name: &str| KeyField {
+        name: name.into(),
+        ty: KeyType::Text,
+    };
+    Kind {
+        holds: Holds::Objects,
+        partition_key: has_partition_key.then(|| field("partition_key")),
+        id: field("key"),
     }
 }
 
-const fn parts(keys: Keys) -> &'static str {
-    match keys {
-        Keys::Plain => "a key",
-        Keys::WithPartition => "a partition key and a key",
+fn find(database: &Database, name: &str) -> Result<Collection> {
+    let collection = database.collection(name);
+    collection.ok_or_else(|| format!("there is no collection {name}").into())
+}
+
+/// What the words of an address are in this collection. Programs can have other keys than text.
+fn parts<'a>(collection: &Collection, words: &[&'a str]) -> Result<Vec<Part<'a>>> {
+    let kind = collection.kind();
+    let types = kind.partition_key.iter().chain([&kind.id]);
+    let types: Vec<_> = types.map(|field| field.ty).collect();
+    if types.len() != words.len() {
+        let (name, needed) = (collection.name(), needed(kind));
+        return Err(format!("an address in {name} is {needed}").into());
+    }
+    let part = |(ty, word): (KeyType, &&'a str)| {
+        Ok(match ty {
+            KeyType::Text => Part::Text(word),
+            KeyType::Bytes => Part::Bytes(word.as_bytes()),
+            KeyType::Number => {
+                let number = word.parse();
+                Part::Number(number.map_err(|_| format!("{word} is not a whole number"))?)
+            }
+        })
+    };
+    types.into_iter().zip(words).map(part).collect()
+}
+
+fn address<'a>(parts: &[Part<'a>]) -> Address<'a> {
+    match *parts {
+        [partition_key, key] => (partition_key, key).into(),
+        _ => parts[0].into(),
+    }
+}
+
+const fn needed(kind: &Kind) -> &'static str {
+    match kind.partition_key {
+        None => "a key",
+        Some(_) => "a partition key and a key",
     }
 }
 
 fn collections(database: &Database) -> String {
-    let names = database.names();
-    let all = names.iter().filter_map(|name| database.files(name));
+    let all = database.collections();
     let all: Vec<_> = all
-        .map(|files| format!("{}: {}", files.name(), parts(files.keys())))
+        .iter()
+        .map(|one| format!("{}: {}", one.name(), needed(one.kind())))
         .collect();
     match all.is_empty() {
         true => "there are no collections yet".to_owned(),
@@ -216,8 +250,9 @@ fn show_store(status: &Status) -> String {
 
 const NOTHING: &str = "there is nothing at this address";
 
-async fn get(files: &Files, keys: &[&str]) -> Result<String> {
-    let stream = files.get_stream(address(files, keys)?).await?;
+async fn get(collection: &Collection, keys: &[&str]) -> Result<String> {
+    let address = address(&parts(collection, keys)?);
+    let stream = collection.get_stream(address).await?;
     let mut stream = stream.ok_or(NOTHING)?;
     let size = stream.size();
     if size > MOST_SHOWN {
@@ -231,21 +266,22 @@ async fn get(files: &Files, keys: &[&str]) -> Result<String> {
     Ok(to_json(&bytes).unwrap_or_else(is_file))
 }
 
-async fn upload(database: &Database, files: &Files, keys: &[&str], path: &str) -> Result<()> {
-    let address = address(files, keys)?;
+async fn upload(collection: &Collection, keys: &[&str], path: &str) -> Result<()> {
+    let address = address(&parts(collection, keys)?);
     let file = File::open(path)
         .await
         .map_err(|error| format!("{path}: {error}"))?;
     let size = file.metadata().await?.len();
-    let upload = files.upload(address, file, Some(size)).await?;
+    let upload = collection.upload(address, file, Some(size)).await?;
     let mut changes = Changes::new();
-    changes.set_uploaded(files, address, upload)?;
-    Ok(database.commit(changes).await?)
+    changes.set_uploaded(collection, address, upload)?;
+    Ok(collection.commit(changes).await?)
 }
 
 /// Never replaces a file, and leaves none behind if it fails.
-async fn download(files: &Files, keys: &[&str], path: &str) -> Result<()> {
-    let stream = files.get_stream(address(files, keys)?).await?;
+async fn download(collection: &Collection, keys: &[&str], path: &str) -> Result<()> {
+    let address = address(&parts(collection, keys)?);
+    let stream = collection.get_stream(address).await?;
     let mut stream = BufReader::with_capacity(256 << 10, stream.ok_or(NOTHING)?);
     let file = File::create_new(path).await;
     let mut file = file.map_err(|error| format!("{path}: {error}"))?;

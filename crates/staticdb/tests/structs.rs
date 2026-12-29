@@ -1,46 +1,47 @@
 //! Tests with structs on a real disk, using only what programs can use.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use common::folder;
 use serde::{Deserialize, Serialize, Serializer};
-use staticdb::{Changes, Collection, Database, Error, Files, Keys, Record};
-
-/// An empty folder for one test.
-fn folder(name: &str) -> PathBuf {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    if folder.exists() {
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-    folder
-}
+use staticdb::{Collection, Database, Error, Files, KeyType, Record, Version};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Record)]
 struct Order {
     #[partition_key]
     user: String,
-    #[key]
-    id: String,
+    #[id]
+    order_id: u64,
     price: u32,
 }
 
-fn order(user: &str, id: &str, price: u32) -> Order {
-    let (user, id) = (user.to_owned(), id.to_owned());
-    Order { user, id, price }
+fn order(user: &str, order_id: u64, price: u32) -> Order {
+    let user = user.to_owned();
+    Order {
+        user,
+        order_id,
+        price,
+    }
 }
 
 /// Has no partition key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Record)]
 struct Counter {
-    #[key]
-    name: Vec<u8>,
+    #[id]
+    name: String,
     count: u64,
 }
 
-fn counter(name: &[u8], count: u64) -> Counter {
-    let name = name.to_vec();
+fn counter(name: &str, count: u64) -> Counter {
+    let name = name.to_owned();
     Counter { name, count }
+}
+
+fn is_invalid<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Invalid(_)))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,7 +61,7 @@ struct Item {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Record)]
 struct Everything {
     text: String,
-    #[key]
+    #[id]
     id: [u8; 4],
     numbers: (i8, u64, i64, f32, bool, char),
     items: Vec<Item>,
@@ -105,83 +106,98 @@ fn everything(id: u8, size: usize) -> Everything {
 async fn structs_come_back_as_they_were() {
     let folder = folder("everyday");
     let database = Database::open(&folder).await.unwrap();
-    let all = database.create_collection("all").await.unwrap();
+    let all = database.collection("all").await.unwrap();
     // The last one is over 256 KiB, so it is a large value.
     let saved = [(1, 0), (2, 1), (3, 1000), (4, 100_000)].map(|(id, size)| everything(id, size));
     for one in &saved {
-        all.put(one).await.unwrap();
+        all.insert(one).await.unwrap();
     }
     assert_eq!(database.stores()[0].large_values, 1);
-    let orders = database.create_collection::<Order>("orders");
-    let orders = orders.await.unwrap();
-    // The same key with two partition keys.
-    let first = order("user1", "order", 1);
-    let second = order("user2", "order", 2);
-    orders.put(&order("user1", "order", 0)).await.unwrap();
+    let orders = database.collection::<Order>("orders").await.unwrap();
+    // The same ID with two partition keys.
+    let first = order("user1", 17, 1);
+    let second = order("user2", 17, 2);
+    orders.put(&order("user1", 17, 0)).await.unwrap();
     orders.put(&second).await.unwrap();
     orders.put(&first).await.unwrap();
-    orders.put(&order("user1", "other", 3)).await.unwrap();
-    orders.delete(("user1", "other")).await.unwrap();
-    orders.delete(("user1", "missing")).await.unwrap();
+    orders.put(&order("user1", 16, 3)).await.unwrap();
+    assert!(orders.delete(("user1", 16)).await.unwrap());
+    assert!(!orders.delete(("user1", 16)).await.unwrap());
+    assert!(!orders.delete(("user2", 16)).await.unwrap());
     database.close().await;
 
     let database = Database::open(&folder).await.unwrap();
     assert_eq!(database.names(), ["all", "orders"]);
-    let all = database.collection::<Everything>("all").unwrap();
+    let all = database.collection::<Everything>("all").await.unwrap();
     for one in &saved {
         assert!(all.get(&one.id).await.unwrap().as_ref() == Some(one));
         let (again, _) = all.get_with_version(&one.id).await.unwrap().unwrap();
         assert!(again == *one);
     }
     assert_eq!(all.get(b"none").await.unwrap(), None);
-    let orders = database.collection::<Order>("orders").unwrap();
+    // The large one is read when it is its turn.
+    let mut list = all.list_all().unwrap();
+    let mut listed = Vec::with_capacity(saved.len());
+    while let Some(one) = list.next().await.unwrap() {
+        listed.push(one);
+    }
+    listed.sort_by_key(|one| one.id);
+    assert!(listed == saved);
+    let orders = database.collection::<Order>("orders").await.unwrap();
     assert_eq!(orders.name(), "orders");
-    let get = |user, id| orders.get((user, id));
-    assert_eq!(get("user1", "order").await.unwrap(), Some(first));
-    assert_eq!(get("user2", "order").await.unwrap(), Some(second));
-    assert_eq!(get("user1", "other").await.unwrap(), None);
-    let missing = orders.get_with_version(("user2", "other")).await;
+    // An address can be written in all of these ways.
+    let user = String::from("user1");
+    assert_eq!(orders.get((&user, 17)).await.unwrap(), Some(first));
+    let found = orders.get((&second.user, second.order_id)).await;
+    assert_eq!(found.unwrap().as_ref(), Some(&second));
+    let found = orders.get(second.address()).await.unwrap();
+    assert_eq!(found, Some(second));
+    assert_eq!(orders.get(("user1", 16)).await.unwrap(), None);
+    let missing = orders.get_with_version(("user2", 16)).await;
     assert_eq!(missing.unwrap(), None);
     database.close().await;
 }
 
-/// A collection of structs, and the same one as plain bytes.
-async fn both<T: Record>(database: &Database) -> (Collection<T>, Files) {
-    let structs = database.create_collection("both").await.unwrap();
-    (structs, database.files("both").unwrap())
-}
-
-async fn write(database: &Database, files: &Files, key: &str, bytes: &[u8]) {
-    let mut changes = Changes::new();
-    changes.set(files, key, bytes).unwrap();
-    database.commit(changes).await.unwrap();
-}
-
-/// Every program that knows MessagePack can read the structs. This never changes.
+/// Every program that knows `MessagePack` can read the structs, and save others. This never changes.
 #[tokio::test]
 async fn the_bytes_are_message_pack() {
-    let database = Database::open(folder("bytes of structs")).await.unwrap();
-    let orders = database.create_collection::<Order>("orders");
-    let orders = orders.await.unwrap();
-    orders.put(&order("user1", "é", 1000)).await.unwrap();
-    let files = database.files("orders").unwrap();
-    let bytes = files.get(("user1", "é")).await.unwrap().unwrap();
-    let expected = b"\x83\xA4user\xA5user1\xA2id\xA2\xC3\xA9\xA5price\xCD\x03\xE8";
-    assert_eq!(bytes[..], expected[..]);
-
-    let (counters, files) = both::<Counter>(&database).await;
-    // Another program can use another order and longer forms.
-    let bytes = b"\xDE\0\x02\xD9\x05count\xCE\0\0\0\x05\xA4name\xDC\0\x01a";
-    write(&database, &files, "a", bytes).await;
-    assert_eq!(counters.get("a").await.unwrap(), Some(counter(b"a", 5)));
+    let folder = folder("bytes of structs");
+    let database = Database::open(&folder).await.unwrap();
+    let orders = database.collection::<Order>("orders").await.unwrap();
+    orders.insert(&order("user1", 17, 1000)).await.unwrap();
+    database.collection::<Counter>("counters").await.unwrap();
     database.close().await;
+
+    // Only the store shows the bytes.
+    let database = staticdb_store::Database::open(&folder).await.unwrap();
+    let orders = database.collection("orders").unwrap();
+    // The same bytes are in a test of the Python package and in one of the command line.
+    let bytes = orders.get(("user1", 17)).await.unwrap().unwrap();
+    let expected = b"\x83\xA4user\xA5user1\xA8order_id\x11\xA5price\xCD\x03\xE8";
+    assert_eq!(bytes[..], expected[..]);
+    // Another program can use another order and longer forms.
+    let counters = database.collection("counters").unwrap();
+    let bytes = b"\xDE\0\x02\xD9\x05count\xCE\0\0\0\x05\xA4name\xD9\x01a";
+    write(&counters, "a", bytes).await;
+    database.close().await;
+
+    let database = Database::open(&folder).await.unwrap();
+    let counters = database.collection::<Counter>("counters").await.unwrap();
+    assert_eq!(counters.get("a").await.unwrap(), Some(counter("a", 5)));
+    database.close().await;
+}
+
+async fn write(collection: &staticdb_store::Collection, id: &str, bytes: &[u8]) {
+    let mut changes = staticdb_store::Changes::new();
+    changes.set(collection, id, bytes).unwrap();
+    collection.commit(changes).await.unwrap();
 }
 
 #[tokio::test]
 async fn a_struct_can_change_later() {
     #[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
     struct More {
-        #[key]
+        #[id]
         name: String,
         count: i128,
         #[serde(default)]
@@ -190,46 +206,40 @@ async fn a_struct_can_change_later() {
     }
     #[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
     struct Less {
-        #[key]
+        #[id]
         name: String,
     }
     #[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
     struct Smaller {
-        #[key]
+        #[id]
         name: String,
         count: u8,
     }
     #[derive(Debug, Serialize, Deserialize, Record)]
     struct OtherType {
-        #[key]
+        #[id]
         name: String,
         count: String,
     }
     #[derive(Debug, Serialize, Deserialize, Record)]
     struct OtherName {
-        #[key]
+        #[id]
         name: String,
         number: u64,
-    }
-    #[derive(Debug, Serialize, Deserialize, Record)]
-    struct First {
-        #[key]
-        name: String,
-        count: u64,
     }
     fn is_misfit<T>(result: Result<T, Error>, problem: &str) -> bool {
         // It is not damage, so nobody looks for a broken disk.
         matches!(result, Err(Error::Struct(text)) if text.contains(problem))
     }
 
-    let database = Database::open(folder("changing")).await.unwrap();
-    let (first, files) = both::<First>(&database).await;
-    for (name, count) in [("a", 200), ("b", 300)] {
-        let name = name.to_owned();
-        first.put(&First { name, count }).await.unwrap();
+    let folder = folder("changing");
+    let database = Database::open(&folder).await.unwrap();
+    let first = database.collection::<Counter>("all").await.unwrap();
+    for (name, count) in [("a", 200), ("b", 300), ("c", 1), ("d", 1), ("e", 1)] {
+        first.insert(&counter(name, count)).await.unwrap();
     }
     let name = "a".to_owned();
-    let more = database.collection::<More>("both").unwrap();
+    let more = database.collection::<More>("all").await.unwrap();
     let expected = More {
         name: name.clone(),
         count: 200,
@@ -237,26 +247,60 @@ async fn a_struct_can_change_later() {
         note: None,
     };
     assert_eq!(more.get("a").await.unwrap(), Some(expected));
-    let less = database.collection::<Less>("both").unwrap();
+    let less = database.collection::<Less>("all").await.unwrap();
     let expected = Less { name: name.clone() };
     assert_eq!(less.get("a").await.unwrap(), Some(expected));
-    let smaller = database.collection::<Smaller>("both").unwrap();
+    let smaller = database.collection::<Smaller>("all").await.unwrap();
     let expected = Smaller { name, count: 200 };
     assert_eq!(smaller.get("a").await.unwrap(), Some(expected));
     assert!(is_misfit(smaller.get("b").await, "300"));
 
-    let other = database.collection::<OtherType>("both").unwrap();
+    let other = database.collection::<OtherType>("all").await.unwrap();
     assert!(is_misfit(other.get("a").await, "expected a string"));
     assert!(is_misfit(other.get_with_version("a").await, "a string"));
-    let other = database.collection::<OtherName>("both").unwrap();
+    let changed = other.update("a", |_| panic!("there is nothing to change"));
+    assert!(is_misfit(changed.await, "a string"));
+    let other = database.collection::<OtherName>("all").await.unwrap();
     assert!(is_misfit(other.get("a").await, "missing field `number`"));
-    // A file is no struct, even if it is cut off or empty.
-    for bytes in [&b"\x89PNG"[..], b"\x82\xA4name\xA1a\xA5cou", b""] {
-        write(&database, &files, "a", bytes).await;
-        assert!(is_misfit(first.get("a").await, ""), "{bytes:?}");
+
+    // An update keeps what this struct has. The rest is gone.
+    smaller.update("a", |one| one.count -= 1).await.unwrap();
+    assert_eq!(first.get("a").await.unwrap(), Some(counter("a", 199)));
+    less.update("a", |_| {}).await.unwrap();
+    assert!(is_misfit(first.get("a").await, "missing field `count`"));
+    database.close().await;
+
+    // What was saved by others can be no struct at all, cut off or empty.
+    let database = staticdb_store::Database::open(&folder).await.unwrap();
+    let all = database.collection("all").unwrap();
+    let broken = [
+        ("c", &b"\x89PNG"[..]),
+        ("d", b"\x82\xA4name\xA1d\xA5cou"),
+        ("e", b""),
+    ];
+    for (name, bytes) in broken {
+        write(&all, name, bytes).await;
     }
-    // The others are not harmed.
-    assert_eq!(first.get("b").await.unwrap().unwrap().count, 300);
+    database.close().await;
+    let database = Database::open(&folder).await.unwrap();
+    let first = database.collection::<Counter>("all").await.unwrap();
+    for (name, _) in broken {
+        assert!(is_misfit(first.get(name).await, ""), "{name}");
+    }
+    // The others are not harmed, also in a list.
+    let mut list = first.list_all().unwrap();
+    let (mut good, mut bad) = (Vec::with_capacity(1), 0);
+    loop {
+        match list.next().await {
+            Ok(Some(one)) => good.push(one),
+            Ok(None) => break,
+            Err(error) => {
+                assert!(is_misfit::<()>(Err(error), ""));
+                bad += 1;
+            }
+        }
+    }
+    assert_eq!((good, bad), (vec![counter("b", 300)], 4));
     database.close().await;
 }
 
@@ -267,163 +311,356 @@ async fn what_does_not_fit_is_not_saved() {
     }
     #[derive(Serialize, Deserialize, Record)]
     struct Stubborn {
-        #[key]
+        #[partition_key]
+        user: String,
+        #[id]
         name: String,
         #[serde(serialize_with = "refuse")]
         value: u8,
     }
 
     let database = Database::open(folder("misfits")).await.unwrap();
-    let orders = database.create_collection::<Order>("orders");
-    let orders = orders.await.unwrap();
-    let counters = database.create_collection::<Counter>("counters");
-    let counters = counters.await.unwrap();
-    let stubborn = database.create_collection::<Stubborn>("stubborn");
-    let stubborn = stubborn.await.unwrap();
+    let orders = database.collection::<Order>("orders").await.unwrap();
+    let stubborn = database.collection::<Stubborn>("stubborn").await.unwrap();
 
-    let good = order("user1", "order", 1);
-    orders.put(&good).await.unwrap();
-    let version = orders.get_with_version(("user1", "order")).await;
-    let (_, version) = version.unwrap().unwrap();
+    orders.put(&order("user1", 17, 1)).await.unwrap();
+    let version = version(&orders, ("user1", 17)).await;
     let saves = database.stores()[0].saves;
-    for (user, id) in [("", "order"), ("user1", "")] {
-        let empty = order(user, id, 1);
-        let result = orders.put(&empty).await;
-        assert!(matches!(result, Err(Error::Invalid(_))));
-        let result = orders.replace(&empty, version).await;
-        assert!(matches!(result, Err(Error::Invalid(_))));
-    }
-    let long = order(&"u".repeat(60_000), &"o".repeat(6000), 1);
-    assert!(matches!(orders.put(&long).await, Err(Error::TooLarge(_))));
-    // The address has to have the parts that the struct has.
-    for result in [
-        orders.get("user1").await.map(drop),
-        orders.delete("user1").await,
-        counters.get(("user1", "order")).await.map(drop),
-        counters.delete(("user1", "order")).await,
+    let long = "u".repeat(65_530 - 8);
+    for (user, order_id) in [
+        ("", 17),
+        ("user1", u64::MAX),
+        ("user1", 1 << 63),
+        (&long, 1),
     ] {
-        assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+        let wrong = order(user, order_id, 1);
+        let address = (user, order_id);
+        let mut transaction = database.transaction();
+        for result in [
+            orders.insert(&wrong).await,
+            orders.put(&wrong).await,
+            orders.replace(&wrong, version).await,
+            orders.get(address).await.map(drop),
+            orders.get_with_version(address).await.map(drop),
+            orders.update(address, |_| {}).await,
+            orders.delete(address).await.map(drop),
+            transaction.insert(&orders, &wrong),
+            transaction.put(&orders, &wrong),
+            transaction.replace(&orders, &wrong, version),
+            transaction.update(&orders, address, |_| {}).await,
+            transaction.delete(&orders, address),
+        ] {
+            match result {
+                Err(Error::TooLarge(_)) => assert_eq!(user, long),
+                result => assert!(is_invalid(&result) && user != long, "{result:?}"),
+            }
+        }
+        // Nothing of all that is in it.
+        transaction.commit().await.unwrap();
     }
-    let (name, value) = ("a".to_owned(), 1);
-    let refused = Stubborn { name, value };
+    assert!(is_invalid(&orders.list("").map(drop)));
+    let refused = Stubborn {
+        user: "user1".to_owned(),
+        name: "a".to_owned(),
+        value: 1,
+    };
+    let mut transaction = database.transaction();
     for result in [
+        stubborn.insert(&refused).await,
         stubborn.put(&refused).await,
         stubborn.replace(&refused, version).await,
+        transaction.insert(&stubborn, &refused),
+        transaction.put(&stubborn, &refused),
+        transaction.replace(&stubborn, &refused, version),
     ] {
         assert!(matches!(result, Err(Error::Struct(text)) if text.contains("not today")));
     }
     assert_eq!(database.stores()[0].saves, saves);
 
-    // Those that failed are not in the commit, and leave no check behind.
-    let mut changes = Changes::new();
-    changes.put(&stubborn, &refused).unwrap_err();
-    changes.replace(&stubborn, &refused, version).unwrap_err();
-    let next = order("user1", "order", 2);
-    changes.put(&orders, &next).unwrap();
-    let other = changes.put(&orders, &order("user2", "order", 2));
-    assert!(matches!(other, Err(Error::Invalid(_))));
-    database.commit(changes).await.unwrap();
-    assert_eq!(orders.get(("user1", "order")).await.unwrap(), Some(next));
-    assert_eq!(orders.get(("user2", "order")).await.unwrap(), None);
+    // Those that failed leave no check behind.
+    let next = order("user1", 17, 2);
+    transaction.put(&orders, &next).unwrap();
+    transaction.commit().await.unwrap();
+    assert_eq!(orders.get(("user1", 17)).await.unwrap(), Some(next));
     database.close().await;
 }
 
-/// Nobody can open a collection with another kind of keys than it has.
+/// Nobody can open a collection with other keys than it has.
 #[tokio::test]
 async fn the_struct_says_which_keys_there_are() {
+    #[derive(Serialize, Deserialize, Record)]
+    struct OtherName {
+        #[partition_key]
+        customer: String,
+        #[id]
+        order_id: u64,
+    }
+    #[derive(Serialize, Deserialize, Record)]
+    struct OtherType {
+        #[partition_key]
+        user: String,
+        #[id]
+        order_id: String,
+    }
+    #[derive(Serialize, Deserialize, Record)]
+    struct Turned {
+        #[id]
+        user: String,
+        #[partition_key]
+        order_id: u64,
+    }
+    #[derive(Serialize, Deserialize, Record)]
+    struct NoPartitionKey {
+        user: String,
+        #[id]
+        order_id: u64,
+    }
+    /// Has the same keys: how large a number can be makes no difference.
+    #[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
+    #[serde(rename_all = "UPPERCASE")]
+    struct Same {
+        #[serde(rename = "order_id")]
+        #[id]
+        order_id: i16,
+        #[serde(default)]
+        price: u8,
+        #[serde(rename = "user")]
+        #[partition_key]
+        user: String,
+    }
+
     let database = Database::open(folder("kinds")).await.unwrap();
-    let orders = database.create_collection::<Order>("orders");
-    let orders = orders.await.unwrap();
-    let photos = database.create_files("photos", Keys::Plain).await.unwrap();
+    let orders = database.collection::<Order>("orders").await.unwrap();
+    let photos = database.files("photos", ("user", "name")).await.unwrap();
     assert_eq!(database.names(), ["orders", "photos"]);
-    assert_eq!(
-        database.files("orders").unwrap().keys(),
-        Keys::WithPartition
-    );
+    let number = ("order_id", KeyType::Number);
+    for result in [
+        database.collection::<OtherName>("orders").await.map(drop),
+        database.collection::<OtherType>("orders").await.map(drop),
+        database.collection::<Turned>("orders").await.map(drop),
+        database
+            .collection::<NoPartitionKey>("orders")
+            .await
+            .map(drop),
+        database.collection::<Order>("photos").await.map(drop),
+        // The keys are the same, but these are no files.
+        database.files("orders", ("user", number)).await.map(drop),
+        database.files("photos", ("name", "user")).await.map(drop),
+        database.files("photos", "name").await.map(drop),
+        database.files("photos", number).await.map(drop),
+        database.files("photos", ("user", number)).await.map(drop),
+        // Names that nothing can have.
+        database.files("new", ("name", "name")).await.map(drop),
+        database.files("new", "").await.map(drop),
+        database.files("", "name").await.map(drop),
+        database.collection::<Order>("a\nb").await.map(drop),
+    ] {
+        assert!(is_invalid(&result), "{result:?}");
+    }
+    assert_eq!(database.names(), ["orders", "photos"]);
 
-    let result = database.create_collection::<Counter>("orders").await;
-    assert!(matches!(result, Err(Error::Invalid(_))));
-    let result = database.create_collection::<Order>("photos").await;
-    assert!(matches!(result, Err(Error::Invalid(_))));
-    let result = database.create_files("orders", Keys::Plain).await;
-    assert!(matches!(result, Err(Error::Invalid(_))));
-    assert!(database.collection::<Counter>("orders").is_none());
-    assert!(database.collection::<Order>("photos").is_none());
-    assert!(database.collection::<Order>("nothing").is_none());
-    assert!(database.files("nothing").is_none());
+    // The same keys give the same collection.
+    let one = order("user1", 17, 1);
+    orders.insert(&one).await.unwrap();
+    let again = database.collection::<Order>("orders").await.unwrap();
+    assert_eq!(again.get(("user1", 17)).await.unwrap().as_ref(), Some(&one));
+    let same = database.collection::<Same>("orders").await.unwrap();
+    let expected = Same {
+        order_id: 17,
+        price: 0,
+        user: "user1".to_owned(),
+    };
+    assert_eq!(same.get(("user1", 17)).await.unwrap(), Some(expected));
 
-    // The same kind gives the same collection.
-    let one = order("user1", "order", 1);
-    orders.put(&one).await.unwrap();
-    let again = database.create_collection::<Order>("orders");
-    let again = again.await.unwrap();
-    let address = ("user1", "order");
-    assert_eq!(again.get(address).await.unwrap().as_ref(), Some(&one));
-
-    // Both kinds are deleted in the same way, and a new one can have other keys.
+    // Both kinds are dropped in the same way.
+    photos
+        .put(("user1", "a"), &b"photo"[..], None)
+        .await
+        .unwrap();
+    let version = version(&orders, ("user1", 17)).await;
+    let mut all = orders.list("user1").unwrap();
+    let mut all_photos = photos.list_all().unwrap();
     for name in ["orders", "photos"] {
-        assert!(database.delete_collection(name).await.unwrap());
-        assert!(!database.delete_collection(name).await.unwrap());
+        assert!(database.drop(name).await.unwrap());
+        assert!(!database.drop(name).await.unwrap());
     }
     assert!(database.names().is_empty());
-    let version = orders.get_with_version(address).await;
-    for result in [
-        version.map(drop),
-        orders.get(address).await.map(drop),
-        orders.put(&one).await,
-        orders.delete(address).await,
-        photos.get("user1").await.map(drop),
-    ] {
-        assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
-    }
-    let counters = database.create_collection::<Counter>("orders");
-    let counters = counters.await.unwrap();
+    assert!(is_invalid(&all.next().await));
+    assert!(is_invalid(&all_photos.next().await));
+    everything_fails(&database, &orders, &photos, version, |error| {
+        matches!(error, Error::Invalid(_))
+    })
+    .await;
+
+    // A new one with the same name can have other keys, and is empty.
+    let counters = database.collection::<Counter>("orders").await.unwrap();
     assert_eq!(counters.get("user1").await.unwrap(), None);
+    assert_eq!(counters.list_all().unwrap().next().await.unwrap(), None);
+    assert!(is_invalid(&orders.get(("user1", 17)).await));
+    database.drop("orders").await.unwrap();
+    let orders = database.collection::<Order>("orders").await.unwrap();
+    let photos = database.files("photos", ("user", "name")).await.unwrap();
+    orders.insert(&one).await.unwrap();
+
+    let mut all = orders.list("user1").unwrap();
     database.close().await;
-    let result = counters.put(&counter(b"a", 1)).await;
-    assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
+    let is_closed = |error: &Error| matches!(error, Error::Unavailable);
+    assert!(all.next().await.is_err_and(|error| is_closed(&error)));
+    everything_fails(&database, &orders, &photos, version, is_closed).await;
+    for result in [
+        database.collection::<Order>("orders").await.map(drop),
+        database.files("photos", ("user", "name")).await.map(drop),
+        database.drop("orders").await.map(drop),
+    ] {
+        assert!(result.is_err_and(|error| is_closed(&error)));
+    }
 }
 
-/// Everybody reads a number, adds one and saves it, and tries again if somebody else was faster.
-#[tokio::test(flavor = "multi_thread")]
-async fn no_change_gets_lost() {
-    const TASKS: u64 = 16;
-    const EACH: u64 = 20;
-    let database = Database::open(folder("counting")).await.unwrap();
-    let counters = database.create_collection("counters").await.unwrap();
-    let names = [&b"first"[..], b"second"];
-    for name in names {
-        counters.put(&counter(name, 0)).await.unwrap();
+/// Every function that needs these collections gives such an error.
+async fn everything_fails(
+    database: &Database,
+    orders: &Collection<Order>,
+    photos: &Files,
+    version: Version,
+    is_right: impl Fn(&Error) -> bool,
+) {
+    let (one, address) = (&order("user1", 17, 1), ("user1", 17));
+    let (photo, bytes) = (("user1", "a"), &b"photo"[..]);
+    let mut results = vec![
+        orders.insert(one).await,
+        orders.put(one).await,
+        orders.replace(one, version).await,
+        orders.get(address).await.map(drop),
+        orders.get_with_version(address).await.map(drop),
+        orders.update(address, |_| {}).await,
+        orders.delete(address).await.map(drop),
+        orders.list("user1").map(drop),
+        orders.list_all().map(drop),
+        photos.insert(photo, bytes, None).await,
+        photos.put(photo, bytes, None).await,
+        photos.get(photo).await.map(drop),
+        photos.get_stream(photo).await.map(drop),
+        photos.delete(photo).await.map(drop),
+        photos.list("user1").map(drop),
+        photos.list_all().map(drop),
+    ];
+    // Some of these only fail in the end.
+    for number in 0..8 {
+        let mut transaction = database.transaction();
+        let added = match number {
+            0 => transaction.insert(orders, one),
+            1 => transaction.put(orders, one),
+            2 => transaction.replace(orders, one, version),
+            3 => transaction.delete(orders, address),
+            4 => transaction.update(orders, address, |_| {}).await,
+            5 => transaction.insert_file(photos, photo, bytes, None).await,
+            6 => transaction.put_file(photos, photo, bytes, None).await,
+            _ => transaction.delete_file(photos, photo),
+        };
+        results.push(match added {
+            Ok(()) => transaction.commit().await,
+            error => error,
+        });
     }
-    let tasks = (0..TASKS).map(|_| {
-        let counters = counters.clone();
-        tokio::spawn(async move {
-            let mut tries = 0;
-            for name in names.into_iter().cycle().take(2 * EACH as usize) {
-                loop {
-                    let found = counters.get_with_version(name).await.unwrap();
-                    let (mut counter, version): (Counter, _) = found.unwrap();
-                    counter.count += 1;
-                    tries += 1;
-                    match counters.replace(&counter, version).await {
-                        Err(Error::Changed) => {}
-                        result => break result.unwrap(),
-                    }
-                }
-            }
-            tries
-        })
+    for (at, result) in results.into_iter().enumerate() {
+        let error = result.expect_err("it cannot work");
+        assert!(is_right(&error), "{at}: {error}");
+    }
+}
+
+async fn version(orders: &Collection<Order>, address: (&str, u64)) -> Version {
+    let found = orders.get_with_version(address).await.unwrap();
+    found.unwrap().1
+}
+
+#[tokio::test]
+async fn a_struct_is_only_added_once() {
+    let database = Database::open(folder("added")).await.unwrap();
+    let orders = database.collection("orders").await.unwrap();
+    let is_there = |result| matches!(result, Err(Error::Exists));
+    orders.insert(&order("user1", 17, 1)).await.unwrap();
+    assert!(is_there(orders.insert(&order("user1", 17, 2)).await));
+    orders.insert(&order("user1", 18, 2)).await.unwrap();
+    orders.insert(&order("user2", 17, 2)).await.unwrap();
+    let first = orders.get(("user1", 17)).await.unwrap();
+    assert_eq!(first, Some(order("user1", 17, 1)));
+    orders.put(&order("user1", 17, 3)).await.unwrap();
+    assert!(is_there(orders.insert(&order("user1", 17, 4)).await));
+    assert!(orders.delete(("user1", 17)).await.unwrap());
+    orders.insert(&order("user1", 17, 5)).await.unwrap();
+    let last = orders.get(("user1", 17)).await.unwrap();
+    assert_eq!(last, Some(order("user1", 17, 5)));
+    database.close().await;
+}
+
+#[tokio::test]
+async fn an_update_changes_what_is_there() {
+    let database = Database::open(folder("updates")).await.unwrap();
+    let orders = database.collection("orders").await.unwrap();
+    let address = ("user1", 17);
+    let nothing = |_: &mut Order| panic!("there is nothing to change");
+    let result = orders.update(address, nothing).await;
+    assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
+    let mut transaction = database.transaction();
+    let result = transaction.update(&orders, address, nothing).await;
+    assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
+    transaction.commit().await.unwrap();
+    assert_eq!(orders.get(address).await.unwrap(), None);
+
+    orders.insert(&order("user1", 17, 1)).await.unwrap();
+    orders
+        .update(address, |order| order.price += 5)
+        .await
+        .unwrap();
+    let found = orders.get(address).await.unwrap();
+    assert_eq!(found, Some(order("user1", 17, 6)));
+
+    // It would be another order, or none that there can be.
+    let saves = database.stores()[0].saves;
+    let wrong: [fn(&mut Order); 4] = [
+        |order| order.order_id = 18,
+        |order| order.user = "user2".to_owned(),
+        |order| order.user.clear(),
+        |order| order.order_id = u64::MAX,
+    ];
+    let mut transaction = database.transaction();
+    for change in wrong {
+        assert!(is_invalid(&orders.update(address, change).await));
+        let result = transaction.update(&orders, address, change).await;
+        assert!(is_invalid(&result));
+    }
+    transaction.commit().await.unwrap();
+    assert_eq!(database.stores()[0].saves, saves);
+    assert_eq!(orders.get(address).await.unwrap(), found);
+    for other in [("user1", 18), ("user2", 17)] {
+        assert_eq!(orders.get(other).await.unwrap(), None);
+    }
+
+    // Somebody else is faster, so it is done again with the newer one.
+    let mut runs = 0;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let others = orders.clone();
+    let faster = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let () = receiver.recv().unwrap();
+        let saved = runtime
+            .unwrap()
+            .block_on(others.put(&order("user1", 17, 100)));
+        saved.unwrap();
     });
-    let mut tries = 0;
-    for task in tasks.collect::<Vec<_>>() {
-        tries += task.await.unwrap();
-    }
-    for name in names {
-        let counter = counters.get(name).await.unwrap().unwrap();
-        assert_eq!(counter.count, TASKS * EACH);
-    }
-    // They really did get in each other's way.
-    assert!(tries > 2 * TASKS * EACH, "{tries}");
+    let mut faster = Some(faster);
+    let change = |order: &mut Order| {
+        runs += 1;
+        if let Some(faster) = faster.take() {
+            sender.send(()).unwrap();
+            faster.join().unwrap();
+        }
+        order.price += 1;
+    };
+    orders.update(address, change).await.unwrap();
+    assert_eq!(runs, 2);
+    let found = orders.get(address).await.unwrap();
+    assert_eq!(found, Some(order("user1", 17, 101)));
     database.close().await;
 }
 
@@ -431,23 +668,19 @@ async fn no_change_gets_lost() {
 async fn only_the_current_version_is_replaced() {
     let folder = folder("versions");
     let database = Database::open(&folder).await.unwrap();
-    let orders = database.create_collection("orders").await.unwrap();
-    let address = ("user1", "order");
-    let price = |price| order("user1", "order", price);
-    let version = async |orders: &Collection<Order>| {
-        let found = orders.get_with_version(address).await.unwrap();
-        found.unwrap().1
-    };
+    let orders = database.collection("orders").await.unwrap();
+    let address = ("user1", 17);
+    let price = |price| order("user1", 17, price);
     let is_changed = |result| matches!(result, Err(Error::Changed));
     orders.put(&price(1)).await.unwrap();
-    let first = version(&orders).await;
+    let first = version(&orders, address).await;
     orders.replace(&price(2), first).await.unwrap();
     assert!(is_changed(orders.replace(&price(3), first).await));
-    let second = version(&orders).await;
+    let second = version(&orders, address).await;
     assert_ne!(first, second);
 
     // One that was deleted is not there again, and a new one is another one, even if it is the same.
-    orders.delete(address).await.unwrap();
+    assert!(orders.delete(address).await.unwrap());
     assert!(is_changed(orders.replace(&price(3), second).await));
     assert_eq!(orders.get(address).await.unwrap(), None);
     orders.put(&price(2)).await.unwrap();
@@ -455,61 +688,13 @@ async fn only_the_current_version_is_replaced() {
     assert_eq!(orders.get(address).await.unwrap(), Some(price(2)));
 
     // A version also fits after opening again.
-    let third = version(&orders).await;
+    let third = version(&orders, address).await;
     database.close().await;
     let database = Database::open(&folder).await.unwrap();
-    let orders = database.collection::<Order>("orders").unwrap();
+    let orders = database.collection::<Order>("orders").await.unwrap();
     assert!(is_changed(orders.replace(&price(3), second).await));
     orders.replace(&price(3), third).await.unwrap();
     assert_eq!(orders.get(address).await.unwrap(), Some(price(3)));
-    database.close().await;
-}
-
-#[tokio::test]
-async fn changes_are_saved_together_or_not_at_all() {
-    let database = Database::open(folder("together")).await.unwrap();
-    let orders = database.create_collection::<Order>("orders");
-    let orders = orders.await.unwrap();
-    let invoices = database.create_collection::<Order>("invoices");
-    let invoices = invoices.await.unwrap();
-    let photos = database.create_files("photos", Keys::Plain).await.unwrap();
-    orders.put(&order("user1", "old", 1)).await.unwrap();
-    invoices.put(&order("user1", "a", 1)).await.unwrap();
-    let invoice = invoices.get_with_version(("user1", "a")).await;
-    let (invoice, version) = invoice.unwrap().unwrap();
-
-    let photo = vec![7; 300_000];
-    for (round, is_saved) in [(1, true), (2, false)] {
-        let upload = photos.upload("user1", &photo[..], None).await.unwrap();
-        let mut changes = Changes::new();
-        changes.put(&orders, &order("user1", "new", round)).unwrap();
-        let next = Order {
-            price: round * 10,
-            ..invoice.clone()
-        };
-        changes.replace(&invoices, &next, version).unwrap();
-        match is_saved {
-            true => changes.set_uploaded(&photos, "user1", upload).unwrap(),
-            false => changes.delete(&photos, "user1").unwrap(),
-        }
-        changes.delete(&orders, ("user1", "old")).unwrap();
-        let result = database.commit(changes).await;
-        match is_saved {
-            true => result.unwrap(),
-            false => assert!(matches!(result, Err(Error::Changed))),
-        }
-        // After the second round, everything is still as after the first one.
-        let new = orders.get(("user1", "new")).await.unwrap().unwrap();
-        assert_eq!(new.price, 1);
-        let invoice = invoices.get(("user1", "a")).await.unwrap().unwrap();
-        assert_eq!(invoice.price, 10);
-        assert_eq!(photos.get("user1").await.unwrap().unwrap()[..], photo);
-        assert_eq!(
-            orders.get(("user1", "old")).await.unwrap().is_some(),
-            !is_saved
-        );
-        orders.put(&order("user1", "old", 1)).await.unwrap();
-    }
     database.close().await;
 }
 
@@ -518,13 +703,13 @@ async fn changes_are_saved_together_or_not_at_all() {
 async fn closing_loses_nothing_that_was_confirmed() {
     let folder = folder("closing");
     let database = Database::open(&folder).await.unwrap();
-    let counters = database.create_collection("counters").await.unwrap();
+    let counters = database.collection("counters").await.unwrap();
     let has_begun = Arc::new(tokio::sync::Semaphore::new(0));
-    let tasks = (0..8_u8).map(|task| {
+    let tasks = (0..8).map(|task| {
         let (counters, has_begun) = (counters.clone(), Arc::clone(&has_begun));
         tokio::spawn(async move {
-            let mut last = 0;
-            while counters.put(&counter(&[task], last + 1)).await.is_ok() {
+            let (mut last, name) = (0, format!("task{task}"));
+            while counters.put(&counter(&name, last + 1)).await.is_ok() {
                 last += 1;
                 has_begun.add_permits(1);
             }
@@ -536,10 +721,10 @@ async fn closing_loses_nothing_that_was_confirmed() {
     database.close().await;
 
     let database = Database::open(&folder).await.unwrap();
-    let counters = database.collection::<Counter>("counters").unwrap();
-    for (task, last) in (0..).zip(tasks) {
+    let counters = database.collection::<Counter>("counters").await.unwrap();
+    for (task, last) in tasks.into_iter().enumerate() {
         let last = last.await.unwrap();
-        let found = counters.get(&[task]).await.unwrap();
+        let found = counters.get(&format!("task{task}")).await.unwrap();
         let count = found.map_or(0, |counter| counter.count);
         // Nobody knows about one that failed.
         assert!((last..=last + 1).contains(&count), "{count} {last}");
