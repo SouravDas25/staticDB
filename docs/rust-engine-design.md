@@ -323,13 +323,15 @@ If two programs read an object, change it and save it, the second save would rep
 without anyone noticing. So a save can say which version of the object it is based on:
 
 ```rust
-let (order, version) = orders.get_with_version(("user1", "order-17")).await?;
-// ... change the order ...
-orders.replace(&order, version).await?;   // error `Changed` if somebody saved it since
+orders.update(("user1", 17), |order| order.price = 60).await?;   // does all of this by itself
+
+if let Some((mut order, version)) = orders.get_with_version(("user1", 17)).await? {
+    // ... change the order, which can take long ...
+    orders.replace(&order, version).await?;   // error `Changed` if somebody saved it since
+}
 ```
 
-`changes.replace(&orders, &order, version)` does the same for one of several changes. Between the store and
-a disk, it looks like this:
+A [transaction](#library-api) has both of them too. Between the store and a disk, it looks like this:
 
 ```rust
 let found = disk.get_with_version(key).await?;       // the bytes and their version
@@ -339,13 +341,14 @@ let looked = disk.look_up(&checks).await?;           // which versions there are
 let result = disk.send(changes, looked, place);      // checked again when it is its turn
 ```
 
-- After `Changed`, the program reads the object again, makes its change again, and saves it again.
+- After `Changed`, the program reads the object again, makes its change again, and saves it again. `update` does
+  that until it works. In a transaction, the program has to do all of it again.
 - **If the answer never arrives,** for example after a timeout, the save may still have worked. Trying it
   again then gives `Changed` because of the program's own save. So it has to look first whether its
   change is there already, or it makes it twice.
 - **The version is the number of the commit** that saved the object last. Tables and the cache have it
   for every object already, so this takes no more room.
-- A disk can also check that an object does not exist yet, but programs cannot ask for that so far. A deleted
+- A disk can also check that an object does not exist yet. That is `insert`, and the error is `Exists`. A deleted
   object counts as one that does not exist.
 - A commit can check several objects of its partition key. If one check fails, nothing is saved. The
   checks of one commit can take 1 MiB, which is enough for 17,000 keys of 20 bytes.
@@ -620,25 +623,31 @@ A program saves a struct and gets a struct back:
 struct Order {
     #[partition_key]
     user: String,
-    #[key]
-    id: String,
+    #[id]
+    order_id: u64,
     price: u32,
 }
 
-let orders = db.create_collection::<Order>("orders").await?;   // the struct says which keys there are
-orders.put(&order).await?;
-let order: Option<Order> = orders.get(("user1", "order-17")).await?;
+let orders = db.collection::<Order>("orders").await?;          // the struct says which keys there are
+orders.insert(&order).await?;
+let order: Option<Order> = orders.get(("user1", 17)).await?;   // the compiler checks the address
 ```
 
 - **Only the crate `staticdb` knows structs.** It turns them into MessagePack with the names of the fields, and
   the store gets bytes. Other languages can read that. The names cost some bytes in every object.
-- **Where a struct is** follows from its own fields: `#[key]` once, and `#[partition_key]` if it needs one.
-  Both are text or bytes. A small macro writes that down for each struct, in the crate `staticdb-derive`.
+- **Where a struct is** follows from its own fields: `#[id]` once, and `#[partition_key]` if it needs one. A small
+  macro writes that down for each struct, in the crate `staticdb-derive`.
+- **Types of keys.** A `String` is text, `Vec<u8>` and `[u8; N]` are bytes, and `i8` to `i64` and `u8` to `u64` are
+  numbers. With a wrong type, or without the partition key, a program does not compile. A number over
+  2^63 - 1 or an empty key is an error when it runs.
+- **The collection knows its keys,** with the names of the fields and their types. A struct with other keys cannot
+  open it. So the macro refuses a key that serde would save under another name, or not always.
 - **A struct can change later.** Fields that it does not have any more are ignored. New ones need a default.
   If a field has another type now, reading an older object gives the error `Struct`, which says what does
-  not fit. The keys have to stay the same fields.
-- **Files are plain bytes.** Photos and other large things go to `Files`, which are streamed. For the store,
-  both are the same kind of collection.
+  not fit. The keys have to stay the same fields. `update` and `put` save only the fields that the struct has, so
+  others are gone.
+- **Files are plain bytes.** Photos and other large things go to `Files`, which are streamed. Structs cannot be
+  opened as files, and files not as structs.
 - **There are no data types any more.** What a photo is, the program knows, or it saves that in a struct
   next to it.
 
@@ -732,7 +741,7 @@ A review on 2026-12-27 left these to be decided:
 ## Planned: simpler commands and API
 
 Decided on 2026-12-29. The [disk and the store](#who-does-what) can do their part by now: names and types of keys, numbers, and
-[lists](#listing). The commands and the functions for programs are not built yet. The first command line and API worked, but were
+[lists](#listing). The functions for Rust are built too, but not the commands. The first command line and API worked, but were
 confusing: keys had to be written twice, nobody could see which value was what, and nothing could be listed. Until the rest is
 built, the sections [Structs](#structs), [Python package](#python-package), [Library API](#library-api) and [Command line](#command-line) describe what
 there is.
@@ -863,14 +872,19 @@ struct Order {
 let orders = db.collection::<Order>("orders").await?;
 orders.insert(&order).await?;
 let order = orders.get(("user1", 17)).await?;
-let mut all = orders.list("user1");
-while let Some(order) = all.next().await? { /* ... */ }      // list_all() for everything
+let mut all = orders.list("user1")?;
+while let Some(order) = all.next().await? { /* ... */ }      // list_all()? for everything
 orders.update(("user1", 17), |order| order.price = 60).await?;
 let was_there = orders.delete(("user1", 16)).await?;
+
+let photos = db.files("photos", ("user", "name")).await?;    // ("photo_id", KeyType::Number) if it is not text
+photos.insert(("user1", "beach.jpg"), file, size).await?;    // anything that can be read, and its size if it is known
+let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 
 let mut t = db.transaction();
 t.insert(&orders, &order)?;
 t.delete(&orders, ("user1", 16))?;
+t.insert_file(&photos, ("user1", "cat.jpg"), file, size).await?;
 t.commit().await?;
 ```
 
@@ -1734,32 +1748,34 @@ Everything that may need the disk is `async`. It works with any async runtime.
 
 ```rust
 let db = Database::open("my-data").await?;
-// Gives it back if it is there already with the same kind of keys. Another kind is an error.
-let orders = db.create_collection::<Order>("orders").await?;     // structs
-let photos = db.create_files("photos", Keys::WithPartition).await?;   // plain bytes
-let orders = db.collection::<Order>("orders");         // an `Option`, only looks in memory
-let photos = db.files("photos");
-let all = db.names();
+// Finds a collection with exactly these keys, or makes it. If it has other ones, that is an error.
+let orders = db.collection::<Order>("orders").await?;           // structs
+let photos = db.files("photos", ("user", "name")).await?;       // plain bytes, with the names of their keys
 
-orders.put(&order).await?;                             // a commit of its own
-let order = orders.get(("user1", "order-17")).await?;  // partition key and key
-orders.delete(("user1", "order-16")).await?;
-let (order, version) = orders.get_with_version(("user1", "order-17")).await?.unwrap();
-orders.replace(&order, version).await?;                // `Changed` if somebody saved it since
+orders.insert(&order).await?;                          // `Exists` if there is one. Each of these is a commit of its own
+orders.put(&order).await?;                             // whether there is one or not
+let order = orders.get(("user1", 17)).await?;          // partition key and ID
+orders.update(("user1", 17), |order| order.price = 60).await?;   // `NotFound` if there is none
+let was_there = orders.delete(("user1", 16)).await?;
+let mut all = orders.list("user1")?;                   // or `list_all()?`, then `all.next().await?`
 
-let upload = photos.upload(("user1", "beach.jpg"), stream, size).await?;
-let mut changes = Changes::new();                      // all or nothing, one SSD, one flush
-changes.put(&orders, &order)?;
-changes.set_uploaded(&photos, ("user1", "beach.jpg"), upload)?;
-db.commit(changes).await?;
+photos.insert(("user1", "beach.jpg"), stream, size).await?;      // also `put`, `get`, `delete` and lists
 let photo = photos.get_stream(("user1", "beach.jpg")).await?;
+
+let mut t = db.transaction();                          // all or nothing, one SSD, one flush
+t.update(&orders, ("user1", 17), |order| order.price = 60).await?;   // reads right away
+t.put_file(&photos, ("user1", "beach.jpg"), stream, size).await?;    // is on the disk before the commit
+t.commit().await?;                                     // `Changed` or `Exists` if somebody was faster
 ```
 
-- **An address** is always written in the same way: a pair, or a single key. If it has the wrong number of
-  parts for its collection, or an empty one, that is an error.
-- **All changes of a commit** need the same partition key. A change with another one is refused right when
-  it is added, and those before it are kept. The partition keys themselves are compared, not their
-  hashes. Changes for another database are refused at `commit`.
+- **An address** is always written in the same way: a pair, or only the ID. The compiler checks it for structs. For
+  files, a wrong type or number of parts is an error, and so is an empty key.
+- **All changes of a transaction** need the same partition key, and each object can be changed only once. Other
+  changes are refused right when they are added, and those before are kept. The partition keys themselves
+  are compared, not their hashes. Collections of another database are refused at `commit`.
+- **A transaction does not see its own changes.** `update` reads what is saved.
+- **`insert` of a file** first looks whether there is one already, so nobody uploads it for nothing. The commit checks it
+  again.
 - **A collection is a small handle** that can be cloned and kept in a struct. It does not keep the database
   open. After `close`, it gives `Unavailable`. Memory and folders are free all the same.
 - **Saving while the database closes.** A commit either gets into the queue before that and is saved, or it
@@ -1772,19 +1788,16 @@ let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 | Operation of the database | Result |
 |---|---|
 | `open(folder)`, `open_with(folders, options)` | Opens the database, creating it if needed. Each folder has a size limit |
-| `create_collection`, `create_files`, `collection`, `files`, `names` | See above |
-| `delete_collection(name)` | Deletes a collection with everything in it, and gives whether there was one |
-| `commit(changes)` | Saves all of these changes, or none of them |
+| `collection`, `files`, `transaction` | See above |
+| `names()` | The names of all collections |
+| `drop(name)` | Deletes a collection with everything in it, and gives whether there was one |
 | `compact()` | Forces a full compaction, and waits for it |
 | `stores()` | Each store's limit, used and free space, and state |
 | `set_limit(store, size)` | Changes a store's size limit |
 | `missing()`, `recovery()` | Which stores are missing, and what was found when it was opened |
 | `close()` | Finishes the commits that are waiting, stops the threads and unlocks the folders |
 
-Listing and a simpler API are [planned](#planned-simpler-commands-and-api).
-
-**Keys and partition keys** can be any bytes. A program can also give text, which stands for its bytes in
-UTF-8.
+What a list promises is in [Listing](#listing), and which keys there can be in [Structs](#structs).
 
 ## HTTP API
 
@@ -1853,15 +1866,17 @@ took the place of the query language that was sketched here, which was like the 
 - **What is shown can be saved again.** Objects are shown in the same JSON that `put` takes. JSON has no
   bytes and no numbers as names. They are shown in a way that is not JSON, like `<3 bytes>`, so `put`
   refuses them instead of saving something else.
-- **The keys have to be in the object.** The database does not know which fields are its keys. So `put` checks
-  that every part of the address is the value of some field.
+- **The keys have to be in the object.** `put` checks that every part of the address is the value of some field.
+- **Its own collections** have the keys `partition_key` and `key`, both text, and hold objects. Programs can only open them
+  for structs with these names. It can use all collections that programs have made. Then a word in an address is
+  text, a whole number or bytes, as the collection says.
 - **Files are told from objects** by their bytes: only a complete MessagePack map with text as names is shown
-  as an object. For the database, both are the same.
+  as an object.
 - **Limits.** Each program gives the limits when it opens the database, and they are not saved. The command
   line uses the normal one, which is 80% of each disk.
 
-Not possible yet: listing what is in a collection, several changes in one commit, keys that are not text, and
-opening a database although a folder is missing. Listing and simpler commands are
+Not possible yet: listing what is in a collection, several changes in one commit, creating collections with other
+keys, and opening a database although a folder is missing. Listing and simpler commands are
 [planned](#planned-simpler-commands-and-api).
 
 ## Code layout
@@ -2131,8 +2146,8 @@ two steps, but they are the hardest.
 
 1. **Setup.** Done.
 2. **WAL and memory table.** Done. One store with one shard, using the final WAL format and
-   hashed keys, with the writer thread, an async `commit` and the folder lock. Tested on Windows
-   only.
+   hashed keys, with the writer thread, an async `commit` and the folder lock. The tests run on Linux and
+   on Windows.
 3. **Page file, sorted tables and manifest.** Done. Data can be larger than memory, and opening
    replays only recent changes.
 4. **Compaction.** Done. Old data no longer takes up space for good, and reads look in only a few

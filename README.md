@@ -21,43 +21,43 @@ serde = { version = "1", features = ["derive"] }
 
 ```rust
 use serde::{Deserialize, Serialize};
-use staticdb::{Changes, Database, Keys, Record};
+use staticdb::{Database, Record};
 
 #[derive(Serialize, Deserialize, Record)]
 struct Order {
     #[partition_key] // Optional. All orders of a user are on one SSD.
     user: String,
-    #[key]
-    id: String,
+    #[id]
+    order_id: u64,
     price: u32,
 }
 
 let db = Database::open("my-data").await?;
-let orders = db.create_collection::<Order>("orders").await?;
-orders.put(&order).await?;
-let found: Option<Order> = orders.get(("user1", "order-17")).await?;
-orders.delete(("user1", "order-16")).await?;
+let orders = db.collection::<Order>("orders").await?; // finds it or makes it
+orders.insert(&order).await?; // an error if there is one already, `put` replaces it
+let found: Option<Order> = orders.get(("user1", 17)).await?;
+orders.update(("user1", 17), |order| order.price = 60).await?;
+let was_there: bool = orders.delete(("user1", 16)).await?;
 
-// Only if nobody has saved it since. Otherwise, this gives `Error::Changed`.
-if let Some((mut order, version)) = orders.get_with_version(("user1", "order-17")).await? {
-    order.price += 1;
-    orders.replace(&order, version).await?;
+let mut all = orders.list("user1")?; // sorted by ID, `list_all` gives everything
+while let Some(order) = all.next().await? {
+    println!("{}: {}", order.order_id, order.price);
 }
 
-// Photos and other files are plain bytes, and can be streamed.
-let photos = db.create_files("photos", Keys::WithPartition).await?;
-let upload = photos.upload(("user1", "beach.jpg"), file, None).await?;
+// Photos and other files are plain bytes, and are streamed. These have a partition key and an ID too.
+let photos = db.files("photos", ("user", "name")).await?;
+photos.insert(("user1", "beach.jpg"), file, None).await?;
+let photo = photos.get_stream(("user1", "beach.jpg")).await?;
 
 // Several changes with the same partition key are saved together or not at all.
-let mut changes = Changes::new();
-changes.put(&orders, &order)?;
-changes.set_uploaded(&photos, ("user1", "beach.jpg"), upload)?;
-db.commit(changes).await?;
-let photo = photos.get_stream(("user1", "beach.jpg")).await?;
+let mut t = db.transaction();
+t.update(&orders, ("user1", 17), |order| order.price = 0).await?;
+t.delete_file(&photos, ("user1", "beach.jpg"))?;
+t.commit().await?;
 ```
 
-A struct can get new fields later, with `#[serde(default)]`, and lose old ones. See the documentation of
-`Record`.
+No change gets lost if several tasks update the same order at once. A struct can get new fields later, with
+`#[serde(default)]`, and lose old ones. See the documentation of `Record`.
 
 ## Python
 
@@ -138,6 +138,9 @@ saved
 > get orders user1 order-17
 {"user": "user1", "id": "order-17", "price": 50}
 ```
+
+In a collection that it creates, the partition key is called `partition_key` and the ID `key`. Programs can only
+open it for structs with these names.
 
 `staticdb help` shows all commands. For several SSDs, give all folders: `staticdb D:/data E:/data collections`.
 Only one program at a time can have a database open. PowerShell takes the quotes out of an object on the
