@@ -97,10 +97,16 @@ impl Memtable {
         commit_no: CommitNo,
         changes: impl IntoIterator<Item = (KeyHash, Key, Option<Stored>)>,
     ) {
-        let mut changes = changes.into_iter().peekable();
-        while changes.peek().is_some() {
+        let mut changes = changes.into_iter();
+        loop {
+            // The iterator hashes and copies the keys. Readers do not wait for that, and it gives them the
+            // time to get their turn. If this was locked again at once, they would hardly ever get one.
+            let turn: Vec<_> = changes.by_ref().take(TURN).collect();
+            if turn.is_empty() {
+                break;
+            }
             let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
-            for (hash, key, stored) in changes.by_ref().take(TURN) {
+            for (hash, key, stored) in turn {
                 let size = stored.as_ref().map_or(0, Stored::memory);
                 table.memory += CHANGE_MEMORY + key.len() + size;
                 table.deletes += usize::from(stored.is_none());
