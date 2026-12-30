@@ -128,7 +128,11 @@ async fn it_can_be_closed_while_others_have_it() {
         });
         let compacting = Arc::clone(&database);
         let compacted = tokio::spawn(async move {
-            while compacting.compact().await.is_ok() {}
+            let mut result = Ok(());
+            while result.is_ok() {
+                result = compacting.compact().await;
+            }
+            assert_unavailable(result);
             assert_unavailable(compacting.compact().await);
         });
         while database.collections().len() < round as usize % 8 {

@@ -144,7 +144,8 @@ impl Database {
     /// # Errors
     ///
     /// Fails if something could not be read or written. Nothing is lost. A table that is
-    /// damaged is left as it is, and that is not an error.
+    /// damaged is left as it is, and that is not an error. If the database is closed before this is
+    /// done, it gives [`Error::Unavailable`].
     pub async fn compact(&self) -> Result<(), Error> {
         self.0.compact().await
     }

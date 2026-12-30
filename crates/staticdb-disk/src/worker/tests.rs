@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use tokio::io::AsyncRead;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use super::*;
 use crate::changes::Upload;
@@ -19,7 +20,7 @@ use crate::space::Reserve;
 use crate::store::testing::with_cache;
 use crate::store::{Settings, Value};
 use crate::stream::ValueStream;
-use staticdb_files::fake::{FakeDisk, Fault};
+use staticdb_files::fake::{FakeDisk, Fault, Work};
 use staticdb_files::testing::SLOT;
 use staticdb_files::{Disk, RealDisk};
 use staticdb_types::Key;
@@ -442,7 +443,48 @@ fn a_panic_in_the_background_ends_waiting() {
     drop(worker);
     assert!(lock(&compactions).ended);
     let error = result.try_recv().unwrap_err();
-    assert_eq!(error, oneshot::error::TryRecvError::Closed);
+    assert_eq!(error, TryRecvError::Closed);
+}
+
+/// The store is closed while the disk holds up the saver, so the merger is the first one that ends its
+/// work. After that, the disk fails. Whoever waits is told about neither, only that nobody works on it any
+/// more.
+#[tokio::test]
+async fn a_compaction_gets_no_disk_error_from_a_closing_store() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL);
+    let shared = Arc::clone(store.shared());
+    // The merger has a sorted table to work on, and the saver a full memory table.
+    store.commit(&[set("a", vec![1])]).unwrap();
+    store.save_early().unwrap();
+    shared.save_full_table().unwrap();
+    store.commit(&[set("b", vec![1])]).unwrap();
+    store.save_early().unwrap();
+
+    let compactions = Compactions::default();
+    let (reply, mut result) = oneshot::channel();
+    lock(&compactions).replies.push((store.last_saved(), reply));
+    let merger = start_merger(&shared, &Arc::new(Queue::new(QUEUE)), &compactions).unwrap();
+    let saver = start_saver(&shared, merger.signal.clone(), &compactions).unwrap();
+    let error = |worker: &Worker| {
+        let now = lock(&worker.signal.0.0);
+        now.error.as_ref().map(|error| error.kind())
+    };
+
+    let held = disk.hold_only(&[Work::Flush]);
+    saver.signal.wake();
+    wait_for("it flushes", || disk.waiting() > 0).await;
+    shared.close();
+    merger.signal.wait_a_round();
+    assert_eq!(error(&merger), Some(io::ErrorKind::Interrupted));
+    assert_eq!(result.try_recv().unwrap_err(), TryRecvError::Empty);
+
+    disk.plan(Fault::Fail(1));
+    drop(held);
+    wait_for("it fails", || error(&saver).is_some()).await;
+    assert_eq!(result.try_recv().unwrap_err(), TryRecvError::Empty);
+    drop(saver);
+    assert_eq!(result.try_recv().unwrap_err(), TryRecvError::Closed);
 }
 
 /// Trying again makes no sense until something has changed. The background threads must not keep each other
