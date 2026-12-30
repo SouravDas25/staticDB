@@ -167,10 +167,10 @@ impl Shared {
 
         let (layers, limit) = self.now();
         let tables = &layers.tables;
+        let count = layers.memory().count() + tables.new.len() + tables.levels.len();
+        let mut sources = Vec::with_capacity(count);
         let memory = layers.memory().map(|recent| &recent.memory);
-        let mut sources: Vec<_> = memory
-            .map(|table| Source::memory(table, &start, limit))
-            .collect();
+        sources.extend(memory.map(|table| Source::memory(table, &start, limit)));
         let new = tables.new.iter().map(slice::from_ref);
         let levels = tables.levels.iter();
         for parts in new.chain(levels.map(|level| &level[overlap(level, &start, None)])) {
