@@ -887,8 +887,9 @@ with staticdb.open("my-data") as db:
   gives the next object. A list never ends early without an error.
 - **A transaction works only inside of its `with` block.** After that, using it is an error, also for a thread that is too
   late. Each object can be changed only once in it.
-- **An open file is written to the disk right away,** also in a transaction. Before that, `insert` looks if there is one
-  already. So nobody waits for a large file that cannot be saved anyway.
+- **An open file is written to the disk right away,** also in a transaction. Before that, the transaction looks
+  if the file fits in it, and `insert` if there is one already. So nobody waits for a large file that cannot be saved
+  anyway.
 - **New errors:** `ExistsError` from `insert`, and `NotFoundError` from `update`.
 - `Key`, `PartitionKey`, `Address`, `Changes`, `Upload`, `create_collection`, `create_files` and `delete_collection` are
   gone. The last one is `db.drop("orders")` now.
