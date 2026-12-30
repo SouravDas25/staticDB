@@ -786,11 +786,14 @@ fn start_merger(
         shared.shrink();
 
         let has_ended = matches!(result, Ok(Done::Nothing));
-        if shared.has_full_table() || (has_ended && shared.should_save_early()) {
+        let has_full_table = shared.has_full_table();
+        let has_made_room = result.is_ok() && !has_ended;
+        if (has_full_table && has_made_room) || (has_ended && shared.should_save_early()) {
             // Saving a memory table can have failed while merging needed the room. The writer
-            // sees to it, because only it can start a new one.
+            // sees to it, because only it can start a new one. Without more room, it would only fail
+            // again and wake this thread, without end.
             let _ = jobs.send(Job::SaveEarly);
-        } else if has_ended {
+        } else if has_ended && !has_full_table {
             shared.space().give_up(refused);
         }
         let result = result.map_err(Arc::new).map(|done| match done {

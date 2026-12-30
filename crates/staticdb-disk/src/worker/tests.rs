@@ -445,6 +445,35 @@ fn a_panic_in_the_background_ends_waiting() {
     assert_eq!(error, oneshot::error::TryRecvError::Closed);
 }
 
+/// Trying again makes no sense until something has changed. The background threads must not keep each other
+/// busy until then.
+#[tokio::test]
+async fn nothing_goes_on_by_itself_on_a_full_disk() {
+    let disk = FakeDisk::new(1);
+    let store = start(&disk, SMALL).await.unwrap();
+    disk.fail_growth(true);
+    let mut number = 0;
+    let commit = |number: u32| store.commit(set(&format!("key{number}"), vec![1; 30_000]));
+    while commit(number).await.is_ok() {
+        number += 1;
+        assert!(number < 100);
+    }
+    let mut tries = 0;
+    loop {
+        let before = disk.steps();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if disk.steps() == before {
+            break;
+        }
+        tries += 1;
+        assert!(tries < 20, "it never stops");
+    }
+    // The next commit tries again.
+    disk.fail_growth(false);
+    commit(number).await.unwrap();
+    store.close().await;
+}
+
 /// A disk that is full or broken for a while must not lose anything or need a restart.
 #[tokio::test]
 async fn commits_work_again_after_the_disk_does() {

@@ -655,6 +655,7 @@ impl DiskFile for FakeFile {
         let mut state = self.disk.state();
         let size = usize::try_from(size).unwrap();
         if state.is_full && size > state.files[self.file].now.size {
+            state.steps += 1;
             return Err(io::ErrorKind::StorageFull.into());
         }
         state.check_room(self.file, size)?;
