@@ -228,6 +228,49 @@ async fn a_refused_upload_finds_space_in_a_nearly_full_store() {
     store.close().await;
 }
 
+/// Some still try to save new values in a full store, while others delete. What is refused must not
+/// come between the deletes that wait, or each of them gets a flush of its own.
+#[tokio::test]
+async fn waiting_deletes_share_one_flush_in_a_full_store() {
+    const DELETES: usize = 30;
+    let disk = FakeDisk::new(1);
+    let store = start(&disk, WITH_RESERVE).await.unwrap();
+    let key = |number: usize| format!("key{number}");
+    // With so many objects, these few deletes are not worth merging. So only commits flush.
+    let mut changes = Changes::new();
+    for number in 0..5000 {
+        changes.set(key(number), vec![1; 10]).unwrap();
+    }
+    store.commit(changes).await.unwrap();
+    store.compact().await.unwrap();
+    leave_free(&store, 0);
+
+    // The second round shows that the store looks for room again.
+    for round in 0..2 {
+        let before = disk.flushes();
+        let held = disk.hold();
+        let mut results = Vec::with_capacity(DELETES);
+        for number in 0..DELETES {
+            let place = store.store.place().await.unwrap();
+            let changes = delete(&key(round * DELETES + number));
+            results.push(store.store.send(changes, Looked::default(), place));
+            // The writer has taken only the first one by then.
+            wait_for("a held disk", || disk.waiting() == 1).await;
+            let refused = store.upload(tokio::io::empty(), Some(60_000)).await;
+            assert!(matches!(refused, Err(Error::StoreFull(_))));
+        }
+        drop(held);
+        for result in results {
+            result.await.unwrap().unwrap();
+        }
+        // One for the first delete, which the disk held up, and one for all others.
+        assert_eq!(disk.flushes() - before, 2);
+        // Only looking for room ends this.
+        wait_for("nothing wanted", || store.shared.space().wanted() == 0).await;
+    }
+    store.close().await;
+}
+
 /// Several uploads start at the same time, and there is room for one. The others must not take
 /// what is kept free for merging.
 #[test]
