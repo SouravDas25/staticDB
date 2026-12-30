@@ -115,6 +115,17 @@ async fn a_missing_folder_is_never_overlooked() {
     assert_eq!(value(&plain, &keys[0]).await.unwrap(), b"new");
     check(&database, &keys[1..]).await;
     database.close().await;
+
+    // The only one that is left does not have everything either.
+    let database = open(&disks[..1], without_missing()).await.unwrap();
+    assert_eq!(database.missing(), [2, 3]);
+    let plain = database.collection("plain").unwrap();
+    assert_eq!(value(&plain, &keys[0]).await.unwrap(), b"new");
+    for missing in &keys[1..] {
+        let result = plain.get(missing).await;
+        assert!(matches!(result, Err(Error::Unavailable)));
+    }
+    database.close().await;
 }
 
 #[tokio::test]

@@ -43,6 +43,8 @@ pub(crate) struct Table {
     partitioner: Box<dyn Partitioner>,
     /// For each partition a place in the list of stores, unless its store is missing.
     stores: Vec<Option<u16>>,
+    /// One store has all partitions, so there is nothing to find.
+    has_one_run: bool,
 }
 
 impl Table {
@@ -57,6 +59,7 @@ impl Table {
         Self {
             partitioner,
             stores,
+            has_one_run: runs.len() == 1,
         }
     }
 
@@ -66,7 +69,12 @@ impl Table {
 
     /// The store that has everything with this partition key, as a place in the list of stores.
     pub fn find(&self, partition_key: &[u8]) -> Result<usize, Error> {
-        let store = self.stores[usize::from(self.partition(partition_key).0)];
+        // Hashing a long key takes a while.
+        let partition = match self.has_one_run {
+            true => Partition(0),
+            false => self.partition(partition_key),
+        };
+        let store = self.stores[usize::from(partition.0)];
         store.map(usize::from).ok_or(Error::Unavailable)
     }
 }
@@ -134,5 +142,18 @@ mod tests {
                 Err(error) => assert!(store.is_none() && matches!(error, Error::Unavailable)),
             }
         }
+    }
+
+    /// The partitioner is not even asked. It could not say anything about this key.
+    #[test]
+    fn a_single_store_is_found_without_a_hash() {
+        let run = |store_no, count| Run { store_no, count };
+        let all = Table::new(Box::new(ByNumber), &[run(1, 65_536)], &[1]);
+        assert!(matches!(all.find(b"no number"), Ok(0)));
+        // It is not enough that no other store is there.
+        let runs = [run(1, 1), run(2, 65_535)];
+        let some = Table::new(Box::new(ByNumber), &runs, &[1]);
+        assert!(matches!(some.find(&[0, 0]), Ok(0)));
+        assert!(matches!(some.find(&[1, 0]), Err(Error::Unavailable)));
     }
 }
