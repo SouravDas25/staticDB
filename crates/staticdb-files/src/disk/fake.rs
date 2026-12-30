@@ -2,7 +2,8 @@
 //!
 //! It is meant to be harsher than a real one. After a power cut, only flushed data
 //! is certain. Everything else may be there completely, partly or not at all, and
-//! space that was never written can hold garbage.
+//! space that was never written can hold garbage. A name is only certain once both its
+//! folder and its file were flushed, because Linux needs the first and Windows the second.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -50,7 +51,8 @@ struct State {
     names: BTreeMap<String, usize>,
     /// The names that survive a power cut for certain.
     saved_names: BTreeMap<String, usize>,
-    name_changes: Vec<NameChange>,
+    /// All others, from the oldest to the newest.
+    name_changes: Vec<UnsavedName>,
     files: Vec<Contents>,
     fault: Fault,
     /// These wait for a while.
@@ -146,8 +148,18 @@ enum Change {
 #[derive(Clone)]
 enum NameChange {
     Add(String, usize),
-    Rename(String, String),
+    Rename(String, String, usize),
     Remove(String),
+}
+
+#[derive(Clone)]
+struct UnsavedName {
+    change: NameChange,
+    /// The folder was flushed after this.
+    is_in_folder: bool,
+    /// The file was flushed after this, or one with a newer change. Windows keeps all of them in
+    /// one log.
+    is_in_log: bool,
 }
 
 /// What a step should do.
@@ -300,8 +312,8 @@ impl FakeDisk {
         // Name changes reach the disk in order, but the last ones can be missing.
         let mut names = state.saved_names.clone();
         let kept = random.below(state.name_changes.len() + 1);
-        for change in &state.name_changes[..kept] {
-            change.apply(&mut names);
+        for unsaved in &state.name_changes[..kept] {
+            unsaved.change.apply(&mut names);
         }
 
         // Sometimes nearly everything made it to the disk, sometimes nearly nothing.
@@ -403,9 +415,21 @@ impl State {
         let step = self.step();
         if matches!(step, Step::Work | Step::Interrupt) {
             change.apply(&mut self.names);
-            self.name_changes.push(change);
+            self.name_changes.push(UnsavedName {
+                change,
+                is_in_folder: false,
+                is_in_log: false,
+            });
         }
         done(&step)
+    }
+
+    /// Those that need nothing else are safe from now on.
+    fn save_names(&mut self) {
+        let is_safe = |name: &mut UnsavedName| name.is_in_folder && name.is_in_log;
+        for unsaved in self.name_changes.extract_if(.., is_safe) {
+            unsaved.change.apply(&mut self.saved_names);
+        }
     }
 }
 
@@ -415,9 +439,10 @@ impl NameChange {
             Self::Add(name, file) => {
                 names.insert(name.clone(), *file);
             }
-            Self::Rename(from, to) => {
-                let file = names.remove(from).expect("renames follow what they rename");
-                names.insert(to.clone(), file);
+            Self::Rename(from, to, file) => {
+                let renamed = names.remove(from);
+                assert_eq!(renamed, Some(*file), "renames follow what they rename");
+                names.insert(to.clone(), *file);
             }
             Self::Remove(name) => {
                 names.remove(name);
@@ -426,8 +451,13 @@ impl NameChange {
     }
 
     fn folder(&self) -> &str {
-        let (Self::Add(name, _) | Self::Rename(_, name) | Self::Remove(name)) = self;
+        let (Self::Add(name, _) | Self::Rename(_, name, _) | Self::Remove(name)) = self;
         name.rsplit_once('/').map_or("", |(folder, _)| folder)
+    }
+
+    /// Whether this file got a name.
+    fn is_for(&self, file: usize) -> bool {
+        matches!(self, Self::Add(_, named) | Self::Rename(_, _, named) if *named == file)
     }
 }
 
@@ -536,8 +566,9 @@ impl Disk for FakeDisk {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.state()
-            .change_name(NameChange::Rename(from.to_owned(), to.to_owned()))
+        let mut state = self.state();
+        let file = *state.names.get(from).ok_or(io::ErrorKind::NotFound)?;
+        state.change_name(NameChange::Rename(from.to_owned(), to.to_owned(), file))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
@@ -549,13 +580,10 @@ impl Disk for FakeDisk {
         let mut state = self.state();
         let step = state.step();
         if matches!(step, Step::Work) {
-            for change in std::mem::take(&mut state.name_changes) {
-                if change.folder() == folder {
-                    change.apply(&mut state.saved_names);
-                } else {
-                    state.name_changes.push(change);
-                }
+            for unsaved in &mut state.name_changes {
+                unsaved.is_in_folder |= unsaved.change.folder() == folder;
             }
+            state.save_names();
         }
         done(&step)
     }
@@ -627,6 +655,7 @@ impl DiskFile for FakeFile {
         let mut state = self.disk.state();
         let size = usize::try_from(size).unwrap();
         if state.is_full && size > state.files[self.file].now.size {
+            state.steps += 1;
             return Err(io::ErrorKind::StorageFull.into());
         }
         state.check_room(self.file, size)?;
@@ -646,6 +675,13 @@ impl DiskFile for FakeFile {
         if matches!(step, Step::Work) {
             for change in std::mem::take(&mut file.changes) {
                 Contents::apply(&mut file.saved, &change);
+            }
+            let mut names = state.name_changes.iter();
+            if let Some(last) = names.rposition(|name| name.change.is_for(self.file)) {
+                for unsaved in &mut state.name_changes[..=last] {
+                    unsaved.is_in_log = true;
+                }
+                state.save_names();
             }
         } else if forget {
             file.changes
@@ -681,6 +717,42 @@ mod tests {
             named |= after.list("").unwrap().len() == 2;
         }
         assert!(lost && kept && torn && named);
+    }
+
+    #[test]
+    fn a_name_needs_a_flush_of_its_folder_and_its_file() {
+        let is_certain = |disk: &FakeDisk, name: &str| {
+            let has_name = |seed| disk.after_power_cut(seed).state().names.contains_key(name);
+            (0..50).all(has_name)
+        };
+        for folder_is_first in [false, true] {
+            let disk = FakeDisk::new(1);
+            let file = disk.create("a/b.tmp").unwrap();
+            let flush = |is_folder| match is_folder {
+                true => disk.flush_names("a").unwrap(),
+                false => file.flush().unwrap(),
+            };
+            flush(true);
+            flush(false);
+            assert!(is_certain(&disk, "a/b.tmp"));
+            disk.rename("a/b.tmp", "a/b").unwrap();
+            // Neither another folder nor a file with an older name is enough.
+            let other = disk.create("a/c").unwrap();
+            disk.flush_names("").unwrap();
+            assert!(!is_certain(&disk, "a/b"));
+            flush(folder_is_first);
+            assert!(!is_certain(&disk, "a/b"));
+            flush(!folder_is_first);
+            assert!(is_certain(&disk, "a/b") && !is_certain(&disk, "a/c"));
+            // All older changes are safe together with a newer one.
+            disk.remove("a/b").unwrap();
+            disk.rename("a/c", "a/d").unwrap();
+            disk.flush_names("a").unwrap();
+            assert!(!is_certain(&disk, "a/d"));
+            other.flush().unwrap();
+            assert!(is_certain(&disk, "a/d"));
+            assert!((0..50).all(|seed| disk.after_power_cut(seed).list("a").unwrap() == ["d"]));
+        }
     }
 
     #[test]

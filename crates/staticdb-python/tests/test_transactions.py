@@ -261,6 +261,41 @@ def test_if_somebody_was_faster_nothing_is_saved(
     assert [*photos.list()] == [{"user": "user1", "name": "a", "size": 6}]
 
 
+def test_a_change_that_does_not_fit_leaves_no_check_behind(
+    db: Database, orders: Collection[Order], photos: Files
+) -> None:
+    for order_id in 1, 2, 3:
+        orders.insert(Order("user1", order_id, 1))
+    found = orders.get_with_version(user="user1", order_id=2)
+    assert found
+    with db.transaction() as t:
+        size, count = 200_000, 0
+        while size:
+            try:
+                t.put(photos, bytes(size), user="user1", name=str(count))
+                count += 1
+            except staticdb.TooLargeError:
+                size //= 2
+        refused: list[Any] = [
+            lambda: t.insert(orders, Order("user1", 1, 5)),
+            lambda: t.replace(orders, Order("user1", 2, 5), found[1]),
+            lambda: t.update(orders, user="user1", order_id=3, set={"price": 5}),
+            lambda: t.insert(photos, b"mine", user="user1", name="a.jpg"),
+            lambda: t.insert(photos, io.BytesIO(b"mine"), user="user1", name="b.jpg"),
+        ]
+        for change in refused:
+            with pytest.raises(staticdb.TooLargeError):
+                change()
+        # What others do with these does not matter.
+        for order_id in 2, 3:
+            orders.put(Order("user1", order_id, 2))
+        for name in "a.jpg", "b.jpg":
+            photos.insert(b"first", user="user1", name=name)
+    assert [order.price for order in orders.list(user="user1")] == [1, 2, 2]
+    assert photos.get(user="user1", name="a.jpg") == photos.get(user="user1", name="b.jpg") == b"first"
+    assert len([*photos.list()]) == count + 2
+
+
 def test_what_is_noticed_right_away(db: Database, orders: Collection[Order], photos: Files) -> None:
     photos.put(b"old", user="user1", name="a")
     with db.transaction() as t:

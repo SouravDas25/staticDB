@@ -523,6 +523,31 @@ fn merging_everything_writes_little_more_than_the_store() {
     bench.check_keys();
 }
 
+/// A step looks into the same tables many times and on several threads.
+#[test]
+fn a_step_reads_the_head_of_each_table_once() {
+    let limits = Limits {
+        smallest_level: 100,
+        new_together: 100,
+        step: 100,
+        ..SMALL
+    };
+    let mut bench = Bench::new(limits);
+    let changes = |count: usize| (0..count).map(|key| (key.to_string(), Some(vec![1; 1000])));
+    bench.add(changes(200));
+    while bench.merge(true) {}
+    for _ in 0..4 {
+        bench.add(changes(50));
+    }
+    bench.threads = 4;
+    let step = bench.pick(false).unwrap();
+    assert_eq!((step.from.len(), step.into.len()), (4, 5));
+    bench.run(&step).unwrap();
+    let parts = step.from.iter().chain(&step.into);
+    let reads = parts.map(|part| part.table.head_reads.load(atomic::Ordering::Relaxed));
+    assert_eq!(reads.collect::<Vec<_>>(), [1; 9]);
+}
+
 #[test]
 fn closing_interrupts_a_step() {
     let mut bench = Bench::new(SMALL);

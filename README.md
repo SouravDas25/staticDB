@@ -74,8 +74,8 @@ staticdb my-data < commands.txt
 `Get-Content commands.txt | staticdb my-data`. But the PowerShell of Windows itself makes a `?` out of letters like `é`
 on the way, so for them it has to be `cmd /c "staticdb my-data < commands.txt"`.
 
-For several SSDs, give a folder on each of them, every time: `staticdb D:/data E:/data new`. Or write the folders and how much
-each can take into a [config file](./docs/api.md#config-file) once, and give that to all programs: `staticdb shop.toml new`.
+For several SSDs, give a folder on each of them, every time: `staticdb D:/data E:/data new`. Or write them into a
+[config file](#config-file) once.
 
 ## Python
 
@@ -129,10 +129,9 @@ with staticdb.open("my-data") as db:
         t.delete(photos, user="user1", name="old.jpg")
 ```
 
-For several SSDs, give one folder on each: `staticdb.open("D:/data", "E:/data")`, or a
-[config file](./docs/api.md#config-file): `staticdb.open("shop.toml")`. Several threads can use
-everything at once, and `help(staticdb)` says more. To test the package, run `uv run pytest` in
-`crates/staticdb-python`.
+For several SSDs, give one folder on each: `staticdb.open("D:/data", "E:/data")`, or a [config file](#config-file).
+Several threads can use everything at once, and `help(staticdb)` says more. To test the package, run `uv run pytest`
+in `crates/staticdb-python`.
 
 ## Rust
 
@@ -183,6 +182,29 @@ t.commit().await?;
 
 No change gets lost if several tasks update the same order at once. A struct can get new fields later, with
 `#[serde(default)]`, and lose old ones. See the documentation of `Record`.
+
+## Config file
+
+With several SSDs, or settings of your own, write them into one file, so that all programs open the database in the same way:
+
+```toml
+# shop.toml
+folders = [
+  { path = "D:/data", limit = "500 GB" },
+  { path = "E:/data" },  # Without a limit, it can take 80% of the disk.
+]
+cache_memory = "1 GB"    # For each folder: objects that are kept in memory
+```
+
+It is opened like a folder:
+
+| From | Open it |
+|---|---|
+| Command line | `staticdb shop.toml`, and `staticdb shop.toml new` to make the database |
+| Python | `staticdb.open("shop.toml")` |
+| Rust | `Database::open("shop.toml").await?` |
+
+[Config file](./docs/api.md#config-file) in the API has all settings.
 
 ## What it does not do yet
 

@@ -22,6 +22,7 @@ pub fn write_commits<'a>(
     commits: impl IntoIterator<Item = (CommitNo, &'a Changes)>,
 ) {
     for (commit_no, changes) in commits {
+        out.reserve(ENTRY_HEAD + changes.size());
         out.extend_from_slice(&commit_no.0.to_le_bytes());
         out.extend_from_slice(&[COMMIT, 0, 0, 0]);
         out.extend_from_slice(&[0; 4]); // The length is filled in below.

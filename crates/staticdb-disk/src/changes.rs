@@ -76,13 +76,13 @@ impl Changes {
 
     /// Adds or replaces a value. The key can be text or any other bytes.
     ///
-    /// Values over 256 KiB are written to the disk on their own before the commit. If they
+    /// Values over 255 KB are written to the disk on their own before the commit. If they
     /// do not fit in memory, use [`crate::Store::upload`] instead.
     ///
     /// # Errors
     ///
     /// Fails if the key is empty or over 65,535 bytes, or if the changes would
-    /// add up to more than 64 MiB without the values over 256 KiB. The changes made so far
+    /// add up to more than 64 MB without the values over 255 KB. The changes made so far
     /// are kept.
     pub fn set(&mut self, key: impl AsRef<[u8]>, value: impl Into<Arc<[u8]>>) -> Result<(), Error> {
         self.change(key.as_ref(), Change::Set(value.into()))
@@ -203,7 +203,7 @@ impl Changes {
         let replaced = self.by_key.get(key).map_or(0, |old| change_size(key, old));
         let size = self.size - replaced + change_size(key, &change);
         if size > MAX_CHANGES {
-            return Err(Error::TooLarge("one commit can hold at most 64 MiB"));
+            return Err(Error::TooLarge("one commit can hold at most 64 MB"));
         }
         self.size = size;
         self.by_key.insert(key.into(), change);

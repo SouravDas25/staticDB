@@ -311,9 +311,10 @@ fn groups_stay_under_their_limit() {
 fn a_failed_flush_is_reported_to_everyone_who_waits() {
     let disk = FakeDisk::new(1);
     drop(open(&disk, Settings::NORMAL));
-    // Opening flushes the names of both folders, and writes and flushes the last
-    // change of the manifest. Then come the write and the flush of the commit.
-    disk.plan(Fault::Fail(6));
+    // Opening flushes the STORE file, the WAL file and the names of both folders, and writes
+    // and flushes the last change of the manifest. Then come the write and the flush of the
+    // commit.
+    disk.plan(Fault::Fail(8));
     let (jobs, results): (Vec<_>, Vec<_>) =
         (0..3).map(|i| job(&format!("key{i}"), vec![1])).unzip();
     save(&disk, jobs);
@@ -444,6 +445,35 @@ fn a_panic_in_the_background_ends_waiting() {
     assert_eq!(error, oneshot::error::TryRecvError::Closed);
 }
 
+/// Trying again makes no sense until something has changed. The background threads must not keep each other
+/// busy until then.
+#[tokio::test]
+async fn nothing_goes_on_by_itself_on_a_full_disk() {
+    let disk = FakeDisk::new(1);
+    let store = start(&disk, SMALL).await.unwrap();
+    disk.fail_growth(true);
+    let mut number = 0;
+    let commit = |number: u32| store.commit(set(&format!("key{number}"), vec![1; 30_000]));
+    while commit(number).await.is_ok() {
+        number += 1;
+        assert!(number < 100);
+    }
+    let mut tries = 0;
+    loop {
+        let before = disk.steps();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if disk.steps() == before {
+            break;
+        }
+        tries += 1;
+        assert!(tries < 20, "it never stops");
+    }
+    // The next commit tries again.
+    disk.fail_growth(false);
+    commit(number).await.unwrap();
+    store.close().await;
+}
+
 /// A disk that is full or broken for a while must not lose anything or need a restart.
 #[tokio::test]
 async fn commits_work_again_after_the_disk_does() {
@@ -465,6 +495,8 @@ async fn commits_work_again_after_the_disk_does() {
     // One full table waits, and the next one is full as well. Each holds four commits.
     assert!(number >= 8, "{number}");
     disk.fail_growth(false);
+    // This one can still get the error of an attempt from before.
+    let _ = commit(number).await;
     for _ in 0..20 {
         commit(number).await.unwrap();
         number += 1;

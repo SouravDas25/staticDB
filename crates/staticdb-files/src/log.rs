@@ -124,11 +124,11 @@ impl Log {
         // The last group can still be missing from the disk, if the program was killed
         // before the flush or the flush failed. It is about to be used, so make sure
         // that it stays. Writing it again matters: after a failed flush, Linux would
-        // not write it by itself.
-        if let Some(range) = last_group
-            && is_last
-        {
-            file.write_all_at(&bytes[range.clone()], range.start as u64)?;
+        // not write it by itself. The same goes for the name of a file without groups.
+        if is_last {
+            if let Some(range) = last_group {
+                file.write_all_at(&bytes[range.clone()], range.start as u64)?;
+            }
             file.flush()?;
         }
         let ignored_bytes = (bytes.len() - end) as u64;

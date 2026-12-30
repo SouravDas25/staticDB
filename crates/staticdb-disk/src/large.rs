@@ -36,6 +36,10 @@ impl LargeValues {
         self.0.len()
     }
 
+    pub fn has(&self, key: KeyId) -> bool {
+        self.0.contains_key(&key)
+    }
+
     /// Sets the value of a key, or that it has none, and gives the one from before.
     pub fn set(&mut self, key: KeyId, value: Option<Arc<Place>>) -> Option<Arc<Place>> {
         match value {

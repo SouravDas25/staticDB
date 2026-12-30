@@ -128,6 +128,24 @@ fn a_new_file_is_complete() {
     assert!(old > 20 && new > 20, "{old} {new}");
 }
 
+/// The program was killed after a new file got its name, but before that was safe. Whoever has seen
+/// the file can rely on it.
+#[test]
+fn a_file_that_was_seen_stays() {
+    for first_group in [None, Some(&b"first"[..])] {
+        let disk = FakeDisk::new(1);
+        disk.plan(Fault::Broken(5));
+        assert!(Log::create(&disk, &id(), FIRST, first_group).is_err());
+        let disk = disk.after_kill();
+        disk.flush_names("folder").unwrap();
+        let found = open(&disk).unwrap().1;
+        assert_eq!(found.len(), first_group.iter().len());
+        for seed in 0..40 {
+            assert_eq!(open(&disk.after_power_cut(seed)).unwrap().1, found);
+        }
+    }
+}
+
 /// The power goes off at every step. Each group that was confirmed is there, the last one may
 /// be, and nothing else is.
 #[test]

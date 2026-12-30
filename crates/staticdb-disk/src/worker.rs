@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::iter;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -63,7 +63,7 @@ pub struct Status {
     pub fill: Fill,
     /// How many commits and uploads were refused because the store was full.
     pub refused: u64,
-    /// How many keys have a value over 256 KiB.
+    /// How many keys have a value over 255 KB.
     pub large_values: usize,
     /// How many sorted tables wait to be merged. With more than 8, commits are slowed down.
     pub unmerged_tables: usize,
@@ -92,8 +92,9 @@ enum Job {
     /// It has a place in the queue until it is saved.
     Commit(Waiting, QueuePlace),
     Compact(Answered<()>),
-    /// Something was refused because there is too little room, so look for more.
-    MakeRoom,
+    /// Something was refused because there is too little room, so look for more. It has
+    /// [`Store::is_asked`], to take it back.
+    MakeRoom(Arc<AtomicBool>),
     /// Merging is as far as it can get without what is in memory: a full table that is not
     /// saved yet, or deletes that would make room.
     SaveEarly,
@@ -113,6 +114,8 @@ pub struct Store {
     reads: Semaphore,
     shared: Arc<Shared>,
     counters: Arc<Counters>,
+    /// Whether a [`Job::MakeRoom`] waits in the queue.
+    is_asked: Arc<AtomicBool>,
     recovery: Recovery,
     /// Ends when all threads have finished and the folder is unlocked.
     closed: sync::Mutex<Option<oneshot::Receiver<()>>>,
@@ -176,6 +179,7 @@ impl Store {
             reads: Semaphore::new(QUEUE),
             shared,
             counters,
+            is_asked: Arc::default(),
             recovery,
             closed: sync::Mutex::new(Some(closed)),
         })
@@ -271,7 +275,10 @@ impl Store {
     /// Notes that something did not fit, and looks for room.
     pub fn was_refused(&self) {
         self.counters.refused.fetch_add(1, Ordering::Relaxed);
-        let _ = self.jobs.send(Job::MakeRoom);
+        // One job is enough for everybody, and commits on both sides of it cannot share a flush.
+        if !self.is_asked.swap(true, Ordering::AcqRel) {
+            let _ = self.jobs.send(Job::MakeRoom(Arc::clone(&self.is_asked)));
+        }
     }
 
     /// From now on, only objects for which this function gives `true` are needed. The others are removed
@@ -787,11 +794,14 @@ fn start_merger(
         shared.shrink();
 
         let has_ended = matches!(result, Ok(Done::Nothing));
-        if shared.has_full_table() || (has_ended && shared.should_save_early()) {
+        let has_full_table = shared.has_full_table();
+        let has_made_room = result.is_ok() && !has_ended;
+        if (has_full_table && has_made_room) || (has_ended && shared.should_save_early()) {
             // Saving a memory table can have failed while merging needed the room. The writer
-            // sees to it, because only it can start a new one.
+            // sees to it, because only it can start a new one. Without more room, it would only fail
+            // again and wake this thread, without end.
             let _ = jobs.send(Job::SaveEarly);
-        } else if has_ended {
+        } else if has_ended && !has_full_table {
             shared.space().give_up(refused);
         }
         let result = result.map_err(Arc::new).map(|done| match done {
@@ -959,21 +969,22 @@ impl Signal {
 
     /// Asks for work until this is true. Fails if the work does.
     fn wait_until(&self, is_done: impl Fn() -> bool) -> Result<(), Arc<io::Error>> {
-        if is_done() {
-            return Ok(());
+        // It can change right after the thread has found nothing to do. So this asks again after each
+        // round, or nobody would wake the thread.
+        while !is_done() {
+            let (mut rounds, mut attempts) = (0, 0);
+            self.change(|now| {
+                (rounds, attempts) = (now.rounds, now.attempts);
+                now.wanted = true;
+            });
+            let now = self.wait_while(|now| now.rounds == rounds && !now.ended && !is_done());
+            let has_failed = now.attempts > attempts && now.error.is_some();
+            if (has_failed || now.ended) && !is_done() {
+                let stopped = || Arc::new(io::Error::other("a background thread stopped"));
+                return Err(now.error.clone().unwrap_or_else(stopped));
+            }
         }
-        let mut before = 0;
-        self.change(|now| {
-            before = now.attempts;
-            now.wanted = true;
-        });
-        let has_failed = |now: &Progress| now.attempts > before && now.error.is_some();
-        let now = self.wait_while(|now| !is_done() && !now.ended && !has_failed(now));
-        if is_done() {
-            return Ok(());
-        }
-        let stopped = || Arc::new(io::Error::other("a background thread stopped"));
-        Err(now.error.clone().unwrap_or_else(stopped))
+        Ok(())
     }
 }
 
@@ -1022,7 +1033,7 @@ fn run(store: &mut store::Store, background: &Background, counters: &Counters, q
 /// Takes the commits from the front of the queue that fit into one group. Those that need
 /// room in a full store will be refused.
 fn next_group(store: &store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waiting, QueuePlace)> {
-    let mut group = Vec::new();
+    let mut group = Vec::with_capacity(jobs.len());
     let mut size = 0;
     while let Some(Job::Commit(waiting, _)) = jobs.front() {
         size += ENTRY_HEAD + waiting.changes.size();
@@ -1063,7 +1074,10 @@ fn do_job(store: &mut store::Store, background: &Background, job: Job) {
                 }
             }
         }
-        Job::MakeRoom => {
+        Job::MakeRoom(is_asked) => {
+            // This comes first. Whoever asked before it is seen below, and whoever asks after it
+            // gets a job of their own.
+            is_asked.swap(false, Ordering::AcqRel);
             save_early_if_worth(store, saver);
             // If looking for free space has failed before, it is tried again.
             merger.wake();

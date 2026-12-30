@@ -228,6 +228,49 @@ async fn a_refused_upload_finds_space_in_a_nearly_full_store() {
     store.close().await;
 }
 
+/// Some still try to save new values in a full store, while others delete. What is refused must not
+/// come between the deletes that wait, or each of them gets a flush of its own.
+#[tokio::test]
+async fn waiting_deletes_share_one_flush_in_a_full_store() {
+    const DELETES: usize = 30;
+    let disk = FakeDisk::new(1);
+    let store = start(&disk, WITH_RESERVE).await.unwrap();
+    let key = |number: usize| format!("key{number}");
+    // With so many objects, these few deletes are not worth merging. So only commits flush.
+    let mut changes = Changes::new();
+    for number in 0..5000 {
+        changes.set(key(number), vec![1; 10]).unwrap();
+    }
+    store.commit(changes).await.unwrap();
+    store.compact().await.unwrap();
+    leave_free(&store, 0);
+
+    // The second round shows that the store looks for room again.
+    for round in 0..2 {
+        let before = disk.flushes();
+        let held = disk.hold();
+        let mut results = Vec::with_capacity(DELETES);
+        for number in 0..DELETES {
+            let place = store.store.place().await.unwrap();
+            let changes = delete(&key(round * DELETES + number));
+            results.push(store.store.send(changes, Looked::default(), place));
+            // The writer has taken only the first one by then.
+            wait_for("a held disk", || disk.waiting() == 1).await;
+            let refused = store.upload(tokio::io::empty(), Some(60_000)).await;
+            assert!(matches!(refused, Err(Error::StoreFull(_))));
+        }
+        drop(held);
+        for result in results {
+            result.await.unwrap().unwrap();
+        }
+        // One for the first delete, which the disk held up, and one for all others.
+        assert_eq!(disk.flushes() - before, 2);
+        // Only looking for room ends this.
+        wait_for("nothing wanted", || store.shared.space().wanted() == 0).await;
+    }
+    store.close().await;
+}
+
 /// Several uploads start at the same time, and there is room for one. The others must not take
 /// what is kept free for merging.
 #[test]
@@ -440,4 +483,94 @@ async fn compacting_ends_although_others_start_it_again() {
     impatient.await.unwrap();
     Arc::into_inner(store).unwrap().close().await;
     result.expect("it ends").unwrap();
+}
+
+/// The store gets nearly full right after the merger has found nothing to do, while the saver waits for
+/// it. If the saver does not ask again, nobody wakes either of them. Then commits wait forever, and
+/// closing does too.
+#[tokio::test]
+async fn saving_goes_on_if_a_store_gets_nearly_full_at_a_bad_moment() {
+    const WANTED: u64 = 2 << 20;
+    const TIME: Duration = Duration::from_secs(10);
+    for is_closing in [false, true] {
+        let disk = FakeDisk::new(1);
+        let (mut store, _) = open(&disk, WITH_RESERVE);
+        let shared = Arc::clone(store.shared());
+        // This table is merged only if the store is nearly full.
+        store.commit(&[set("old", vec![1; 100])]).unwrap();
+        store.save_early().unwrap();
+        shared.save_full_table().unwrap();
+        // The saver waits for as much room as a table takes in memory. For so many small changes, that is
+        // more than what is kept free.
+        let mut deletes = Changes::new();
+        for number in 0..30_000 {
+            deletes.delete(format!("key{number}")).unwrap();
+        }
+        store.commit(&[deletes]).unwrap();
+        let full = shared.used() + WANTED / 2;
+        shared
+            .set_limit((full + LOGS + MERGING) * 1000 / 999)
+            .unwrap();
+
+        // There is enough room while the merger looks, and an upload is refused right after that. In the
+        // second case, this never stops, so only closing can end the waiting.
+        shared.space().want(WANTED);
+        let mut bad_moments = if is_closing { u32::MAX } else { 3 };
+        let mut files = [shared.open_file().unwrap()];
+        let merge = {
+            let shared = Arc::clone(&shared);
+            move || {
+                let is_bad = bad_moments > 0;
+                if is_bad {
+                    bad_moments -= 1;
+                    shared.space().give_up(WANTED);
+                }
+                let done = shared.merge_tables(&mut files, None).map_err(Arc::new)?;
+                if is_bad {
+                    assert_eq!(done, Done::Nothing);
+                    shared.space().want(WANTED);
+                }
+                Ok(match done {
+                    Done::Nothing => Next::Wait,
+                    _ => Next::GoOn,
+                })
+            }
+        };
+        let merger = Worker::start("merger", merge).unwrap();
+        let compactions = Compactions::default();
+        let saver = start_saver(&shared, merger.signal.clone(), &compactions).unwrap();
+        let background = Background {
+            saver,
+            merger,
+            compactions,
+        };
+        let queue = Arc::new(Queue::new(QUEUE));
+        let (ended, end) = oneshot::channel();
+        thread::spawn({
+            let queue = Arc::clone(&queue);
+            move || {
+                run(&mut store, &background, &Counters::default(), &queue);
+                store.shared().close();
+                drop(background);
+                let _ = ended.send(());
+            }
+        });
+
+        // The first one starts a new memory table, the second one fills it, and the third one has to
+        // wait for the saver.
+        let mut more = set("new", vec![1; 100_000]);
+        more.delete("old").unwrap();
+        let commits = [set("first", vec![1]), more, delete("new")];
+        for changes in commits.into_iter().take(if is_closing { 1 } else { 3 }) {
+            let (job, result) = commit_job(changes);
+            assert!(queue.send(job).is_ok());
+            let result = tokio::time::timeout(TIME, result).await;
+            result.expect("it does not hang").unwrap().unwrap();
+        }
+        // By then, the saver waits.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        queue.close();
+        let end = tokio::time::timeout(TIME, end).await;
+        end.expect("closing does not hang").unwrap();
+    }
 }

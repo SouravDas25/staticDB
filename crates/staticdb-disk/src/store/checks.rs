@@ -52,12 +52,19 @@ impl Checks {
         let size = self.size + CHECK_HEAD + key.len();
         if size > MAX_CHECKS {
             return Err(Error::TooLarge(
-                "one commit can have at most 1 MiB of checks",
+                "one commit can have at most 1 MB of checks",
             ));
         }
         self.size = size;
         self.all.push((key.into(), version));
         Ok(())
+    }
+
+    /// Takes back the one that was added last.
+    pub fn remove_last(&mut self) {
+        if let Some((key, _)) = self.all.pop() {
+            self.size -= CHECK_HEAD + key.len();
+        }
     }
 
     pub(super) fn keys(&self) -> impl ExactSizeIterator<Item = &[u8]> {
