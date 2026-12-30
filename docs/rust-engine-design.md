@@ -456,6 +456,8 @@ On the test machine, with one SSD:
 | With two folders | 5 ms |
 | Opening a database with 10,000 collections and nothing else | 18 ms |
 
+Since then, a new list is flushed once more after it got its name, which takes 1 to 3 ms for each folder.
+
 Addresses make reads from memory a little slower than before there were collections, because a key is put
 together and hashed for each one: 1.73 instead of 1.85 million per second with one caller, and about 6
 instead of 7 million with 256. Commits and reads that need the SSD are as fast as before.
@@ -1471,7 +1473,8 @@ Every file except `LOCK` starts with these 40 bytes:
 
 A file with an unknown version or flag, or the wrong number for its name or store, is refused.
 So is a file of the C++ version, which starts with `staticDB V1.0`: it is not a StaticDB file. New files are written under a temporary name, flushed
-and then renamed.
+and then renamed. After that, the file and its folder are flushed, because a new name is only safe on Windows once
+the file was flushed, and on Linux once the folder was.
 
 Owner numbers have 64 bits. Each time a store is opened, they start at a random place, so none is
 ever used twice in practice, also after a crash, and nothing has to be saved to make sure of it.
@@ -1708,7 +1711,7 @@ The first write after opening cuts off that leftover tail and flushes before add
 anything. Otherwise it would later look like damage.
 
 Opening also writes the last good group again and flushes it, in the WAL and in the manifest,
-along with the names of the files. If a program was killed before its flush, the operating
+along with the names of the files and the `STORE` file. If a program was killed before its flush, the operating
 system can still show a commit that is not on the disk yet. Without this, readers could see that
 commit, and a power cut could then take it away. Writing it again matters because Linux may not
 repeat a flush that failed.
@@ -2216,7 +2219,8 @@ the disk that the folder is on.
 **WAL**
 
 - **Power cuts.** Cut the power at every single step. The test disk then keeps only what was
-  flushed, plus a random part of the rest. No confirmed commit may be missing.
+  flushed, plus a random part of the rest. No confirmed commit may be missing. A name only counts as
+  flushed if both its file and its folder were, so the same tests are right for Windows and Linux.
 - **Killed programs.** Kill a real program while it commits, and check its data.
 - **Cut-off commits.** Cut the WAL at every byte of the last group. Each time, the
   store must open in either the old state or the new one.

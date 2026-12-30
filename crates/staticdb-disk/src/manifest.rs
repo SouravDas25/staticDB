@@ -521,7 +521,7 @@ mod tests {
         let disk = FakeDisk::new(1);
         work(&disk).unwrap();
         let steps = disk.steps();
-        // Every change takes two steps, and a new file takes five more.
+        // Every change takes two steps, and a new file takes six more.
         assert!(steps > 100, "{steps}");
         let mut outcomes = [0; 2];
         for step in 1..=steps {
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn a_failed_change_can_be_tried_again() {
-        for step in 1..=9 {
+        for step in 1..=10 {
             let disk = FakeDisk::new(step);
             Manifest::create(&disk, 1).unwrap();
             let mut random = Random(step);
@@ -553,11 +553,12 @@ mod tests {
                 before = after(&before, &changes);
             }
             // The next one makes a new file first. It reads the old one, which writes and
-            // flushes its last change again. Then come create, write, flush, rename, flush.
+            // flushes its last change again. Then come create, write, flush, rename, and a flush
+            // of the file and of its folder.
             let changes = random_changes(&before, &mut random);
             disk.plan(Fault::Fail(step));
             let error = manifest.change(&changes).unwrap_err();
-            let is_flush = [5, 7, 9].contains(&step);
+            let is_flush = [5, 7, 8, 10].contains(&step);
             assert_eq!(manifest.is_stopped(), is_flush, "step {step}: {error:?}");
             let again = manifest.change(&changes);
             if is_flush {

@@ -523,6 +523,23 @@ fn fail_once(count: u64, bad: usize, fault: Fault, seed: u64, seen: &mut [usize;
     was_hit
 }
 
+/// The program was killed after the new list got its name, but before that was safe. Whoever opens the
+/// database then sees the collection, so it has to stay.
+#[test]
+fn a_list_that_was_seen_stays() {
+    let disks = new_disks(1);
+    let mut database = Quiet::open(&disks, false).unwrap();
+    disks[0].plan(Fault::Broken(5));
+    let result = database.create("orders", &PLAIN);
+    assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
+    let disk = disks[0].after_kill();
+    let database = Quiet::open(std::slice::from_ref(&disk), false).unwrap();
+    assert_eq!(database.collections().len(), 1);
+    for seed in 0..40 {
+        assert_eq!(names_on(&disk.after_power_cut(seed)), ["orders"]);
+    }
+}
+
 /// Lives of a database that end in a crash each time. Collections are created and deleted while disks
 /// fail and are left out. `COLLECTION_LIVES` says how many of them, if not as many as usual.
 #[test]
@@ -642,7 +659,7 @@ async fn a_collection_that_was_seen_is_in_every_newer_list() {
 /// collection keeps its number and its kind of keys, because some disks can have it already.
 #[tokio::test]
 async fn a_failed_creation_can_be_tried_again() {
-    for (bad, step) in (0..2).flat_map(|bad| (1..=5).map(move |step| (bad, step))) {
+    for (bad, step) in (0..2).flat_map(|bad| (1..=6).map(move |step| (bad, step))) {
         let disks = new_disks(2);
         let database = open(&disks, Options::default()).await.unwrap();
         let mut story = Story::default();

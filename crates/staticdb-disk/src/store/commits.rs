@@ -47,14 +47,19 @@ impl Waiting {
 
     /// Says that it is saved with this number, or which of its checks has failed.
     fn answer(self, number: Result<CommitNo, Error>) {
-        let saved = number.map(|number| Tried::Saved(Version(number)));
-        // The caller may have stopped waiting.
-        let _ = self.reply.send(saved);
+        self.reply(number.map(|number| Tried::Saved(Version(number))));
     }
 
     /// Says that it is not saved.
     pub fn refuse(self, error: &Error) {
-        let _ = self.reply.send(Err(error.clone()));
+        self.reply(Err(error.clone()));
+    }
+
+    fn reply(self, result: Result<Tried, Error>) {
+        // Large values that nobody needs take no room any more once the caller knows.
+        drop(self.changes);
+        // The caller may have stopped waiting.
+        let _ = self.reply.send(result);
     }
 
     /// Gives it back, because nobody can tell without the disk whether its checks hold.

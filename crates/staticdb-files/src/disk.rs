@@ -29,7 +29,7 @@ pub trait Disk: Send + Sync + 'static {
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// Deletes a file. It is not an error if there is none.
     fn remove(&self, name: &str) -> io::Result<()>;
-    /// Makes new and changed names in a folder survive a power cut.
+    /// Makes new and changed names in a folder survive a power cut, once their files are flushed too.
     fn flush_names(&self, folder: &str) -> io::Result<()>;
     /// Locks the store, or gives `None` if it is locked already.
     fn lock(&self, name: &str) -> io::Result<Option<Lock>>;
@@ -50,7 +50,7 @@ pub trait DiskFile: Send {
     fn size(&self) -> io::Result<u64>;
     /// If the file gets longer, the space is reserved right away.
     fn set_size(&self, size: u64) -> io::Result<()>;
-    /// Makes everything written so far survive a power cut.
+    /// Makes everything written so far survive a power cut. Its name needs [`Disk::flush_names`] too.
     fn flush(&self) -> io::Result<()>;
 
     fn read_exact_at(&self, mut buffer: &mut [u8], mut position: u64) -> io::Result<()> {
@@ -109,7 +109,7 @@ impl From<WriteError> for io::Error {
 }
 
 /// Makes a file with these contents. It gets its name once it is complete, and replaces
-/// a file that already has it.
+/// a file that already has it. Afterwards, all of this survives a power cut.
 pub fn create_complete(
     disk: &dyn Disk,
     name: &str,
@@ -121,6 +121,8 @@ pub fn create_complete(
     file.write_all_at(contents, 0).map_err(WriteError::Write)?;
     file.flush().map_err(WriteError::Flush)?;
     disk.rename(&temporary, name).map_err(WriteError::Write)?;
+    // Windows needs the first one for the new name, and Linux the second.
+    file.flush().map_err(WriteError::Flush)?;
     disk.flush_names(folder).map_err(WriteError::Flush)?;
     Ok(file)
 }
@@ -291,8 +293,8 @@ fn flush_folder(path: &Path) -> io::Result<()> {
 }
 
 /// Windows has no documented way to flush a folder. NTFS writes name changes to its
-/// own log in order, and flushing a file flushes that log. Every new file is flushed
-/// again before a commit in it is confirmed, so its name is on disk by then.
+/// own log in order, and flushing a file flushes that log. So whoever needs a name to be
+/// safe also flushes the file after it got the name.
 #[cfg(windows)]
 #[expect(clippy::unnecessary_wraps, reason = "it can fail on other systems")]
 const fn flush_folder(_: &Path) -> io::Result<()> {

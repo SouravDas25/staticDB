@@ -311,9 +311,10 @@ fn groups_stay_under_their_limit() {
 fn a_failed_flush_is_reported_to_everyone_who_waits() {
     let disk = FakeDisk::new(1);
     drop(open(&disk, Settings::NORMAL));
-    // Opening flushes the names of both folders, and writes and flushes the last
-    // change of the manifest. Then come the write and the flush of the commit.
-    disk.plan(Fault::Fail(6));
+    // Opening flushes the STORE file, the WAL file and the names of both folders, and writes
+    // and flushes the last change of the manifest. Then come the write and the flush of the
+    // commit.
+    disk.plan(Fault::Fail(8));
     let (jobs, results): (Vec<_>, Vec<_>) =
         (0..3).map(|i| job(&format!("key{i}"), vec![1])).unzip();
     save(&disk, jobs);
