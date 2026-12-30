@@ -9,6 +9,7 @@ mod tests;
 
 use std::collections::VecDeque;
 use std::io;
+use std::iter;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -331,9 +332,16 @@ impl Store {
             Some((Value::Large(value), version)) => (value, version),
         };
         let read = move |_: &Shared, file: &mut PageFile| {
-            let mut bytes = Vec::new();
-            file.read_into(&value, 0, usize::MAX, &mut bytes)?;
-            Ok(bytes.into())
+            let size = usize::try_from(value.size()).expect("it fits in memory");
+            // Zeros first cost less than a copy from a `Vec` at the end, and half the memory.
+            let mut bytes: Arc<[u8]> = iter::repeat_n(0, size).collect();
+            let mut rest = Arc::get_mut(&mut bytes).expect("nobody else has it yet");
+            file.read(&value, 0, value.size(), |piece| {
+                let next = rest.split_off_mut(..piece.len());
+                next.expect("it has the size of the value")
+                    .copy_from_slice(piece);
+            })?;
+            Ok(bytes)
         };
         Ok(Some((self.on_disk(read).await?, version)))
     }
