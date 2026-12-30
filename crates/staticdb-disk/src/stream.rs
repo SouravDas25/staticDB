@@ -20,8 +20,8 @@ use staticdb_types::Error;
 /// Work for a disk thread.
 pub type DiskJob = Box<dyn FnOnce(&Shared, &mut PageFile) + Send>;
 
-/// Does this on a disk thread. The result goes to nobody if the caller stops waiting. If the store is
-/// closed, nobody answers.
+/// Does this on a disk thread. If something is damaged, the error says in which store. The result goes
+/// to nobody if the caller stops waiting. If the store is closed, nobody answers.
 pub fn start_job<T: Send + 'static>(
     jobs: &mpsc::WeakUnboundedSender<DiskJob>,
     work: impl FnOnce(&Shared, &mut PageFile) -> Result<T, Error> + Send + 'static,
@@ -31,7 +31,8 @@ pub fn start_job<T: Send + 'static>(
         // If there are no threads any more, the job is dropped, and so is `reply`.
         let _ = jobs.send(Box::new(move |shared, file| {
             if !reply.is_closed() {
-                let _ = reply.send(work(shared, file));
+                let result = work(shared, file);
+                let _ = reply.send(result.map_err(|error| error.in_store(shared.store_no())));
             }
         }));
     }

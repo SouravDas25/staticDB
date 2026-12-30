@@ -7,7 +7,6 @@ use std::vec;
 use crate::address::{OwnedPart, Part, partition_key, prefix, read_back, split};
 use crate::collection::Collection;
 use crate::collections::Holds;
-use crate::problems::in_store;
 use staticdb_disk::{ListedValue, Listing};
 use staticdb_types::{Error, Key};
 
@@ -92,7 +91,7 @@ impl List {
             let part = store.list(&self.listing, self.after.clone()).await;
             // If it was deleted meanwhile, some of its objects can be gone already.
             self.collection.entry().check_exists()?;
-            let part = part.map_err(|error| in_store(error, store_no))?;
+            let part = part?;
             if part.next.is_none() {
                 self.stores.next();
             }

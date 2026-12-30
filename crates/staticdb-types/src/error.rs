@@ -49,7 +49,9 @@ pub enum Error {
     Locked,
     /// A file does not contain what was written to it.
     Damaged {
-        /// The file, relative to the store's folder.
+        /// The store and its file, such as `store 2/pages.dat`. As long as nobody knows which store it
+        /// is, this has the path of the folder instead. If a key makes no sense, it is the name of the
+        /// collection.
         file: String,
         /// Where in the file the problem starts.
         position: u64,
@@ -70,6 +72,23 @@ impl Error {
             position,
             problem,
         }
+    }
+
+    /// If something is damaged, this adds in which folder or store.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn inside(mut self, place: &str) -> Self {
+        if let Self::Damaged { file, .. } = &mut self {
+            *file = format!("{place}/{file}");
+        }
+        self
+    }
+
+    /// The same for the store with this number.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn in_store(self, store_no: u32) -> Self {
+        self.inside(&format!("store {store_no}"))
     }
 }
 
