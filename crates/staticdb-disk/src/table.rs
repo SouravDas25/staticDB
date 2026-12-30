@@ -213,16 +213,17 @@ impl Table {
 
     /// The head for something else than a lookup, so it may have no filter. It is not kept in
     /// memory, because tables that are read from front to back are often removed right after. But
-    /// while someone still has it, all others get the same one.
+    /// while someone still has it, all others get the same one. The filter is not even read, so
+    /// merging can replace a table in which only that is damaged.
     pub fn head(self: &Arc<Self>, file: &mut PageFile) -> Result<Arc<Head>, Error> {
         let in_use = self.head_in_use.lock();
         let mut in_use = in_use.unwrap_or_else(PoisonError::into_inner);
         let head = match in_use.upgrade().or_else(|| heads::loaded(self)) {
             Some(head) => head,
-            None => Arc::new(Head {
-                filter: Filter::default(),
-                ..Head::read(self, file).inspect_err(|error| self.mark_damaged(error))?
-            }),
+            None => {
+                let head = Head::read(self, false, file);
+                Arc::new(head.inspect_err(|error| self.mark_damaged(error))?)
+            }
         };
         *in_use = Arc::downgrade(&head);
         Ok(head)
@@ -286,7 +287,8 @@ impl Head {
         out
     }
 
-    fn read(table: &Table, file: &mut PageFile) -> Result<Self, Error> {
+    /// Without `with_filter`, it is as if the table had none.
+    fn read(table: &Table, with_filter: bool, file: &mut PageFile) -> Result<Self, Error> {
         #[cfg(test)]
         table.head_reads.fetch_add(1, Ordering::Relaxed);
         let last = table.blocks() - 1;
@@ -310,6 +312,7 @@ impl Head {
             return Err(table.damaged(last, "the parts of a table have the wrong size"));
         }
 
+        let size = if with_filter { size } else { index };
         let mut bytes = Vec::with_capacity(size);
         file.read_into(&table.place, start_of(object_blocks), size, &mut bytes)?;
         let (index, filter) = bytes.split_at(index);

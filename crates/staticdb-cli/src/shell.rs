@@ -86,6 +86,18 @@ fn about_file(path: &str, is_new: bool, error: &io::Error) -> String {
     }
 }
 
+/// Why something cannot be changed together with what waits for `commit`.
+fn about_waiting(one: &Place, error: &Error) -> String {
+    match error {
+        // Everything else that can be wrong with a key was looked at before.
+        Error::Invalid(_) => format!(
+            "The one with {} was changed since begin already. Write commit first.",
+            one.describe()
+        ),
+        error => error.to_string(),
+    }
+}
+
 impl Shell<'_> {
     /// Unlike `println!`, this does not panic if nobody listens any more.
     pub fn say(&mut self, answer: impl Display) -> Result<()> {
@@ -283,14 +295,7 @@ impl Shell<'_> {
             self.database.commit(changes).await?;
             return self.say(done);
         };
-        change(changes).map_err(|error| match error {
-            // Everything else that can be wrong with a key was looked at before.
-            Error::Invalid(_) => format!(
-                "The one with {} was changed since begin already. Write commit first.",
-                one.describe()
-            ),
-            error => error.to_string(),
-        })?;
+        change(changes).map_err(|error| about_waiting(one, &error))?;
         *partition_key = Some(one.keys[0].1.clone());
         self.say("noted, not saved yet")
     }
@@ -323,6 +328,11 @@ impl Shell<'_> {
         }
         let mut upload = None;
         if let Some(path) = from {
+            // Otherwise, the file would be copied for nothing.
+            if let Some((changes, _)) = &self.waiting {
+                let result = changes.can_change(collection, address);
+                result.map_err(|error| about_waiting(&one, &error))?;
+            }
             let file = File::open(&path).await;
             let file = file.map_err(|error| about_file(&path, false, &error))?;
             let size = file.metadata().await?.len();

@@ -5,7 +5,7 @@ const BITS_PER_KEY: usize = 10;
 const PROBES: usize = 7;
 
 /// No bytes at all means that there is no filter, so any key may be there.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Filter(pub Box<[u8]>);
 
 impl Filter {

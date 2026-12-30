@@ -2,8 +2,9 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from typing import Any
 
 import pytest
@@ -143,3 +144,22 @@ def test_lists_while_others_save(db: Database, orders: Collection[Order]) -> Non
             has_ended.set()
 
     in_threads(save, read)
+
+
+def test_threads_that_share_a_list(db: Database, orders: Collection[Order]) -> None:
+    """Together they get everything exactly once, and each of them comes to the end."""
+    put_all(db, orders, "user1", range(MANY))
+    photos = db.files("photos", partition_key="user", id=("number", int))
+    with db.transaction() as t:
+        for number in range(MANY):
+            t.put(photos, b"", user="user1", number=number)
+    for listed, alone in ((orders.list(user="user1"), orders.list()), (photos.list(), photos.list())):
+        start = Barrier(4)
+        found: list[list[Any]] = []
+
+        def take() -> None:
+            start.wait()
+            found.append([*listed])
+
+        in_threads(take, take, take, take)
+        assert sorted(chain(*found), key=repr) == sorted(alone, key=repr)

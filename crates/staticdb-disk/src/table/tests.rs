@@ -336,6 +336,67 @@ fn every_damaged_block_is_noticed() {
     }
 }
 
+/// A filter only rules keys out, so nothing is lost if a block with nothing else is damaged.
+#[test]
+fn a_damaged_filter_loses_nothing() {
+    let mut random = Random(10);
+    let disk = FakeDisk::new(10);
+    let pages = new_pages(&disk);
+    let objects = random_objects(&mut random, 10_000, |_| (5, 200));
+    let table = build(&pages, &objects).unwrap();
+    let (hasher, mut file) = (hasher(), disk_file(&disk));
+    let head = Head::read(&table, true, &mut file).unwrap();
+    let mut index = Vec::new();
+    head.index.write(&mut index);
+    // One block with only the index, one with both, and some with only the filter. Then the footer.
+    let blocks = head.object_blocks..table.blocks();
+    let only_filter = blocks.start + 2..blocks.end - 1;
+    assert_eq!(index.len().div_ceil(BLOCK), 2);
+    assert!(only_filter.len() > 1);
+
+    let good = disk.read(PAGES);
+    for block in blocks {
+        let position = testing::position(&table.place, start_of(block));
+        let mut bad = good.clone();
+        bad[usize::try_from(position).unwrap() + random.below(testing::BLOCK)] ^= 1;
+        disk.overwrite(PAGES, &bad);
+        *table.head.write().unwrap() = None;
+        let is_harmless = only_filter.contains(&block);
+        // Merging comes first, because it would take the head that a lookup keeps in memory.
+        let cursor = Cursor::open(&table, &Bound::START, &hasher, &mut file);
+        assert_eq!(cursor.is_ok(), is_harmless, "block {block}");
+        let heads = Heads::new(NO_LIMIT);
+        for ((_, key), expected) in objects.iter().step_by(50) {
+            for (key, expected) in [(key, Some(expected)), (&joined(&[key, b"x"]), None)] {
+                match table.get(&hasher.with_hashes(key), &heads, &mut file) {
+                    Ok(found) => assert!(is_harmless && found.as_ref() == expected),
+                    Err(Error::Damaged { position: at, .. }) => {
+                        assert!(!is_harmless && at == position, "block {block}");
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+        assert_eq!(heads.memory() > 0, is_harmless);
+    }
+}
+
+/// This can go away, so nobody goes on without the filter.
+#[test]
+fn a_filter_that_cannot_be_read_is_an_error() {
+    let mut random = Random(11);
+    let disk = FakeDisk::new(11);
+    let objects = random_objects(&mut random, 100, |_| (5, 20));
+    let table = build(&new_pages(&disk), &objects).unwrap();
+    let (heads, mut file) = (Heads::new(NO_LIMIT), disk_file(&disk));
+    // The footer can still be read.
+    disk.fail_reads_after(Some(1));
+    assert!(matches!(heads.get(&table, &mut file), Err(Error::Io(_))));
+    assert_eq!(table.head_reads.load(Ordering::Relaxed), 1);
+    disk.fail_reads_after(None);
+    assert!(!heads.get(&table, &mut file).unwrap().filter.0.is_empty());
+}
+
 /// Bytes with a good checksum can still be nonsense from another version. They must
 /// give an error or another answer, and never a panic.
 #[test]
@@ -515,7 +576,7 @@ fn the_head_used_least_goes_first() {
     let objects = random_objects(&mut random, 500, |_| (5, 20));
     let tables: Vec<_> = (0..4).map(|_| build(&pages, &objects).unwrap()).collect();
     let mut file = disk_file(&disk);
-    let one = Head::read(&tables[0], &mut file).unwrap().memory();
+    let one = Head::read(&tables[0], true, &mut file).unwrap().memory();
     let heads = Heads::new(3 * one);
     for table in [0, 1, 2, 0, 3] {
         heads.get(&tables[table], &mut file).unwrap();

@@ -102,7 +102,8 @@ def assert_ended(t: Transaction, orders: Collection[Order], photos: Files) -> No
         lambda: t.update(orders, user="user9", order_id=1, set={"price": 2}),
         lambda: t.delete(orders, user="user9", order_id=1),
         lambda: t.insert(photos, b"photo", user="user9", name="a"),
-        lambda: t.put(photos, io.BytesIO(LARGE), user="user9", name="a"),
+        lambda: t.insert(photos, Untouched(LARGE), user="user9", name="a"),
+        lambda: t.put(photos, Untouched(LARGE), user="user9", name="a"),
         lambda: t.delete(photos, user="user9", name="a"),
     ]
     for call in calls:
@@ -158,6 +159,7 @@ def test_a_thread_that_is_too_late_gets_an_error(db: Database, photos: Files) ->
     thread.join()
     assert problems == ["the transaction has ended, so nothing can be changed in it"]
     assert [*photos.list()] == [{"user": "user1", "name": "here", "size": 5}]
+    assert db.stores()[0].large_values == 0
 
 
 def test_an_object_can_be_changed_only_once(db: Database, orders: Collection[Order], photos: Files) -> None:
@@ -177,14 +179,14 @@ def test_an_object_can_be_changed_only_once(db: Database, orders: Collection[Ord
             lambda: t.delete(orders, user="user1", order_id=1),
             lambda: t.put(photos, b"new", user="user1", name="a"),
             lambda: t.insert(photos, b"new", user="user1", name="a"),
-            lambda: t.put(photos, io.BytesIO(LARGE), user="user1", name="a"),
+            lambda: t.put(photos, Untouched(LARGE), user="user1", name="a"),
+            lambda: t.insert(photos, Untouched(LARGE), user="user1", name="a"),
             lambda: t.delete(photos, user="user1", name="a"),
         ]
         for second in seconds:
             with pytest.raises(staticdb.InvalidError, match="only once"):
                 second()
     assert [*orders.list()] == [Order("user1", 1, 2)] and [*photos.list()] == []
-    assert db.stores()[0].large_values == 0
 
 
 def test_all_changes_need_the_same_partition_key(
@@ -196,6 +198,8 @@ def test_all_changes_need_the_same_partition_key(
             lambda: t.put(orders, Order("user2", 1, 1)),
             lambda: t.insert(users, User("user2", 1)),
             lambda: t.put(photos, b"photo", user="user2", name="a"),
+            lambda: t.put(photos, Untouched(LARGE), user="user2", name="a"),
+            lambda: t.insert(photos, Untouched(LARGE), user="user2", name="a"),
             lambda: t.delete(orders, user="user2", order_id=1),
         ]
         for other in others:
