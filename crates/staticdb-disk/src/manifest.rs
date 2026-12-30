@@ -3,7 +3,7 @@
 //! Each group is one complete change of the list. When the file gets long, a new one
 //! with only the current list replaces it. The list itself is not kept in memory.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
 
@@ -65,59 +65,6 @@ impl Contents {
         }
     }
 
-    fn apply(&mut self, change: Change) -> Result<(), Problem> {
-        match change {
-            Change::AddTable(table) => {
-                let has_same_place = |old: &TableInfo| {
-                    table.level > 0 && old.level == table.level && old.start == table.start
-                };
-                let mut tables = self.tables.iter();
-                if tables.any(|old| old.owner() == table.owner() || has_same_place(old)) {
-                    return Err("a table is listed twice");
-                }
-                self.tables.push(table);
-            }
-            Change::RemoveTable(owner) => {
-                let at = self.position(owner)?;
-                self.tables.remove(at);
-            }
-            Change::ReplaceTable(owner, table) => {
-                let at = self.position(owner)?;
-                let before = &self.tables[at];
-                if (before.level, &before.start) != (table.level, &table.start) {
-                    return Err("a table took the place of one that was somewhere else");
-                }
-                if table.owner() != owner && self.position(table.owner()).is_ok() {
-                    return Err("a table is listed twice");
-                }
-                self.tables[at] = table;
-            }
-            Change::TableStart(owner, start) => {
-                let at = self.position(owner)?;
-                if start <= self.tables[at].start {
-                    return Err("the start of a table moved back");
-                }
-                self.tables[at].start = start;
-            }
-            Change::WalStart(start) => self.wal_start = start,
-            Change::Saved(last_commit) => self.last_commit = last_commit,
-            Change::LargeValue(key, Some(info)) => {
-                self.large.insert(key, info);
-            }
-            Change::LargeValue(key, None) => {
-                self.large.remove(&key);
-            }
-        }
-        Ok(())
-    }
-
-    fn position(&self, owner: OwnerId) -> Result<usize, Problem> {
-        let mut tables = self.tables.iter();
-        tables
-            .position(|table| table.owner() == owner)
-            .ok_or("a changed table was never added")
-    }
-
     /// The changes that turn an empty list into this one, ready to be written.
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -130,6 +77,90 @@ impl Contents {
             write_change(&mut out, &Change::LargeValue(*key, Some(info.clone())));
         }
         out
+    }
+}
+
+/// What the changes up to some point say. Each one takes about the same time, however many tables
+/// there are.
+struct Replay {
+    /// The tables are missing until the end.
+    contents: Contents,
+    /// Each one comes with a number that says where it is in the order.
+    tables: HashMap<OwnerId, (u64, TableInfo)>,
+    /// Where the tables of the levels start.
+    starts: BTreeSet<(u8, Bound)>,
+    /// How many tables were ever added.
+    added: u64,
+}
+
+impl Replay {
+    fn new() -> Self {
+        Self {
+            contents: Contents::new(),
+            tables: HashMap::new(),
+            starts: BTreeSet::new(),
+            added: 0,
+        }
+    }
+
+    fn apply(&mut self, change: Change) -> Result<(), Problem> {
+        match change {
+            Change::AddTable(table) => {
+                self.added += 1;
+                self.put(self.added, table)?;
+            }
+            Change::RemoveTable(owner) => {
+                self.take(owner)?;
+            }
+            Change::ReplaceTable(owner, table) => {
+                let (order, before) = self.take(owner)?;
+                if (before.level, &before.start) != (table.level, &table.start) {
+                    return Err("a table took the place of one that was somewhere else");
+                }
+                self.put(order, table)?;
+            }
+            Change::TableStart(owner, start) => {
+                let (order, before) = self.take(owner)?;
+                if start <= before.start {
+                    return Err("the start of a table moved back");
+                }
+                self.put(order, TableInfo { start, ..before })?;
+            }
+            Change::WalStart(start) => self.contents.wal_start = start,
+            Change::Saved(last_commit) => self.contents.last_commit = last_commit,
+            Change::LargeValue(key, Some(info)) => {
+                self.contents.large.insert(key, info);
+            }
+            Change::LargeValue(key, None) => {
+                self.contents.large.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// In a level, no two tables start at the same point.
+    fn put(&mut self, order: u64, table: TableInfo) -> Result<(), Problem> {
+        let is_free = table.level == 0 || self.starts.insert((table.level, table.start.clone()));
+        if is_free && self.tables.insert(table.owner(), (order, table)).is_none() {
+            return Ok(());
+        }
+        Err("a table is listed twice")
+    }
+
+    fn take(&mut self, owner: OwnerId) -> Result<(u64, TableInfo), Problem> {
+        let table = self.tables.remove(&owner);
+        let (order, table) = table.ok_or("a changed table was never added")?;
+        self.starts.remove(&(table.level, table.start.clone()));
+        Ok((order, table))
+    }
+
+    fn finish(self) -> Contents {
+        let mut tables: Vec<_> = self.tables.into_values().collect();
+        tables.sort_unstable_by_key(|&(order, _)| order);
+        Contents {
+            tables: tables.into_iter().map(|(_, table)| table).collect(),
+            ..self.contents
+        }
     }
 }
 
@@ -213,12 +244,12 @@ impl Manifest {
 }
 
 fn read(disk: &dyn Disk, store_no: u32) -> Result<(Log, Contents), Error> {
-    let mut contents = Contents::new();
+    let mut replay = Replay::new();
     let mut is_empty = true;
     let (log, _) = Log::open(disk, &id(store_no), 1, true, |group| {
         let mut input = Input(group.entries);
         while !input.0.is_empty() {
-            contents.apply(read_change(&mut input)?)?;
+            replay.apply(read_change(&mut input)?)?;
         }
         is_empty = false;
         Ok(())
@@ -227,7 +258,7 @@ fn read(disk: &dyn Disk, store_no: u32) -> Result<(Log, Contents), Error> {
     if is_empty {
         return Err(Error::damaged(MANIFEST, 0, "the first change is damaged"));
     }
-    Ok((log, contents))
+    Ok((log, replay.finish()))
 }
 
 fn id(store_no: u32) -> LogId {
@@ -415,7 +446,8 @@ mod tests {
         if let Some(table) = contents.tables.first() {
             let mut start = bound(random);
             start.hash.0 = start.hash.0.saturating_add(table.start.hash.0);
-            let is_there = after(contents, &changes).position(table.owner()).is_ok();
+            let tables = after(contents, &changes).tables;
+            let is_there = tables.iter().any(|other| other.owner() == table.owner());
             if start > table.start && is_there {
                 changes.push(Change::TableStart(table.owner(), start));
             }
@@ -424,11 +456,24 @@ mod tests {
     }
 
     fn after(contents: &Contents, changes: &[Change]) -> Contents {
-        let mut contents = contents.clone();
+        let mut replay = replay(contents);
         for change in changes {
-            contents.apply(change.clone()).unwrap();
+            replay.apply(change.clone()).unwrap();
         }
-        contents
+        replay.finish()
+    }
+
+    /// Goes on from here.
+    fn replay(contents: &Contents) -> Replay {
+        let mut replay = Replay::new();
+        for table in &contents.tables {
+            replay.apply(Change::AddTable(table.clone())).unwrap();
+        }
+        replay.contents = Contents {
+            tables: Vec::new(),
+            ..contents.clone()
+        };
+        replay
     }
 
     #[test]
@@ -640,6 +685,85 @@ mod tests {
         assert!(matches!(open(&disk), Err(Error::Damaged { .. })));
     }
 
+    /// New tables are listed from oldest to newest, whatever happens to some of them.
+    #[test]
+    fn tables_stay_in_order() {
+        let mut random = Random(2);
+        let mut new = || TableInfo {
+            level: 0,
+            ..table(&mut random)
+        };
+        let mut tables: Vec<_> = (0..20).map(|_| new()).collect();
+        let mut changes: Vec<_> = tables.iter().cloned().map(Change::AddTable).collect();
+        let end = Bound {
+            hash: KeyHash(u64::MAX),
+            key: None,
+        };
+        let other = TableInfo {
+            start: tables[5].start.clone(),
+            ..new()
+        };
+        changes.extend([
+            Change::TableStart(tables[7].owner(), end.clone()),
+            Change::ReplaceTable(tables[5].owner(), other.clone()),
+            Change::RemoveTable(tables[3].owner()),
+        ]);
+        tables[7].start = end;
+        tables[5] = other;
+        tables.remove(3);
+        assert_eq!(after(&Contents::new(), &changes).tables, tables);
+    }
+
+    /// In a level, a start is free again once its table is gone or starts later. Two tables with
+    /// the same start or owner number are damage, even if one of them is removed later.
+    #[test]
+    fn no_table_is_listed_twice() {
+        let mut random = Random(1);
+        let [first, second] = [(); 2].map(|()| TableInfo {
+            level: 1,
+            ..table(&mut random)
+        });
+        let same_start = TableInfo {
+            start: first.start.clone(),
+            ..second.clone()
+        };
+        let same_owner = TableInfo {
+            place: first.place.clone(),
+            ..second.clone()
+        };
+        let later = Bound {
+            hash: KeyHash(first.start.hash.0 + 1),
+            key: None,
+        };
+        let at_later = TableInfo {
+            start: later.clone(),
+            ..second.clone()
+        };
+        let add = Change::AddTable;
+        let remove = |table: &TableInfo| Change::RemoveTable(table.owner());
+        let move_first = Change::TableStart(first.owner(), later);
+        for (changes, is_good) in [
+            (vec![remove(&first), add(same_start.clone())], true),
+            (vec![move_first.clone(), add(same_start.clone())], true),
+            (vec![add(same_start), remove(&second)], false),
+            (vec![add(same_owner), remove(&first)], false),
+            (
+                vec![move_first.clone(), add(at_later.clone()), remove(&second)],
+                false,
+            ),
+            (vec![add(at_later), move_first, remove(&second)], false),
+        ] {
+            let disk = FakeDisk::new(1);
+            Manifest::create(&disk, 1).unwrap();
+            let (mut manifest, _) = open(&disk).unwrap();
+            let changes = [&[add(first.clone())], &changes[..]].concat();
+            manifest.change(&changes).unwrap();
+            let result = open(&disk).map(drop);
+            assert_eq!(result.is_ok(), is_good, "{changes:?}: {result:?}");
+            assert!(is_good || matches!(result, Err(Error::Damaged { .. })));
+        }
+    }
+
     /// Changes with a good checksum can still be nonsense from another version.
     #[test]
     fn nonsense_is_an_error() {
@@ -648,8 +772,7 @@ mod tests {
             level: 1,
             ..table(&mut random)
         };
-        let mut contents = Contents::new();
-        contents.apply(Change::AddTable(good.clone())).unwrap();
+        let contents = after(&Contents::new(), &[Change::AddTable(good.clone())]);
         let other = place_info(OwnerId(1), 32, &[(1, 1)]);
         let same_place = TableInfo {
             place: other.clone(),
@@ -659,13 +782,17 @@ mod tests {
             level: 0,
             ..same_place.clone()
         };
-        let mut two = contents.clone();
+        let mut two = replay(&contents);
         two.apply(Change::AddTable(new)).unwrap();
         let twice = Change::ReplaceTable(good.owner(), same_place.clone());
         assert!(two.apply(twice.clone()).is_err());
-        assert!(contents.clone().apply(twice).is_ok());
+        assert!(replay(&contents).apply(twice).is_ok());
         for bad in [
             Change::AddTable(good.clone()),
+            Change::AddTable(TableInfo {
+                level: 2,
+                ..good.clone()
+            }),
             Change::AddTable(same_place),
             Change::RemoveTable(OwnerId(1)),
             Change::TableStart(OwnerId(1), good.start.clone()),
@@ -689,7 +816,7 @@ mod tests {
                 },
             ),
         ] {
-            assert!(contents.clone().apply(bad).is_err());
+            assert!(replay(&contents).apply(bad).is_err());
         }
 
         let bytes = contents.encode();
