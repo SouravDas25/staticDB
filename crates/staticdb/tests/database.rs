@@ -502,7 +502,7 @@ impl AsyncRead for Untouched {
         _: &mut Context<'_>,
         _: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        panic!("the file is there already")
+        panic!("it was read")
     }
 }
 
@@ -551,6 +551,36 @@ async fn a_file_is_only_added_once() {
         assert!(!files.delete(name).await.unwrap());
         files.insert(name, &b"new"[..], Some(3)).await.unwrap();
         assert_eq!(files.get(name).await.unwrap().unwrap()[..], *b"new");
+    }
+    database.close().await;
+}
+
+/// If a file cannot be in a transaction, nothing is read from it. All the others can still be saved.
+#[tokio::test]
+async fn a_file_that_does_not_fit_in_a_transaction_is_not_read() {
+    let database = Database::open(folder("not read")).await.unwrap();
+    let photos = database.files("photos", ("user", "name")).await.unwrap();
+    photos
+        .put(("user1", "old"), &b"old"[..], None)
+        .await
+        .unwrap();
+    let mut transaction = database.transaction();
+    transaction.delete_file(&photos, ("user1", "old")).unwrap();
+    let new = transaction.insert_file(&photos, ("user1", "new"), &b"new"[..], None);
+    new.await.unwrap();
+    // Another partition key, and two that are changed already.
+    for address in [("user2", "new"), ("user1", "new"), ("user1", "old")] {
+        let insert = transaction.insert_file(&photos, address, Untouched, None);
+        assert!(is_invalid(&insert.await));
+        let put = transaction.put_file(&photos, address, Untouched, None);
+        assert!(is_invalid(&put.await));
+    }
+    let last = transaction.put_file(&photos, ("user1", "last"), &b"last"[..], None);
+    last.await.unwrap();
+    transaction.commit().await.unwrap();
+    for (name, is_there) in [("old", false), ("new", true), ("last", true)] {
+        let found = photos.get(("user1", name)).await.unwrap();
+        assert_eq!(found.as_deref(), is_there.then_some(name.as_bytes()));
     }
     database.close().await;
 }
