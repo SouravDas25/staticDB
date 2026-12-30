@@ -374,6 +374,7 @@ The limits when a database is made also decide which share of the data each fold
 ## Config file
 
 One file says where the database is and how it is opened. Its name ends with `.toml`, and it is opened instead of the folders:
+`staticdb shop.toml` on the command line, `staticdb.open("shop.toml")` in Python and `Database::open("shop.toml")` in Rust.
 
 ```toml
 # shop.toml
@@ -394,6 +395,7 @@ without_missing = false    # Whether it opens although a folder is missing
   is an error, so nobody has to guess what it means.
 - **Paths** are written with `/`, also in Windows. One like `data` begins at the folder of the config file, wherever the program
   is started.
+- **It is opened alone.** All folders and settings are in it, so giving others in addition is an error.
 - **Mistakes** are errors that name the line, also a setting that does not exist.
 - **Limits** can be changed later, and count from the next time the database is opened. Folders cannot be added, and always have
   to be all there. If one is lost, take it out of the file and set `without_missing = true` to read the rest.

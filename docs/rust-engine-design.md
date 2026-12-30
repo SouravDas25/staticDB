@@ -1090,8 +1090,8 @@ whole.
 
 ## Several SSDs
 
-The database is opened with a list of folders, one per SSD, each with a size limit. Two
-folders on the same SSD work but gain nothing. What is below a folder does not matter: it can be a RAID
+The database is opened with a list of folders, one per SSD, each with a size limit, or with a
+[config file](./api.md#config-file) that has all of this. Two folders on the same SSD work but gain nothing. What is below a folder does not matter: it can be a RAID
 that looks like one large SSD.
 
 ```
@@ -1958,6 +1958,7 @@ Roughly from the top layer down:
 | | `place` | Which objects a sentence is about |
 | | `values`, `table` | Values as MessagePack, JSON and text, and tables of them |
 | `staticdb-store` | `database`, `collection`, `changes` | The same for bytes |
+| | `options`, `config` | How a database is opened: folders and settings, and the config file with them |
 | | `address` | Where an object is, and the key that the disk gets for it |
 | | `listing` | Lists over all disks |
 | | `collections` | What kinds of collections there are, and those that can be used, by their names |
@@ -2420,6 +2421,9 @@ These need nothing above them:
   read again by the programs, and every other byte is the same. By hand, it was used in a real terminal, in PowerShell and with
   200,000 objects. Of twenty-eight rules that were broken, the tests noticed twenty-seven at once, and the last one after a
   test for it was added.
+- **Config file.** Every setting, the normal ones when nothing is given, and the example in the API page. Mistakes of all
+  kinds are errors with the right line, and nothing is made then. It is opened from Rust, Python and the command line, with a
+  missing folder too.
 - **Commits.** Two partition keys, also ones in the same partition, two databases, and collections that are
   kept after closing. Closing while uploads stand still and tasks commit and read.
 
