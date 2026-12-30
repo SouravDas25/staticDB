@@ -50,7 +50,8 @@ pub const fn no_answer(_: oneshot::error::RecvError) -> Error {
 /// keeps memory that other streams may wait for.
 ///
 /// Reading fails if the disk no longer has what was written to it, or if the store is closed
-/// meanwhile. Everything before that was right.
+/// meanwhile. Everything before that was right. [`Error::from`] makes the right [`Error`] out of the
+/// [`io::Error`], and so does `?`.
 #[derive(Debug)]
 pub struct ValueStream {
     size: u64,

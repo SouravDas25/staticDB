@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use std::mem;
 
 use rmpv::Value;
-use staticdb_store::{Changes, Collection, Database, Error, Fill, Holds, KeyField, KeyType};
+use staticdb_store::{Changes, Check, Collection, Database, Error, Fill, Holds, KeyField, KeyType};
 use tokio::fs::{self, File};
 use tokio::io::{self, BufReader, ErrorKind};
 
@@ -283,7 +283,6 @@ impl Shell<'_> {
             self.database.commit(changes).await?;
             return self.say(done);
         };
-        *partition_key = Some(one.keys[0].1.clone());
         change(changes).map_err(|error| match error {
             // Everything else that can be wrong with a key was looked at before.
             Error::Invalid(_) => format!(
@@ -292,6 +291,7 @@ impl Shell<'_> {
             ),
             error => error.to_string(),
         })?;
+        *partition_key = Some(one.keys[0].1.clone());
         self.say("noted, not saved yet")
     }
 
@@ -328,12 +328,9 @@ impl Shell<'_> {
             let size = file.metadata().await?.len();
             upload = Some(collection.upload(address, file, Some(size)).await?);
         }
-        let insert = |all: &mut Changes| {
-            all.check_new(collection, address)?;
-            match upload {
-                Some(upload) => all.set_uploaded(collection, address, upload),
-                None => all.set(collection, address, object),
-            }
+        let insert = |all: &mut Changes| match upload {
+            Some(upload) => all.set_uploaded_if(collection, address, upload, Check::IsNew),
+            None => all.set_if(collection, address, object, Check::IsNew),
         };
         self.save(&one, "saved", insert).await
     }
@@ -367,10 +364,8 @@ impl Shell<'_> {
             changed.push(format!("{} = {}", escape(name), cell(&value)));
         }
         let object = write_object(object)?;
-        let update = |all: &mut Changes| {
-            all.check(collection, address, version)?;
-            all.set(collection, address, object)
-        };
+        let check = Check::Is(version);
+        let update = |all: &mut Changes| all.set_if(collection, address, object, check);
         let done = format!("changed: {}", changed.join(", "));
         self.save(one, &done, update).await
     }

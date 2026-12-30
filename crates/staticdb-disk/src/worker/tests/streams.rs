@@ -367,8 +367,8 @@ async fn a_damaged_value_is_cut_off() {
         let error = stream.read_to_end(&mut found).await.unwrap_err();
         assert_eq!(found.len(), at / PART * PART);
         assert!(found[..] == bytes[..found.len()]);
-        let error = error.into_inner().unwrap().downcast::<Error>().unwrap();
-        assert!(matches!(*error, Error::Damaged { .. }), "{error}");
+        let error = Error::from(error);
+        assert!(matches!(error, Error::Damaged { .. }), "{error}");
         // It stays an error.
         assert!(stream.read_u8().await.is_err());
         let whole = store.get("key").await;

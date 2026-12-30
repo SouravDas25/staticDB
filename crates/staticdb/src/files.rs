@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use staticdb_store::{Address, Changes, Collection, Error, List, OwnedPart, Part, ValueStream};
+use staticdb_store::{
+    Address, Changes, Check, Collection, Error, List, OwnedPart, Part, ValueStream,
+};
 use tokio::io::AsyncRead;
 
 /// A collection of photos, videos and other files, which are plain bytes. Made or found with
@@ -179,10 +181,8 @@ impl Files {
             return Err(Error::Exists);
         }
         let upload = self.0.upload(address, file, size).await?;
-        if is_new {
-            changes.check_new(&self.0, address)?;
-        }
-        changes.set_uploaded(&self.0, address, upload)
+        let check = if is_new { Check::IsNew } else { Check::Nothing };
+        changes.set_uploaded_if(&self.0, address, upload, check)
     }
 }
 

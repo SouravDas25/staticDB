@@ -17,7 +17,7 @@ use staticdb_types::{Error, Key, Version};
 /// itself counts as one.
 ///
 /// Each object can be changed only once. The second change would be based on what is saved, and not on
-/// the first one, so one of them would get lost. A check comes before the change.
+/// the first one, so one of them would get lost. A check comes before the change, or together with it.
 #[derive(Debug, Clone, Default)]
 pub struct Changes {
     /// What all of them have in common. There is nothing yet as long as there are no changes.
@@ -25,6 +25,17 @@ pub struct Changes {
     /// The disk only sees bytes.
     changes: staticdb_disk::Changes,
     checks: Checks,
+}
+
+/// What has to be true of an object right before a change of it is saved.
+#[derive(Debug, Clone, Copy)]
+pub enum Check {
+    /// It can be anything, or not be there at all.
+    Nothing,
+    /// See [`Changes::check_new`].
+    IsNew,
+    /// See [`Changes::check`].
+    Is(Version),
 }
 
 /// What a database has to know about a commit. The disk does not need it.
@@ -54,9 +65,20 @@ impl Changes {
         address: impl Into<Address<'a>>,
         value: impl Into<Arc<[u8]>>,
     ) -> Result<(), Error> {
+        self.set_if(collection, address, value, Check::Nothing)
+    }
+
+    /// The same, together with a check of this object. If one of them is refused, so is the other.
+    pub fn set_if<'a>(
+        &mut self,
+        collection: &Collection,
+        address: impl Into<Address<'a>>,
+        value: impl Into<Arc<[u8]>>,
+        check: Check,
+    ) -> Result<(), Error> {
         let value = value.into();
-        self.change(collection, address.into(), |all, key| {
-            all.changes.set(key, value)
+        self.change(collection, address.into(), check, |changes, key| {
+            changes.set(key, value)
         })
     }
 
@@ -67,8 +89,19 @@ impl Changes {
         address: impl Into<Address<'a>>,
         value: Upload,
     ) -> Result<(), Error> {
-        self.change(collection, address.into(), |all, key| {
-            all.changes.set_uploaded(key, value)
+        self.set_uploaded_if(collection, address, value, Check::Nothing)
+    }
+
+    /// The same, together with a check of this object. If one of them is refused, so is the other.
+    pub fn set_uploaded_if<'a>(
+        &mut self,
+        collection: &Collection,
+        address: impl Into<Address<'a>>,
+        value: Upload,
+        check: Check,
+    ) -> Result<(), Error> {
+        self.change(collection, address.into(), check, |changes, key| {
+            changes.set_uploaded(key, value)
         })
     }
 
@@ -78,8 +111,9 @@ impl Changes {
         collection: &Collection,
         address: impl Into<Address<'a>>,
     ) -> Result<(), Error> {
-        self.change(collection, address.into(), |all, key| {
-            all.changes.delete(key)
+        let check = Check::Nothing;
+        self.change(collection, address.into(), check, |changes, key| {
+            changes.delete(key)
         })
     }
 
@@ -91,9 +125,8 @@ impl Changes {
         address: impl Into<Address<'a>>,
         version: Version,
     ) -> Result<(), Error> {
-        self.change(collection, address.into(), |all, key| {
-            all.checks.add(key, Some(version))
-        })
+        let check = Check::Is(version);
+        self.change(collection, address.into(), check, |_, _| Ok(()))
     }
 
     /// The commit is only saved if there is no object at this address. Otherwise it gives
@@ -103,9 +136,7 @@ impl Changes {
         collection: &Collection,
         address: impl Into<Address<'a>>,
     ) -> Result<(), Error> {
-        self.change(collection, address.into(), |all, key| {
-            all.checks.add(key, None)
-        })
+        self.change(collection, address.into(), Check::IsNew, |_, _| Ok(()))
     }
 
     /// How many objects are changed.
@@ -124,7 +155,8 @@ impl Changes {
         &mut self,
         collection: &Collection,
         address: Address<'_>,
-        change: impl FnOnce(&mut Self, &Key) -> Result<(), Error>,
+        check: Check,
+        change: impl FnOnce(&mut staticdb_disk::Changes, &Key) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let entry = collection.entry();
         let key = address.key_in(entry)?;
@@ -140,7 +172,21 @@ impl Changes {
             let problem = "all changes of one commit need the same partition key";
             return Err(Error::Invalid(problem));
         }
-        change(self, &key)?;
+        let check = match check {
+            Check::Nothing => None,
+            Check::IsNew => Some(None),
+            Check::Is(version) => Some(Some(version)),
+        };
+        if let Some(version) = check {
+            self.checks.add(&key, version)?;
+        }
+        if let Err(error) = change(&mut self.changes, &key) {
+            // Otherwise the commit could fail because of an object that it does not change.
+            if check.is_some() {
+                self.checks.remove_last();
+            }
+            return Err(error);
+        }
         let common = self.common.get_or_insert_with(|| Common {
             database: Weak::clone(collection.database()),
             partition_key: partition_key.into(),

@@ -1,13 +1,13 @@
 //! Measures the database on a real disk. It takes about a minute and 4 GB.
 //!
 //! ```text
-//! cargo run --release --example speed -- [cache=<MiB>] <new folder> [<another one> ...]
+//! cargo run --release --example speed -- [cache="500 MB"] <new folder> [<another one> ...]
 //! ```
 //!
 //! The folders decide which disks are measured. They must not exist yet, and are deleted
 //! at the end. The operating system keeps recently used data in memory, so most of the
 //! reads here do not reach the disk itself. `cache` is how much memory each folder can take for
-//! saved objects.
+//! saved objects, in MB or GB.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -59,6 +59,17 @@ fn key(number: u64) -> String {
     format!("key{number:017}")
 }
 
+/// How many bytes a size like "500 MB" or "2 GB" has. Without a unit, nobody could tell.
+fn bytes(size: &str) -> Option<usize> {
+    let (number, unit) = size.split_at(size.find(|c: char| !c.is_ascii_digit())?);
+    let unit = match unit.trim_start() {
+        "MB" => 1 << 20,
+        "GB" => 1 << 30,
+        _ => return None,
+    };
+    number.parse::<usize>().ok()?.checked_mul(unit)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut folders: Vec<_> = std::env::args().skip(1).collect();
@@ -67,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .first()
         .and_then(|first| first.strip_prefix("cache="))
     {
-        options.cache_memory = size.parse::<usize>()? << 20;
+        options.cache_memory = bytes(size).ok_or("cache is a size like \"500 MB\"")?;
         folders.remove(0);
     }
     if folders.is_empty() {

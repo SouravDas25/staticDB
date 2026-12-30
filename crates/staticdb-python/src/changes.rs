@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
-use staticdb_store::Error;
+use staticdb_store::{Check, Error};
 
 use crate::address::{Address, for_store};
 use crate::collection::{Collection, Input};
@@ -59,15 +59,10 @@ impl Changes {
         is_new: bool,
     ) -> PyResult<()> {
         let (collection, address) = (&collection.0, for_store(&address));
-        // The check comes first, here and in `replace`. So nothing is ever replaced without it.
-        let check = |changes: &mut staticdb_store::Changes| match is_new {
-            true => changes.check_new(collection, address),
-            false => Ok(()),
-        };
+        let check = if is_new { Check::IsNew } else { Check::Nothing };
         if let Ok(bytes) = value.cast::<PyBytes>() {
             return self.change(py, |changes| {
-                check(changes)?;
-                changes.set(collection, address, bytes.as_bytes())
+                changes.set_if(collection, address, bytes.as_bytes(), check)
             });
         }
         let upload = wait(py, async {
@@ -79,8 +74,7 @@ impl Changes {
                 .await
         })?;
         self.change(py, |changes| {
-            check(changes)?;
-            changes.set_uploaded(collection, address, upload)
+            changes.set_uploaded_if(collection, address, upload, check)
         })
     }
 
@@ -94,8 +88,7 @@ impl Changes {
     ) -> PyResult<()> {
         let (collection, address) = (&collection.0, for_store(&address));
         self.change(py, |changes| {
-            changes.check(collection, address, version.0)?;
-            changes.set(collection, address, &*bytes)
+            changes.set_if(collection, address, &*bytes, Check::Is(version.0))
         })
     }
 

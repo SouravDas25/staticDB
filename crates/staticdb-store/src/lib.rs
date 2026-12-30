@@ -28,7 +28,7 @@ mod problems;
 mod router;
 
 pub use address::{Address, OwnedPart, Part};
-pub use changes::Changes;
+pub use changes::{Changes, Check};
 pub use collection::Collection;
 pub use collections::{Holds, KeyField, KeyType, Kind};
 pub use config::Config;

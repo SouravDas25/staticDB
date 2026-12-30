@@ -4,6 +4,7 @@ use tokio::time::timeout;
 
 use super::deleting::{LIMIT, assert_deleted, go_on_until_held};
 use super::*;
+use crate::Check;
 use staticdb_files::fake::Work;
 use staticdb_types::Version;
 use staticdb_types::testing::Random;
@@ -346,8 +347,59 @@ async fn a_check_is_like_a_change() {
         }
     };
     assert!(matches!(too_many, Err(Error::TooLarge(_))));
+    // Then there is no change without its check either.
+    let two = many.set_if(&notes, ("user1", "two"), *b"note", Check::IsNew);
+    assert!(matches!(two, Err(Error::TooLarge(_))));
+    assert_eq!(many.len(), 1);
     database.commit(many).await.unwrap();
     assert_eq!(value(&notes, ("user1", "one")).await.unwrap(), b"note");
+    database.close().await;
+}
+
+/// A change and its check are added together or not at all. What was there before stays as it was, also
+/// a check of the same object.
+#[tokio::test]
+async fn a_refused_change_takes_its_check_with_it() {
+    let database = open(&new_disks(1), Options::default()).await.unwrap();
+    let [orders, notes, profiles] = collections(&database).await;
+    let one = ("user", "one");
+    database.commit(set(&orders, one, *b"old")).await.unwrap();
+    let old = version(&orders, one).await;
+    let mut changes = Changes::new();
+    changes.check(&orders, one, old).unwrap();
+    let bytes = vec![1; 200_000];
+    let (mut size, mut count) = (bytes.len(), 0);
+    while size > 0 {
+        let address = ("user", &*count.to_string());
+        match changes.set(&notes, address, &bytes[..size]) {
+            Ok(()) => count += 1,
+            Err(Error::TooLarge(_)) => size /= 2,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let upload = orders.upload(one, &b"new"[..], None).await.unwrap();
+    let new = Check::IsNew;
+    for result in [
+        changes.set_if(&orders, one, *b"new", new),
+        changes.set_uploaded_if(&orders, one, upload, new),
+        // Nothing else is in this collection, so it can be deleted.
+        changes.set_if(&profiles, "user", *b"new", new),
+    ] {
+        assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
+    }
+    // One that is changed already, and another partition key.
+    for address in [("user", "0"), ("other", "one")] {
+        let result = changes.set_if(&notes, address, *b"new", Check::Is(old));
+        assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+    }
+    assert_eq!(changes.len(), count);
+    assert!(database.delete_collection("profiles").await.unwrap());
+    let again = changes.clone();
+    database.commit(changes).await.unwrap();
+    assert_eq!(value(&orders, one).await.unwrap(), b"old");
+    // The check from before still counts.
+    database.commit(set(&orders, one, *b"new")).await.unwrap();
+    assert_changed(database.commit(again).await);
     database.close().await;
 }
 
