@@ -484,3 +484,93 @@ async fn compacting_ends_although_others_start_it_again() {
     Arc::into_inner(store).unwrap().close().await;
     result.expect("it ends").unwrap();
 }
+
+/// The store gets nearly full right after the merger has found nothing to do, while the saver waits for
+/// it. If the saver does not ask again, nobody wakes either of them. Then commits wait forever, and
+/// closing does too.
+#[tokio::test]
+async fn saving_goes_on_if_a_store_gets_nearly_full_at_a_bad_moment() {
+    const WANTED: u64 = 2 << 20;
+    const TIME: Duration = Duration::from_secs(10);
+    for is_closing in [false, true] {
+        let disk = FakeDisk::new(1);
+        let (mut store, _) = open(&disk, WITH_RESERVE);
+        let shared = Arc::clone(store.shared());
+        // This table is merged only if the store is nearly full.
+        store.commit(&[set("old", vec![1; 100])]).unwrap();
+        store.save_early().unwrap();
+        shared.save_full_table().unwrap();
+        // The saver waits for as much room as a table takes in memory. For so many small changes, that is
+        // more than what is kept free.
+        let mut deletes = Changes::new();
+        for number in 0..30_000 {
+            deletes.delete(format!("key{number}")).unwrap();
+        }
+        store.commit(&[deletes]).unwrap();
+        let full = shared.used() + WANTED / 2;
+        shared
+            .set_limit((full + LOGS + MERGING) * 1000 / 999)
+            .unwrap();
+
+        // There is enough room while the merger looks, and an upload is refused right after that. In the
+        // second case, this never stops, so only closing can end the waiting.
+        shared.space().want(WANTED);
+        let mut bad_moments = if is_closing { u32::MAX } else { 3 };
+        let mut files = [shared.open_file().unwrap()];
+        let merge = {
+            let shared = Arc::clone(&shared);
+            move || {
+                let is_bad = bad_moments > 0;
+                if is_bad {
+                    bad_moments -= 1;
+                    shared.space().give_up(WANTED);
+                }
+                let done = shared.merge_tables(&mut files, None).map_err(Arc::new)?;
+                if is_bad {
+                    assert_eq!(done, Done::Nothing);
+                    shared.space().want(WANTED);
+                }
+                Ok(match done {
+                    Done::Nothing => Next::Wait,
+                    _ => Next::GoOn,
+                })
+            }
+        };
+        let merger = Worker::start("merger", merge).unwrap();
+        let compactions = Compactions::default();
+        let saver = start_saver(&shared, merger.signal.clone(), &compactions).unwrap();
+        let background = Background {
+            saver,
+            merger,
+            compactions,
+        };
+        let queue = Arc::new(Queue::new(QUEUE));
+        let (ended, end) = oneshot::channel();
+        thread::spawn({
+            let queue = Arc::clone(&queue);
+            move || {
+                run(&mut store, &background, &Counters::default(), &queue);
+                store.shared().close();
+                drop(background);
+                let _ = ended.send(());
+            }
+        });
+
+        // The first one starts a new memory table, the second one fills it, and the third one has to
+        // wait for the saver.
+        let mut more = set("new", vec![1; 100_000]);
+        more.delete("old").unwrap();
+        let commits = [set("first", vec![1]), more, delete("new")];
+        for changes in commits.into_iter().take(if is_closing { 1 } else { 3 }) {
+            let (job, result) = commit_job(changes);
+            assert!(queue.send(job).is_ok());
+            let result = tokio::time::timeout(TIME, result).await;
+            result.expect("it does not hang").unwrap().unwrap();
+        }
+        // By then, the saver waits.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        queue.close();
+        let end = tokio::time::timeout(TIME, end).await;
+        end.expect("closing does not hang").unwrap();
+    }
+}

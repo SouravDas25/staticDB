@@ -958,21 +958,22 @@ impl Signal {
 
     /// Asks for work until this is true. Fails if the work does.
     fn wait_until(&self, is_done: impl Fn() -> bool) -> Result<(), Arc<io::Error>> {
-        if is_done() {
-            return Ok(());
+        // It can change right after the thread has found nothing to do. So this asks again after each
+        // round, or nobody would wake the thread.
+        while !is_done() {
+            let (mut rounds, mut attempts) = (0, 0);
+            self.change(|now| {
+                (rounds, attempts) = (now.rounds, now.attempts);
+                now.wanted = true;
+            });
+            let now = self.wait_while(|now| now.rounds == rounds && !now.ended && !is_done());
+            let has_failed = now.attempts > attempts && now.error.is_some();
+            if (has_failed || now.ended) && !is_done() {
+                let stopped = || Arc::new(io::Error::other("a background thread stopped"));
+                return Err(now.error.clone().unwrap_or_else(stopped));
+            }
         }
-        let mut before = 0;
-        self.change(|now| {
-            before = now.attempts;
-            now.wanted = true;
-        });
-        let has_failed = |now: &Progress| now.attempts > before && now.error.is_some();
-        let now = self.wait_while(|now| !is_done() && !now.ended && !has_failed(now));
-        if is_done() {
-            return Ok(());
-        }
-        let stopped = || Arc::new(io::Error::other("a background thread stopped"));
-        Err(now.error.clone().unwrap_or_else(stopped))
+        Ok(())
     }
 }
 
