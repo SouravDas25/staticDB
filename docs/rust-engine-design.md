@@ -1387,6 +1387,9 @@ so a sorted table needs only the newest change to each key.
   that do not exist.
 - Indexes and filters stay in memory up to a limit of 512 MiB per store. Beyond that,
   the parts used least are dropped and read from the SSD again when needed.
+- Merging puts nothing there, so it does not push out what reads need. A step reads the index of
+  each of its tables once and keeps it until the step ends. That is about 2 MB for 800 MB of tables,
+  and more only if large partition keys are among them.
 
 In a test, 60 million objects with 20-byte keys and 100-byte values took 127 bytes each on disk.
 They were written at about 810,000 objects per second and then replaced in random order at about

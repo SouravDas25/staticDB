@@ -13,7 +13,7 @@ mod info;
 mod tests;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use crate::clearing::Marks;
 use crate::stored::Stored;
@@ -61,9 +61,14 @@ pub struct Table {
     first_commit: CommitNo,
     /// Kept in memory while there is room for it.
     head: RwLock<Option<Arc<Head>>>,
+    /// The one that merging uses now. See [`Table::head`].
+    head_in_use: Mutex<Weak<Head>>,
     last_used: AtomicU64,
     /// A part of it could not be read back, so it has to stay as it is.
     is_damaged: AtomicBool,
+    /// How often its head was read from the disk.
+    #[cfg(test)]
+    pub head_reads: AtomicU64,
 }
 
 /// Everything in a table except the objects.
@@ -136,8 +141,11 @@ impl Table {
             deletes,
             first_commit,
             head: RwLock::new(None),
+            head_in_use: Mutex::new(Weak::new()),
             last_used: AtomicU64::new(0),
             is_damaged: AtomicBool::new(false),
+            #[cfg(test)]
+            head_reads: AtomicU64::new(0),
         }
     }
 
@@ -194,8 +202,7 @@ impl Table {
         end: Option<&Bound>,
         file: &mut PageFile,
     ) -> Result<u32, Error> {
-        let head = self.head(file);
-        let head = head.inspect_err(|error| self.mark_damaged(error))?;
+        let head = self.head(file)?;
         let block = |bound: &Bound| {
             let key = bound.key.as_deref().unwrap_or_default();
             head.index.find(bound.hash, key).unwrap_or(0)
@@ -204,13 +211,21 @@ impl Table {
         Ok(end.saturating_sub(block(start)))
     }
 
-    /// The head for something else than a lookup. It is not kept in memory, because tables
-    /// that are read from front to back are often removed right after.
-    fn head(self: &Arc<Self>, file: &mut PageFile) -> Result<Arc<Head>, Error> {
-        if let Some(head) = heads::loaded(self) {
-            return Ok(head);
-        }
-        Head::read(self, file).map(Arc::new)
+    /// The head for something else than a lookup, so it may have no filter. It is not kept in
+    /// memory, because tables that are read from front to back are often removed right after. But
+    /// while someone still has it, all others get the same one.
+    pub fn head(self: &Arc<Self>, file: &mut PageFile) -> Result<Arc<Head>, Error> {
+        let in_use = self.head_in_use.lock();
+        let mut in_use = in_use.unwrap_or_else(PoisonError::into_inner);
+        let head = match in_use.upgrade().or_else(|| heads::loaded(self)) {
+            Some(head) => head,
+            None => Arc::new(Head {
+                filter: Filter::default(),
+                ..Head::read(self, file).inspect_err(|error| self.mark_damaged(error))?
+            }),
+        };
+        *in_use = Arc::downgrade(&head);
+        Ok(head)
     }
 
     /// Notes that something in it could not be read back, so no step of merging uses it any more. Reads
@@ -272,6 +287,8 @@ impl Head {
     }
 
     fn read(table: &Table, file: &mut PageFile) -> Result<Self, Error> {
+        #[cfg(test)]
+        table.head_reads.fetch_add(1, Ordering::Relaxed);
         let last = table.blocks() - 1;
         let mut footer = Vec::with_capacity(FOOTER);
         file.read_into(&table.place, start_of(last), FOOTER, &mut footer)?;
