@@ -2,6 +2,7 @@
 //!
 //! A commit is first saved in the WAL. Right after that, readers can see it.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
@@ -211,20 +212,33 @@ impl Store {
         }
     }
 
-    /// The new large value of each key that is changed, or `None` if it has none now.
+    /// The new large value of each key that is changed, or `None` if it has none now. Keys that had none
+    /// before either are left out, because reads of large values wait for everything in here.
     fn new_large(&self, group: &[Numbered]) -> Vec<(KeyId, Option<Arc<Place>>)> {
         let changes = || saved(group).map(|(_, changes)| changes);
         if !changes().any(Changes::has_uploaded) && self.shared.large_values() == 0 {
             // Then there is nothing to replace either.
             return Vec::new();
         }
-        let new = |change: &KeyChange| match change {
-            KeyChange::SetLarge(large) => Some(Arc::clone(large)),
-            KeyChange::Set(_) | KeyChange::Delete => None,
+        // Only commits add large values, so a key without one cannot get one meanwhile. It is locked for
+        // each key on its own, because whoever wants to change it may hold up all reads until then.
+        let has_one = |id| {
+            let values = self.shared.large.read();
+            values.unwrap_or_else(PoisonError::into_inner).has(id)
         };
-        let changes = changes().flat_map(Changes::iter);
-        let changes = changes.map(|(key, change)| (self.shared.hasher.id(key), new(change)));
-        changes.collect()
+        let mut new = Vec::new();
+        // A key can also have one from an earlier commit of this group.
+        let mut in_group = HashSet::new();
+        for (key, change) in changes().flat_map(Changes::iter) {
+            let id = self.shared.hasher.id(key);
+            if let KeyChange::SetLarge(large) = change {
+                in_group.insert(id);
+                new.push((id, Some(Arc::clone(large))));
+            } else if in_group.contains(&id) || has_one(id) {
+                new.push((id, None));
+            }
+        }
+        new
     }
 
     /// Lets readers see everything up to this commit, with these large values.
