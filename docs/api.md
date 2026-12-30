@@ -423,5 +423,5 @@ without_missing = false    # Whether it opens although a folder is missing
 | Name of a collection or a key | 1 to 255 bytes, without control characters |
 | Collections | 10,000. For one per user, use a partition key instead |
 | Object or file | 1 GB, see `largest_value` |
-| Transaction | 64 MB, without the values over 255 KB |
+| Transaction | 64 MB, without the values over 255 KB, and 1 MB of checks. That is enough to `insert`, `update` or `replace` about 17,000 objects with short keys |
 | Programs that have a database open | One at a time |
