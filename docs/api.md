@@ -37,6 +37,10 @@ country is not.
 | Whole number, from -2^63 to 2^63 - 1 | `number` | `int` | `i8` to `i64`, `u8` to `u64` |
 | Bytes | `bytes`, written like `0x0aff` | `bytes` | `Vec<u8>`, `[u8; N]` |
 
+Every other field can be bytes too. Rust saves a `Vec<u8>` or `[u8; N]` as a list of numbers, and Python reads that as
+`bytes` if it is a field of the object itself. Deeper inside, like in a list or in another struct, Rust has to save it with
+the crate `serde_bytes`. Otherwise, it is a `StructError` in Python.
+
 **Saving.** Once a function that saves something returns, or the command line says `saved`, it survives a crash or a power
 cut. If it fails, nothing has changed, except after [`ResultUnknown`](#errors).
 

@@ -40,6 +40,13 @@ fn counter(name: &str, count: u64) -> Counter {
     Counter { name, count }
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize, Record)]
+struct Thing {
+    #[id]
+    id: Vec<u8>,
+    value: u32,
+}
+
 fn is_invalid<T>(result: &Result<T, Error>) -> bool {
     matches!(result, Err(Error::Invalid(_)))
 }
@@ -166,6 +173,12 @@ async fn the_bytes_are_message_pack() {
     let orders = database.collection::<Order>("orders").await.unwrap();
     orders.insert(&order("user1", 17, 1000)).await.unwrap();
     database.collection::<Counter>("counters").await.unwrap();
+    let things = database.collection("things").await.unwrap();
+    let thing = |id: &[u8]| Thing {
+        id: id.to_vec(),
+        value: 1,
+    };
+    things.insert(&thing(b"abc")).await.unwrap();
     database.close().await;
 
     // Only the store shows the bytes.
@@ -179,15 +192,26 @@ async fn the_bytes_are_message_pack() {
     let counters = database.collection("counters").unwrap();
     let bytes = b"\xDE\0\x02\xD9\x05count\xCE\0\0\0\x05\xA4name\xD9\x01a";
     write(&counters, "a", bytes).await;
+    // Bytes are a list of numbers, and Python knows that. It saves real bytes itself.
+    let things = database.collection("things").unwrap();
+    let bytes = things.get(b"abc").await.unwrap().unwrap();
+    assert_eq!(bytes[..], b"\x82\xA2id\x93abc\xA5value\x01"[..]);
+    write(&things, b"def", b"\x82\xA2id\xC4\x03def\xA5value\x01").await;
     database.close().await;
 
     let database = Database::open(&folder).await.unwrap();
     let counters = database.collection::<Counter>("counters").await.unwrap();
     assert_eq!(counters.get("a").await.unwrap(), Some(counter("a", 5)));
+    let things = database.collection::<Thing>("things").await.unwrap();
+    assert_eq!(things.get(b"def").await.unwrap(), Some(thing(b"def")));
     database.close().await;
 }
 
-async fn write(collection: &staticdb_store::Collection, id: &str, bytes: &[u8]) {
+async fn write(
+    collection: &staticdb_store::Collection,
+    id: impl Into<staticdb_store::Address<'_>>,
+    bytes: &[u8],
+) {
     let mut changes = staticdb_store::Changes::new();
     changes.set(collection, id, bytes).unwrap();
     collection.commit(changes).await.unwrap();
