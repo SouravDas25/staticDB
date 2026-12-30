@@ -4,7 +4,8 @@ How StaticDB works today, on a few pages. How to use it is in [API](./api.md). E
 bytes of the files and what comes next are in the [design and plan](./rust-engine-design.md).
 
 StaticDB is a library, not a server. A program opens a database, which is one folder on each SSD, and the threads of
-the library do the work inside of that program.
+the library do the work inside of that program. A [config file](./api.md#config-file) can say which folders these are, so
+that all programs open the database in the same way.
 
 ## Layers
 
@@ -23,7 +24,7 @@ flowchart TD
 | Crate | Its job | What it does not know |
 |---|---|---|
 | `staticdb`, `staticdb-python`, `staticdb-cli` | Turn structs, dataclasses and sentences into bytes and back | Where anything is |
-| `staticdb-store` | Knows the collections, turns an address into a key, and picks the SSD for it | What is inside a folder |
+| `staticdb-store` | Reads the config file, knows the collections, turns an address into a key, and picks the SSD for it | What is inside a folder |
 | `staticdb-disk` | Everything about one folder: saves and finds the bytes of a key, and survives crashes | Collections, structs and other folders |
 | `staticdb-files` | Reads and writes files, with checksums | Keys and commits |
 | `staticdb-bitmap` | Which parts of the large file are free | Everything else |
