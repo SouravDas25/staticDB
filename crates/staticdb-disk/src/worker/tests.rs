@@ -465,6 +465,8 @@ async fn commits_work_again_after_the_disk_does() {
     // One full table waits, and the next one is full as well. Each holds four commits.
     assert!(number >= 8, "{number}");
     disk.fail_growth(false);
+    // This one can still get the error of an attempt from before.
+    let _ = commit(number).await;
     for _ in 0..20 {
         commit(number).await.unwrap();
         number += 1;
