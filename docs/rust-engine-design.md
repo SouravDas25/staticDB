@@ -1407,8 +1407,10 @@ only a pointer to it. At that size at most 20% of the space is wasted in the las
 exact limit is 261,120 bytes, which is what fits in 64 blocks. It is a starting value and not
 part of the format. Damage inside a large value is found when it is read, and gives an error for
 that key only. Damage in a sorted table gives an error for the keys in that block, or for every
-key that is looked up in the table if its index or filter is damaged. Compaction leaves that
-table alone instead of dropping its keys.
+key that is looked up in the table if its index is damaged. Compaction leaves that table alone
+instead of dropping its keys. If a block with nothing but filter is damaged, nothing is lost: reads
+go on without the filter, and compaction does not need it, so the damage is gone once the table is
+merged.
 
 **Compaction** merges sorted tables in the background, so that old values and deleted keys stop
 taking up space and reads have fewer tables to look in:
@@ -1443,9 +1445,9 @@ memory → new tables      up to 20, any of them can hold any key
 - **Falling behind.** With more than 8 new tables, commits are slowed down, more with each table.
   With 20, saving memory tables waits, and commits wait with it.
 - **Failures.** A step that fails changes nothing and is tried again later. A table with a
-  damaged block is left as it is, and merging goes on around it. New tables then go to the level
-  above it. If the damaged table is itself a new one, everything newer stays above it, so old
-  values can take up to as much space again.
+  damaged block, except one with nothing but filter, is left as it is, and merging goes on around
+  it. New tables then go to the level above it. If the damaged table is itself a new one, everything
+  newer stays above it, so old values can take up to as much space again.
 
 It runs by itself. The `compact` command forces a full pass, after which no old data from before it
 is left, except where a table is damaged. New commits go on meanwhile and do not keep it from
@@ -2261,7 +2263,8 @@ These need nothing above them:
 - **Random use.** Add and remove tables thousands of times, with failures, crashes and reopens,
   against a simple model. No slot may ever have two owners, and none may be lost.
 - **Tables.** Objects of every size, also around the size of a block and under large partition keys, must
-  come back unchanged. A damaged block must give an error for the keys in it and for no others.
+  come back unchanged. A damaged block must give an error for the keys in it and for no others. One
+  with nothing but filter must give none.
 - **Saving a table.** Fail and cut the power at every step. Nothing may be lost, and commits must
   work again once the SSD does.
 - **Reuse.** Replace and delete data many times over. The page file must stop growing.
