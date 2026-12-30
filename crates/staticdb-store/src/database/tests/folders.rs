@@ -399,9 +399,9 @@ async fn an_unknown_partitioner_is_refused() {
         let expected = "the database divides its keys in a way";
         assert!(error.to_string().starts_with(expected), "{error}");
         assert!(matches!(error, Error::Invalid(_)));
-        // Only the names were made safe.
+        // Only the STORE files and their names were made safe.
         let now = disks.iter().map(FakeDisk::steps).sum::<u64>();
-        assert_eq!(now - steps, disks.len() as u64);
+        assert_eq!(now - steps, 2 * all.len() as u64);
     }
     // They have to agree, whichever of them is asked first.
     for other in 0..2 {

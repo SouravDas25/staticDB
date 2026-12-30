@@ -351,8 +351,8 @@ async fn nobody_has_to_wait_for_deleting() {
 /// collection can only be read, because nobody can tell whether it is deleted.
 #[tokio::test]
 async fn nothing_is_confirmed_that_a_missing_disk_could_delete() {
-    // In the first round, each disk takes five steps.
-    for (bad, step) in [(0, 6), (1, 6)] {
+    // In the first round, each disk takes six steps.
+    for (bad, step) in [(0, 7), (1, 7)] {
         let disks = new_disks(2);
         let database = open(&disks, Options::default()).await.unwrap();
         let [orders, notes, _] = collections(&database).await;

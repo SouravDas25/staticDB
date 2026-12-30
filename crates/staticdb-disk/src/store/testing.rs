@@ -88,13 +88,14 @@ impl Store {
         change: impl FnOnce(Opening) -> Opening,
     ) -> Result<(Self, Recovery), Error> {
         let lock = disk.lock("LOCK")?.ok_or(Error::Locked)?;
-        disk.flush_names("")?;
         // As in a real database, this file comes last and has the secret.
         let secret = match disk.open(STORE) {
-            Ok(file) => file
-                .read_all()?
-                .try_into()
-                .expect("it is only written here"),
+            Ok(file) => {
+                file.flush()?;
+                disk.flush_names("")?;
+                let bytes = file.read_all()?;
+                bytes.try_into().expect("it is only written here")
+            }
             Err(_) => {
                 create(&*disk, 1)?;
                 let secret = random(&*disk)?;

@@ -76,13 +76,14 @@ impl Place {
 }
 
 fn read(disk: &dyn Disk) -> Result<Option<(u32, StoreFile)>, Error> {
-    // A program that was killed can leave a name that is visible but not yet safe.
-    disk.flush_names("")?;
     let file = match disk.open(STORE) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    // A program that was killed can leave a name that is visible but not yet safe.
+    file.flush()?;
+    disk.flush_names("")?;
     StoreFile::read(&file.read_all()?)
         .map(Some)
         .map_err(|problem| Error::damaged(STORE, 0, problem))
