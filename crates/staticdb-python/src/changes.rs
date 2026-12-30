@@ -46,8 +46,8 @@ impl Changes {
         Self(Mutex::new(Some(staticdb_store::Changes::new())))
     }
 
-    /// Saves bytes or a file, which is written to the disk right away. If it has to be new, one that is
-    /// there already is noticed before that.
+    /// Saves bytes or a file, which is written to the disk right away. Before that, it is noticed if the
+    /// file cannot be in this transaction, or if it has to be new and there is one already.
     #[pyo3(signature = (collection, address, value, size=None, *, is_new=false))]
     fn set(
         &self,
@@ -65,6 +65,8 @@ impl Changes {
                 changes.set_if(collection, address, bytes.as_bytes(), check)
             });
         }
+        // Other threads can use the transaction during the upload, so all of this is checked again after it.
+        self.change(py, |changes| changes.can_change(collection, address))?;
         let upload = wait(py, async {
             if is_new && collection.exists(address).await? {
                 return Err(Error::Exists);

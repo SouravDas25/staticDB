@@ -400,7 +400,7 @@ my-data> delete orders where user = 5, order_id = 1
 There is none with user = 5, order_id = 1.
 my-data> insert photos user = 5, name = beach.jpg from C:/beach.jpg
 noted, not saved yet
-my-data> insert photos user = 5, name = beach.jpg from C:/beach.jpg
+my-data> insert photos user = 5, name = beach.jpg from C:/nobody-looks-for-this.jpg
 The one with user = 5, name = beach.jpg was changed since begin already. Write commit first.
 my-data> insert users name = 5
 noted, not saved yet

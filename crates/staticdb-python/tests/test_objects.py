@@ -2,10 +2,12 @@
 
 import datetime
 import enum
+import re
 import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import msgspec
 import pytest
 from conftest import Order
 
@@ -46,11 +48,13 @@ EVERYTHING = Everything(
 )
 
 
-def saved_bytes(orders: Collection[Any], user: str = "user1", order_id: int = 17) -> bytes | None:
+def saved_bytes(orders: Collection[Any], user: str | None = "user1", order_id: int | bytes = 17) -> bytes | None:
     return orders._native.get((user, order_id))
 
 
-def save_bytes(orders: Collection[Any], data: bytes, user: str = "user1", order_id: int = 17) -> None:
+def save_bytes(
+    orders: Collection[Any], data: bytes, user: str | None = "user1", order_id: int | bytes = 17
+) -> None:
     changes = _native.Changes()
     changes.set(orders._native, (user, order_id), data)
     orders._native.commit(changes)
@@ -89,6 +93,105 @@ def test_rust_reads_the_same_bytes(orders: Collection[Order]) -> None:
     assert saved_bytes(orders) == data
     save_bytes(orders, data, "user2", 18)
     assert orders.get(user="user2", order_id=18) == order
+
+
+@dataclass
+class Thing:
+    id: bytes
+    value: int = 0
+    data: bytes = b"none"
+    maybe: bytes | None = None
+    numbers: list[int] = field(default_factory=list)
+    inside: list[bytes] = field(default_factory=list)
+
+
+@pytest.fixture
+def things(db: Database) -> Collection[Thing]:
+    return db.collection("things", Thing, id="id")
+
+
+def test_rust_saves_bytes_as_numbers(things: Collection[Thing]) -> None:
+    """The same bytes are in a test in Rust, where the ID is a `Vec<u8>`."""
+    data = b"\x82\xa2id\x93abc\xa5value\x01"
+    save_bytes(things, data, None, b"abc")
+    found = things.get_with_version(id=b"abc")
+    assert found and found[0] == things.get(id=b"abc") == Thing(b"abc", 1) and [*things.list()] == [found[0]]
+    # All other fields stay as they are, byte by byte.
+    things.update(id=b"abc", set={"value": 2})
+    assert saved_bytes(things, None, b"abc") == data[:-1] + b"\x02"
+    things.update(id=b"abc", set={"data": b"d"})
+    assert saved_bytes(things, None, b"abc") == b"\x83" + data[1:-1] + b"\x02\xa4data\xc4\x01d"
+    assert things.get(id=b"abc") == Thing(b"abc", 2, b"d")
+
+
+def test_only_numbers_that_are_bytes_become_bytes(things: Collection[Thing]) -> None:
+    fits: list[tuple[dict[str, Any], Thing]] = [
+        ({"data": []}, Thing(b"a", data=b"")),
+        ({"data": [0, 127, 128, 255]}, Thing(b"a", data=b"\0\x7f\x80\xff")),
+        ({"data": [7] * 70_000, "maybe": [1]}, Thing(b"a", data=b"\7" * 70_000, maybe=b"\1")),
+        ({"data": b"d", "maybe": None}, Thing(b"a", data=b"d")),
+        ({"numbers": [1, 2], "unknown": [3]}, Thing(b"a", numbers=[1, 2])),
+    ]
+    for fields, thing in fits:
+        save_bytes(things, msgspec.msgpack.encode({"id": [97], **fields}), None, b"a")
+        assert things.get(id=b"a") == thing
+    # It names the field that is wrong, and not the ID.
+    no_bytes: list[Any] = [256, -1, "a", 1.0, True, None]
+    misfits: list[tuple[dict[str, Any], str]] = [
+        *(({"data": [1, bad]}, "Expected `bytes`, got `array` - at `$.data`") for bad in no_bytes),
+        ({"data": "d"}, "Expected `bytes`, got `str` - at `$.data`"),
+        ({"maybe": [256]}, "Expected `bytes | null`, got `array` - at `$.maybe`"),
+        ({"value": "1"}, "Expected `int`, got `str` - at `$.value`"),
+        ({"value": [1]}, "Expected `int`, got `array` - at `$.value`"),
+        ({"inside": [[1]]}, "Expected `bytes`, got `array` - at `$.inside[0]`"),
+    ]
+    for fields, problem in misfits:
+        save_bytes(things, msgspec.msgpack.encode({"id": [97], **fields}), None, b"a")
+        with pytest.raises(staticdb.StructError, match=re.escape(problem)):
+            things.get(id=b"a")
+    for damaged in (b"\x82\xa2id\x91a", b"\x81\xa2id\x91a\0", b"\x91\x91a"):
+        save_bytes(things, damaged, None, b"a")
+        with pytest.raises(staticdb.StructError):
+            things.get(id=b"a")
+
+
+def test_python_saves_no_numbers_as_bytes(things: Collection[Thing]) -> None:
+    """They would come back as something else."""
+    save_bytes(things, b"\x81\xa2id\x91a", None, b"a")
+    numbers: list[Any] = [[], [1, 2]]
+    for wrong in numbers:
+        for name in ("data", "maybe"):
+            with pytest.raises(staticdb.StructError, match=name):
+                things.put(replace(Thing(b"b"), **{name: wrong}))
+            with pytest.raises(staticdb.StructError, match=name):
+                things.update(id=b"a", set={name: wrong})
+    assert [*things.list()] == [Thing(b"a")] and saved_bytes(things, None, b"a") == b"\x81\xa2id\x91a"
+
+
+def test_an_object_from_rust_is_only_made_once(db: Database) -> None:
+    made = []
+
+    @dataclass
+    class Counted:
+        id: bytes
+        value: int
+
+        def __post_init__(self) -> None:
+            made.append(self.id)
+            if self.value < 0:
+                raise ValueError("too small")
+
+    counted = db.collection("counted", Counted, id="id")
+    save_bytes(counted, b"\x82\xa2id\x91a\xa5value\x01", None, b"a")
+    assert counted.get(id=b"a") == Counted(b"a", 1)
+    assert made == [b"a", b"a"]  # The other one is made by this test.
+    # With and without numbers, it can also fail only once.
+    for data in (b"\x82\xa2id\x91b\xa5value\xff", b"\x82\xa2id\xc4\x01b\xa5value\xff"):
+        made.clear()
+        save_bytes(counted, data, None, b"b")
+        with pytest.raises(staticdb.StructError, match="too small"):
+            counted.get(id=b"b")
+        assert made == [b"b"]
 
 
 def test_a_dataclass_can_change_later(db: Database, orders: Collection[Order]) -> None:

@@ -354,9 +354,10 @@ fn a_key_group_can_be_larger_than_a_table() {
 }
 
 impl Bench {
-    /// Flips a byte in the first block of this table.
-    fn damage(&self, part: &Part) {
-        let position = usize::try_from(testing::position(part.table.place(), 0)).unwrap();
+    /// Flips a byte in a block of this table.
+    fn damage(&self, part: &Part, block: u32) {
+        let at = u64::from(block) * BLOCK as u64;
+        let position = usize::try_from(testing::position(part.table.place(), at)).unwrap();
         let mut bytes = self.disk.read(PAGES);
         bytes[position + 1000] ^= 1;
         self.disk.overwrite(PAGES, &bytes);
@@ -411,7 +412,7 @@ fn merging_goes_on_around_a_damaged_table() {
             bench.add((0..20).map(|number| (key(number), Some(random.bytes(1000)))));
             bench.tables.new[0].clone()
         };
-        bench.damage(&damaged);
+        bench.damage(&damaged, 0);
 
         let mut failed = 0;
         let mut most_new = 0;
@@ -443,6 +444,24 @@ fn merging_goes_on_around_a_damaged_table() {
     }
 }
 
+/// Merging does not need the filter, and the new tables have no damage any more.
+#[test]
+fn merging_replaces_a_table_with_a_damaged_filter() {
+    let mut bench = Bench::new(SMALL);
+    bench.add((0..5000).map(|number| (format!("{number}"), Some(vec![1; 10]))));
+    let part = bench.tables.new[0].clone();
+    // The last block is the footer, and the one before has nothing but filter.
+    bench.damage(&part, part.table.blocks() - 2);
+    assert_eq!(bench.merge_around_damage(true), 0);
+    assert!(!part.table.is_damaged() && bench.tables.new.is_empty());
+    let mut file = bench.pages.open_file().unwrap();
+    for part in bench.tables.all() {
+        let result = file.read(part.table.place(), 0, part.table.place().size(), |_| ());
+        result.unwrap();
+    }
+    bench.check_keys();
+}
+
 /// Damage in an upper level blocks only its own range. The level above it stays as small as
 /// it should be.
 #[test]
@@ -466,7 +485,7 @@ fn a_damaged_range_does_not_grow() {
     // One in the middle of the second level.
     let level = &bench.tables.levels[1];
     let damaged = level[level.len() / 2].clone();
-    bench.damage(&damaged);
+    bench.damage(&damaged, 0);
     let mut failed = 0;
     for _ in 0..1500 {
         failed += add(&mut bench, &mut random);
@@ -683,7 +702,7 @@ fn damage_anywhere_is_left_alone() {
             if round > 20 && random.chance(10) {
                 let count = bench.tables.count();
                 let part = bench.tables.all().nth(random.below(count)).unwrap().clone();
-                bench.damage(&part);
+                bench.damage(&part, 0);
                 damaged += usize::from(!part.table.is_damaged());
             }
             found += bench.merge_around_damage(random.chance(10));

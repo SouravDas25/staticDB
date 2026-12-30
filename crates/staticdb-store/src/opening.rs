@@ -7,7 +7,6 @@ use std::thread;
 use crate::members::{self, List, Place};
 use crate::partitions::Table;
 use crate::placement::Placement;
-use crate::problems::{in_store, name};
 use staticdb_disk::{OpenStore, Opening, Recovery, Settings};
 use staticdb_files::Disk;
 use staticdb_types::Error;
@@ -66,7 +65,7 @@ pub(crate) fn open_stores(
     // One after another, so that the same folder twice is always noticed.
     for source in sources {
         let place = Place::open((source.open)()?, source.limit);
-        places.push(place.map_err(|error| name(error, &source.name))?);
+        places.push(place.map_err(|error| error.inside(&source.name))?);
     }
     let smallest_limit = settings.reserve.smallest_limit;
     let found = members::find(places, placement, smallest_limit, without_missing)?;
@@ -79,7 +78,7 @@ pub(crate) fn open_stores(
         let opening = Opening::read(disk, lock, store_no, secret, settings, limit);
         let opening = opening.map(|one| one.clearing(number, Arc::clone(&is_needed)));
         let opened = opening.and_then(Opening::finish);
-        opened.map_err(|error| in_store(error, store_no))
+        opened.map_err(|error| error.in_store(store_no))
     })?;
     Ok(Opened {
         stores,

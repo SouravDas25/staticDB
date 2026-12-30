@@ -32,14 +32,20 @@ impl Heads {
         }
     }
 
-    /// The head of this table, from memory or from the disk.
+    /// The head of this table, from memory or from the disk. It has no filter if that is damaged.
     pub fn get(&self, table: &Arc<Table>, file: &mut PageFile) -> Result<Arc<Head>, Error> {
         let now = self.clock.load(Ordering::Relaxed);
         table.last_used.store(now, Ordering::Relaxed);
         if let Some(head) = loaded(table) {
             return Ok(head);
         }
-        let head = Arc::new(Head::read(table, file)?);
+        let head = match Head::read(table, true, file) {
+            // A filter only rules keys out, so everything is still found without it. Other errors
+            // can go away, and must not leave a head without a filter in memory.
+            Err(Error::Damaged { .. }) => Head::read(table, false, file),
+            result => result,
+        };
+        let head = Arc::new(head?);
         self.keep(table, &head);
         Ok(head)
     }

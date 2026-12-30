@@ -118,6 +118,63 @@ fn a_file_is_read_and_written_anywhere() {
     });
 }
 
+/// Flushes every folder above a new store, also if an earlier attempt ended at any step.
+#[test]
+fn the_names_of_new_folders_are_flushed() {
+    let folder = Temporary::new("nested");
+    let store = folder.0.join("a/b/store");
+    let above: Vec<_> = store.ancestors().skip(1).map(Path::to_owned).collect();
+    // One more flush comes before anything is made.
+    for good in 0..=above.len() {
+        let mut count = 0;
+        let failed = RealDisk::new_with(&store, |_| {
+            count += 1;
+            match count <= good {
+                true => Ok(()),
+                false => Err(io::Error::other("the flush failed")),
+            }
+        });
+        assert!(failed.is_err());
+        assert_eq!(folder.0.exists(), good > 0);
+
+        let mut flushed = Vec::with_capacity(above.len());
+        let flush = |path: &Path| {
+            // Before, there is no name yet that could become safe.
+            if store.is_dir() {
+                flushed.push(path.to_owned());
+            }
+            Ok(())
+        };
+        RealDisk::new_with(&store, flush).unwrap();
+        assert_eq!(flushed, above, "after {good} flushes");
+
+        // Once something is in it, all of this was done.
+        fs::write(store.join("LOCK"), "").unwrap();
+        RealDisk::new_with(&store, |path| panic!("{}", path.display())).unwrap();
+        fs::remove_dir_all(&folder.0).unwrap();
+    }
+}
+
+#[test]
+fn nothing_is_made_in_a_folder_that_cannot_be_flushed() {
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput] {
+        let folder = Temporary::new("unflushed");
+        let store = folder.0.join("a/store");
+        let error = RealDisk::new_with(&store, |_| Err(kind.into()));
+        assert_eq!(error.err().unwrap().kind(), kind);
+        assert!(!folder.0.exists());
+
+        // Further above, and around an empty folder that was there before, it does no harm.
+        let parent = std::env::temp_dir();
+        let flush = |path: &Path| match path.starts_with(&parent) {
+            true => Ok(()),
+            false => Err(kind.into()),
+        };
+        RealDisk::new_with(&store, flush).unwrap();
+        RealDisk::new_with(&store, |_| Err(kind.into())).unwrap();
+    }
+}
+
 #[test]
 fn only_one_can_have_the_lock() {
     let folder = Temporary::new("lock");

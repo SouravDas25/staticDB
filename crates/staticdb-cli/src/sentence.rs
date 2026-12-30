@@ -131,7 +131,8 @@ impl Words<'_> {
             self.rest = rest;
             return Ok(word.to_owned());
         };
-        let mut text = String::with_capacity(self.rest.len());
+        // The first part reserves what it needs. The rest of the line can be much longer.
+        let mut text = String::new();
         let mut rest = &self.rest[1..];
         loop {
             let Some((part, after)) = rest.split_once(quote) else {

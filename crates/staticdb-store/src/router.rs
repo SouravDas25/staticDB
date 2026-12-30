@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crate::problems::{VALUE_TOO_LARGE, in_store, no_answer};
+use crate::problems::{VALUE_TOO_LARGE, no_answer};
 use tokio::sync::{self, OwnedMutexGuard, oneshot, watch};
 
 use crate::changes::{self, Common};
@@ -251,8 +251,7 @@ impl Router {
         let checks = Arc::new(checks);
         loop {
             // If a collection is deleted meanwhile, this can be wrong. Then nothing is sent.
-            let looked = store.look_up(&checks).await;
-            let looked = looked.map_err(|error| in_store(error, store.number()))?;
+            let looked = store.look_up(&checks).await?;
             let result = self.send(store, &common, changes, looked).await?;
             match result.await.map_err(|_| no_answer())?? {
                 Tried::Saved(_) => return Ok(()),

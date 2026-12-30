@@ -428,6 +428,21 @@ fn whatever_is_in_quotes_comes_back() {
 }
 
 #[test]
+fn quotes_do_not_reserve_the_rest_of_the_line() {
+    let field = |i| format!("'the name of {i}' = \"the \"\"value\"\" of {i}, it's \"\"long\"\"\"");
+    let line = (0..1_000).map(field).collect::<Vec<_>>().join(", ");
+    let fields = keys(&line);
+    assert_eq!(fields.len(), 1_000);
+    let value = quoted("the \"value\" of 999, it's \"long\"");
+    assert_eq!(fields[999], ("the name of 999".to_owned(), value));
+    let reserved = |(name, value): &(String, Given)| name.capacity() + value.text.capacity();
+    let reserved: usize = fields.iter().map(reserved).sum();
+    // A text with quotes in it grows, so it can have some space left.
+    let most = 2 * line.len();
+    assert!(reserved < most, "{reserved} bytes for {}", line.len());
+}
+
+#[test]
 fn nothing_makes_it_panic() {
     let mut random = Random(2);
     let words = [
