@@ -264,6 +264,65 @@ async fn what_does_not_belong_together_is_refused() {
     database.close().await;
 }
 
+/// If a change does not fit any more, its check is not in the transaction either. So it does not matter
+/// what others do with its object.
+#[tokio::test]
+async fn a_change_that_does_not_fit_leaves_no_check_behind() {
+    let database = Database::open(folder("does not fit")).await.unwrap();
+    let orders = database.collection("orders").await.unwrap();
+    let photos = database.files("photos", ("user", "name")).await.unwrap();
+    for order_id in 1..=3 {
+        orders.insert(&order("user1", order_id, 1)).await.unwrap();
+    }
+    let found = orders.get_with_version(("user1", 2)).await.unwrap();
+    let (_, version) = found.unwrap();
+
+    let mut transaction = database.transaction();
+    let bytes = vec![1; 200_000];
+    let (mut size, mut count) = (bytes.len(), 0);
+    while size > 0 {
+        let name = count.to_string();
+        let (address, photo) = (("user1", &*name), &bytes[..size]);
+        let photo = transaction.put_file(&photos, address, photo, Some(size as u64));
+        match photo.await {
+            Ok(()) => count += 1,
+            Err(Error::TooLarge(_)) => size /= 2,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let new = ("user1", "beach.jpg");
+    for result in [
+        transaction.insert(&orders, &order("user1", 1, 5)),
+        transaction.replace(&orders, &order("user1", 2, 5), version),
+        transaction
+            .update(&orders, ("user1", 3), |order| order.price = 5)
+            .await,
+        transaction
+            .insert_file(&photos, new, &b"mine"[..], None)
+            .await,
+    ] {
+        assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
+    }
+    for order_id in 2..=3 {
+        orders.put(&order("user1", order_id, 2)).await.unwrap();
+    }
+    photos.insert(new, &b"first"[..], None).await.unwrap();
+    transaction.commit().await.unwrap();
+
+    for (order_id, price) in [(1, 1), (2, 2), (3, 2)] {
+        let found = orders.get(("user1", order_id)).await.unwrap();
+        assert_eq!(found, Some(order("user1", order_id, price)));
+    }
+    assert_eq!(photos.get(new).await.unwrap().unwrap()[..], *b"first");
+    let mut all = photos.list("user1").unwrap();
+    let mut saved = 0;
+    while all.next().await.unwrap().is_some() {
+        saved += 1;
+    }
+    assert_eq!(saved, count + 1);
+    database.close().await;
+}
+
 /// Without a commit, nothing is saved, and files that were written already are gone again.
 #[tokio::test]
 async fn a_transaction_that_is_dropped_saves_nothing() {

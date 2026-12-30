@@ -2,10 +2,10 @@
 
 use tokio::io::AsyncRead;
 
-use crate::collection::{Check, Collection};
+use crate::collection::Collection;
 use crate::files::Files;
 use crate::record::Record;
-use staticdb_store::{Address, Changes, Database, Error, Version};
+use staticdb_store::{Address, Changes, Check, Database, Error, Version};
 
 /// Changes that are saved together or not at all. Made with
 /// [`Database::transaction`](crate::Database::transaction).

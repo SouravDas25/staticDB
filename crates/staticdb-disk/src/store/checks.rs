@@ -60,6 +60,13 @@ impl Checks {
         Ok(())
     }
 
+    /// Takes back the one that was added last.
+    pub fn remove_last(&mut self) {
+        if let Some((key, _)) = self.all.pop() {
+            self.size -= CHECK_HEAD + key.len();
+        }
+    }
+
     pub(super) fn keys(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         self.all.iter().map(|(key, _)| &**key)
     }
