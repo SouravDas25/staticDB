@@ -155,13 +155,34 @@ pub struct RealDisk {
 impl RealDisk {
     /// Uses this folder, and makes it if needed.
     pub fn new(folder: &Path) -> io::Result<Self> {
+        Self::new_with(folder, flush_folder)
+    }
+
+    /// Tests use another `flush`, to see which folders are flushed.
+    fn new_with(folder: &Path, mut flush: impl FnMut(&Path) -> io::Result<()>) -> io::Result<Self> {
         let disk = Self {
             folder: std::path::absolute(folder)?,
         };
+        let above = disk.folder.ancestors().skip(1);
         if !disk.folder.is_dir() {
+            // Nothing is made in a folder that cannot be flushed.
+            if let Some(parent) = above.clone().find(|folder| folder.is_dir()) {
+                flush(parent)?;
+            }
             name_file(&disk.folder, fs::create_dir_all(&disk.folder))?;
-            if let Some(parent) = disk.folder.parent() {
-                flush_folder(parent)?;
+        }
+        // Nothing is put into the folder before all names above it are safe. So if it is empty, they
+        // may be new, also if the program that made them has ended since.
+        if disk.list("").is_ok_and(|names| !names.is_empty()) {
+            return Ok(disk);
+        }
+        for folder in above {
+            let Err(error) = flush(folder) else { continue };
+            match error.kind() {
+                // It may not be read, or its file system cannot flush folders. Because of the check
+                // above, nothing was made in it.
+                io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput => {}
+                _ => return Err(error),
             }
         }
         Ok(disk)
