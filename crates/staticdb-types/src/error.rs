@@ -74,8 +74,10 @@ impl Error {
 }
 
 impl From<io::Error> for Error {
+    /// A stream can only give an [`io::Error`], so its real error may be inside of that.
     fn from(error: io::Error) -> Self {
-        Self::Io(Arc::new(error))
+        let inner = error.downcast();
+        inner.unwrap_or_else(|error| Self::Io(Arc::new(error)))
     }
 }
 
