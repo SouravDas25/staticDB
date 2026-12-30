@@ -698,8 +698,18 @@ fn newest_wanted(compactions: &Compactions) -> Option<CommitNo> {
     waiting.map(|(commit, _)| *commit).max()
 }
 
-/// Answers everyone who waits for a commit up to this one.
-fn answer(compactions: &Compactions, last: CommitNo, result: &Result<(), Error>) {
+/// Answers everyone who waits for a commit up to this one. While the store is closing, work can fail
+/// only because of that. So nobody is told about it then, and [`EndCompactions`] ends the waiting.
+fn answer(
+    shared: &Shared,
+    compactions: &Compactions,
+    last: CommitNo,
+    result: Result<(), &Arc<io::Error>>,
+) {
+    if result.is_err() && shared.is_closing() {
+        return;
+    }
+    let result = result.map_err(|error| Error::Io(Arc::clone(error)));
     let mut waiting = lock(compactions);
     for (_, reply) in waiting
         .replies
@@ -717,7 +727,7 @@ fn start_saver(
     compactions: &Compactions,
 ) -> io::Result<Worker> {
     let (shared, compactions) = (Arc::clone(shared), Arc::clone(compactions));
-    let save = move || -> Result<Next, Arc<io::Error>> {
+    let save = move |shared: &Shared| -> Result<Next, Arc<io::Error>> {
         if !shared.has_full_table() || shared.is_closing() {
             return Ok(Next::Wait);
         }
@@ -744,9 +754,9 @@ fn start_saver(
         let _ = &end;
         // Those who come later have nothing to do with this attempt.
         let wanted = newest_wanted(&compactions);
-        let result = save();
+        let result = save(&shared);
         if let (Err(error), Some(last)) = (&result, wanted) {
-            answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
+            answer(&shared, &compactions, last, Err(error));
         }
         result
     })
@@ -813,13 +823,13 @@ fn start_merger(
         });
         if let Some(last) = wanted {
             if is_merged && is_saved {
-                answer(&compactions, last, &Ok(()));
+                answer(&shared, &compactions, last, Ok(()));
                 target = None;
                 // Others may have come since.
                 return result.map(|_| Next::GoOn);
             } else if let Err(error) = &result {
                 target = None;
-                answer(&compactions, last, &Err(Error::Io(Arc::clone(error))));
+                answer(&shared, &compactions, last, Err(error));
             }
         }
         result
