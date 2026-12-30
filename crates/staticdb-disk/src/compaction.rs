@@ -415,7 +415,17 @@ impl Step {
                 unneeded: Vec::new(),
             });
         }
+        // All that follows looks into the same tables many times. Their indexes stay in memory until
+        // the step ends, so each is read only once. They take about 8 bytes for each block, which is
+        // 2 MB for the largest step, and one key for each block that is inside a large key group.
+        let mut heads = Vec::with_capacity(self.from.len() + self.into.len());
+        for part in &self.from {
+            heads.push(part.table.head(&mut files[0])?);
+        }
         let ranges = self.ranges(hasher, &mut files[0], table_blocks)?;
+        for part in ranges.iter().flat_map(|range| self.deeper_in(range)) {
+            heads.push(part.table.head(&mut files[0])?);
+        }
         let rest = match &self.end {
             None => None,
             Some(end) => self.next_key(end, hasher, &mut files[0])?.map(|next| {
