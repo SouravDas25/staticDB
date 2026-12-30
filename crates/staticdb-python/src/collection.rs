@@ -11,6 +11,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyInt, PyList, PyString, PyType};
 use staticdb_store::{Holds, KeyField, KeyType, OwnedPart, ValueStream};
 use tokio::io::{AsyncRead, ReadBuf};
+use tokio::sync::Mutex;
 
 use crate::address::{Address, Part, for_store};
 use crate::changes::{Changes, Version};
@@ -104,7 +105,8 @@ impl Collection {
     #[pyo3(signature = (partition_key=None))]
     fn list(&self, py: Python<'_>, partition_key: Option<Part>) -> PyResult<List> {
         let list = self.0.list(partition_key.as_ref().map(Into::into));
-        list.map(List).map_err(|error| to_python(py, &error))
+        list.map(|list| List(Mutex::new(list)))
+            .map_err(|error| to_python(py, &error))
     }
 
     fn commit(&self, py: Python<'_>, changes: &Changes) -> PyResult<()> {
@@ -113,8 +115,10 @@ impl Collection {
 }
 
 /// What is in a collection. After an error, the next call goes on at the same place.
-#[pyclass(module = "staticdb")]
-pub struct List(staticdb_store::List);
+///
+/// Threads that share it take turns. This lock lets other Python threads go on while one waits for it.
+#[pyclass(module = "staticdb", frozen)]
+pub struct List(Mutex<staticdb_store::List>);
 
 #[pymethods]
 impl List {
@@ -123,8 +127,8 @@ impl List {
     }
 
     /// The bytes of an object, or the keys and the size of a file.
-    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let Some(listed) = wait(py, self.0.next())? else {
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Some(listed) = wait(py, async { self.0.lock().await.next().await })? else {
             return Ok(None);
         };
         if let Some(bytes) = listed.value {
