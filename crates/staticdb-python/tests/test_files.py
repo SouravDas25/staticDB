@@ -101,6 +101,29 @@ def test_a_stream_is_like_any_other_file(db: Database, tmp_path: Path) -> None:
     assert videos.get(name="beach.mp4") == b"new"
 
 
+def test_a_stream_says_why_it_cannot_go_on(tmp_path: Path) -> None:
+    with staticdb.open(tmp_path / "db") as db:
+        videos = db.files("videos", id="name")
+        videos.put(LARGE, name="beach.mp4")
+        stream = videos.get_stream(name="beach.mp4")
+        assert stream
+    with stream, pytest.raises(staticdb.UnavailableError):
+        stream.read()
+
+    pages = tmp_path / "db" / "pages.dat"
+    good = pages.read_bytes()
+    bad = good.replace(LARGE[2_000_000:2_000_010], bytes(10))
+    assert bad != good
+    pages.write_bytes(bad)
+    with staticdb.open(tmp_path / "db") as db:
+        stream = db.files("videos", id="name").get_stream(name="beach.mp4")
+        assert stream
+        with stream:
+            assert stream.read(1_000_000) == LARGE[:1_000_000]
+            with pytest.raises(staticdb.DamagedError, match="pages.dat is damaged"):
+                stream.read()
+
+
 def test_nobody_sees_a_file_before_the_end(db: Database) -> None:
     videos = db.files("videos", id="name")
     for data in (b"small", LARGE):
