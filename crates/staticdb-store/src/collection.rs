@@ -9,7 +9,7 @@ use crate::address::{Address, Part, partition_key};
 use crate::changes::Changes;
 use crate::collections::{Entry, Kind};
 use crate::listing::List;
-use crate::problems::{VALUE_TOO_LARGE, in_store};
+use crate::problems::VALUE_TOO_LARGE;
 use crate::router::Router;
 use staticdb_disk::{Checks, Upload, ValueStream};
 use staticdb_types::{Error, Version};
@@ -76,7 +76,7 @@ impl Collection {
         let found = store.get_with_version(&key).await;
         // If it was deleted meanwhile, the object can be gone although it was never deleted itself.
         self.entry.check_exists()?;
-        found.map_err(|error| in_store(error, store.number()))
+        found
     }
 
     /// Which version there is at this address. Its value is not read.
@@ -88,8 +88,7 @@ impl Collection {
         check.add(&key, None)?;
         let looked = store.look_up(&Arc::new(check)).await;
         self.entry.check_exists()?;
-        let looked = looked.map_err(|error| in_store(error, store.number()))?;
-        Ok(looked.versions()[0])
+        Ok(looked?.versions()[0])
     }
 
     /// Whether there is an object at this address. Its value is not read.
@@ -125,7 +124,7 @@ impl Collection {
         let store = router.store_for(partition_key(&key))?;
         let found = store.get_stream(&key, router.buffers()).await;
         self.entry.check_exists()?;
-        found.map_err(|error| in_store(error, store.number()))
+        found
     }
 
     /// Writes a value to the disk while it arrives. It belongs to no object until it is committed

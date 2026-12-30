@@ -102,7 +102,7 @@ enum Job {
     ClearOut(ClearingNo, IsNeeded),
 }
 
-/// A store with its threads.
+/// A store with its threads. An [`Error::Damaged`] from it always says in which store.
 pub struct Store {
     jobs: Arc<Queue<Job>>,
     disk: mpsc::WeakUnboundedSender<DiskJob>,
@@ -318,7 +318,8 @@ impl Store {
 
     /// Where the value of this key is, and its version.
     async fn find(&self, key: &[u8]) -> Result<Option<(Value, Version)>, Error> {
-        let search = match self.shared.get(key)? {
+        let answer = self.shared.get(key);
+        let search = match answer.map_err(|error| error.in_store(self.number()))? {
             Answer::Known(found) => return Ok(found),
             Answer::OnDisk(search) => search,
         };
