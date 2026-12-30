@@ -4,7 +4,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use crate::record::{Record, from_bytes, to_bytes};
-use staticdb_store::{Address, Changes, Error, Version};
+use staticdb_store::{Address, Changes, Check, Error, Version};
 
 /// A collection of structs, like a table. Made or found with [`Database::collection`].
 ///
@@ -69,13 +69,6 @@ use staticdb_store::{Address, Changes, Error, Version};
 pub struct Collection<T> {
     pub(crate) store: staticdb_store::Collection,
     record: PhantomData<fn() -> T>,
-}
-
-/// What has to be true right before a struct is saved.
-pub(crate) enum Check {
-    Nothing,
-    IsNew,
-    Is(Version),
 }
 
 impl<T: Record> Collection<T> {
@@ -314,13 +307,7 @@ impl<T: Record> Collection<T> {
     pub(crate) fn add(&self, changes: &mut Changes, record: &T, check: Check) -> Result<(), Error> {
         let bytes = to_bytes(record)?;
         let address = T::in_store(record.address())?;
-        // The check comes first, so the struct is never saved without it.
-        match check {
-            Check::Nothing => {}
-            Check::IsNew => changes.check_new(&self.store, address)?,
-            Check::Is(version) => changes.check(&self.store, address, version)?,
-        }
-        changes.set(&self.store, address, bytes)
+        changes.set_if(&self.store, address, bytes, check)
     }
 
     /// Reads the struct at this address, changes it, and adds it to a commit.

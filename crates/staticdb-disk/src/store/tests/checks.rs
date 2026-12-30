@@ -684,6 +684,10 @@ fn there_is_a_limit_for_checks() {
     assert!((17_000..18_000).contains(&count), "{count}");
     let error = checks.add("key", None).unwrap_err();
     assert!(matches!(error, Error::TooLarge(_)));
+    // There is room for exactly as many again.
+    checks.remove_last();
+    checks.add(format!("key{:017}", count - 1), None).unwrap();
+    assert!(checks.add("key", None).is_err());
     assert_eq!(checks.keys().count(), count);
 
     let disk = FakeDisk::new(1);
