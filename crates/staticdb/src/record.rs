@@ -34,7 +34,9 @@ use crate::key::KeyName;
 /// ```
 ///
 /// Fields can have every type that serde knows. A `Vec<u8>` is saved as a list of numbers, which takes
-/// up to twice as much room, so large ones are better in [`Files`](crate::Files).
+/// up to twice as much room, so large ones are better in [`Files`](crate::Files). Python reads it as `bytes`
+/// if it is a field of the struct itself. Deeper inside, like in a list or in another struct, that needs the
+/// crate `serde_bytes`.
 ///
 /// # When a struct changes
 ///
