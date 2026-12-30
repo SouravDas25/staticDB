@@ -62,7 +62,7 @@ pub struct Status {
     pub fill: Fill,
     /// How many commits and uploads were refused because the store was full.
     pub refused: u64,
-    /// How many keys have a value over 256 KiB.
+    /// How many keys have a value over 255 KB.
     pub large_values: usize,
     /// How many sorted tables wait to be merged. With more than 8, commits are slowed down.
     pub unmerged_tables: usize,

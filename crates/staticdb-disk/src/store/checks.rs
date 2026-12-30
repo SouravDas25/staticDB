@@ -52,7 +52,7 @@ impl Checks {
         let size = self.size + CHECK_HEAD + key.len();
         if size > MAX_CHECKS {
             return Err(Error::TooLarge(
-                "one commit can have at most 1 MiB of checks",
+                "one commit can have at most 1 MB of checks",
             ));
         }
         self.size = size;
