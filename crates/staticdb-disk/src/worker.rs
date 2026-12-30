@@ -1021,7 +1021,7 @@ fn run(store: &mut store::Store, background: &Background, counters: &Counters, q
 /// Takes the commits from the front of the queue that fit into one group. Those that need
 /// room in a full store will be refused.
 fn next_group(store: &store::Store, jobs: &mut VecDeque<Job>) -> Vec<(Waiting, QueuePlace)> {
-    let mut group = Vec::new();
+    let mut group = Vec::with_capacity(jobs.len());
     let mut size = 0;
     while let Some(Job::Commit(waiting, _)) = jobs.front() {
         size += ENTRY_HEAD + waiting.changes.size();

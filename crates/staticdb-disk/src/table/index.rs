@@ -86,7 +86,12 @@ impl Index {
         const SHORT: Problem = "a table's index is cut off";
         let mut input = Input(bytes);
         let count = input.short().ok_or(SHORT)?;
-        let mut index = Self::default();
+        // Each entry has at least 9 bytes. If the number is damaged, it can be far too high.
+        let most = input.0.len() / 9;
+        let mut index = Self {
+            hashes: Vec::with_capacity(usize::try_from(count).unwrap_or(most).min(most)),
+            ..Self::default()
+        };
         let mut next_block = 0;
         for _ in 0..count {
             let skipped = input.short().ok_or(SHORT)?;
@@ -212,6 +217,10 @@ mod tests {
             assert!(Index::read(&bytes[..cut], 8).is_err(), "cut {cut}");
         }
         assert!(Index::read(&[&bytes[..], &[0]].concat(), 8).is_err());
+        // It says that it has very many entries, but there are none. That must not take any memory.
+        let mut empty = Vec::new();
+        write_short(&mut empty, u64::MAX);
+        assert!(Index::read(&empty, 8).is_err());
         for at in 0..bytes.len() {
             for value in [0, 1, 0x7F, 0xFF] {
                 let mut bad = bytes.clone();
