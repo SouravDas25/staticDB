@@ -32,8 +32,8 @@ import contextlib
 import dataclasses
 import io
 import os
-from collections.abc import Callable, Iterator, Mapping
-from typing import Any, BinaryIO, Generic, NamedTuple, TypeVar, get_type_hints
+from collections.abc import Callable, Iterator, Mapping, Set
+from typing import Annotated, Any, BinaryIO, Generic, NamedTuple, TypeVar, get_type_hints
 
 import msgspec
 
@@ -114,6 +114,7 @@ class _Objects(Generic[T]):
 
     # The value of each field stays as it is, byte by byte.
     fields = msgspec.msgpack.Decoder(dict[str, msgspec.Raw])
+    numbers = msgspec.msgpack.Decoder(list[Annotated[int, msgspec.Meta(ge=0, le=255)]])
 
     def __init__(self, of: type[T]) -> None:
         if not (isinstance(of, type) and dataclasses.is_dataclass(of)):
@@ -121,6 +122,7 @@ class _Objects(Generic[T]):
         hints = get_type_hints(of)
         self.of = of
         self.types = {field.name: hints[field.name] for field in dataclasses.fields(of)}
+        self.bytes = {name for name, type_ in self.types.items() if type_ in (bytes, bytes | None)}
         self.decoder = msgspec.msgpack.Decoder(of)
 
     def key(self, name: str | None) -> tuple[str, Any] | None:
@@ -130,21 +132,35 @@ class _Objects(Generic[T]):
             raise TypeError(f"{self.of.__name__} has no field {name}")
         return name, self.types[name]
 
-    def to_bytes(self, object: T | dict[str, Any]) -> bytes:
+    def to_bytes(self, object: T | dict[str, Any], lists: Set[str] = frozenset()) -> bytes:
         try:
             data = msgspec.msgpack.encode(object)
         except (TypeError, ValueError, OverflowError, RecursionError) as error:
             raise StructError(str(error)) from error
         # Python does not check types. Without this, it could be saved, but never read again.
-        self.from_bytes(data)
+        self.from_bytes(data, lists)
         return data
 
-    def from_bytes(self, data: bytes) -> T:
-        return _read(self.decoder, data)
+    def from_bytes(self, data: bytes, lists: Set[str] | None = None) -> T:
+        """Rust saves a `Vec<u8>` as a list of numbers. The fields in `lists` can be one, by default all that
+        are bytes."""
+        try:
+            return _read(self.decoder, data)
+        except StructError:
+            lists = self.bytes if lists is None else lists
+            fields = _read(self.fields, data) if lists else {}
+            found = {}
+            for name in lists & fields.keys():
+                with contextlib.suppress(msgspec.MsgspecError):
+                    found[name] = bytes(self.numbers.decode(fields[name]))
+            if not found:
+                raise
+        return _read(self.decoder, msgspec.msgpack.encode({**fields, **found}))
 
     def change(self, data: bytes, set: Mapping[str, Any]) -> bytes:
         """Changes only these fields. Also those that the class does not know are kept."""
-        return self.to_bytes({**_read(self.fields, data), **set})
+        # Only what is there already can be from Rust.
+        return self.to_bytes({**_read(self.fields, data), **set}, self.bytes - set.keys())
 
 
 class _Stored(Generic[T]):

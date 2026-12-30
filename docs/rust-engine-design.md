@@ -219,7 +219,7 @@ file of every SSD says who has what. In memory, that is a table with 4 bytes for
 all. Reads and commits only look there and never ask the strategy. So any strategy is safe, also round
 robin. A test does that.
 
-Finding the disk costs one hash and one lookup.
+Finding the disk costs one hash and one lookup. A database with a single folder needs no hash for that.
 
 ### Nothing moves between SSDs
 
@@ -661,9 +661,10 @@ The package `staticdb` saves objects of dataclasses, which need no marks. What i
 [New functions in Python](#new-functions-in-python).
 
 - **Rust and Python read the same objects.** Both save MessagePack with the names of the fields, and a test in
-  each of them has the same fixed bytes. One thing differs: a field of type `bytes` in Python is a
-  `Vec<u8>` with `serde_bytes` in Rust. Both can open the same collection if the names and types of its keys and
-  what it holds are the same.
+  each of them has the same fixed bytes. One thing differs: Python saves `bytes` as real bytes, and Rust saves a
+  `Vec<u8>` or `[u8; N]` as a list of numbers. Rust reads both. Python does too, but only for the fields of the object
+  itself: if an object does not fit, it makes bytes of these lists and tries again. Deeper inside, Rust needs
+  `serde_bytes`. Both can open the same collection if the names and types of its keys and what it holds are the same.
 - **What could not be read is not saved.** Python does not check the types of fields. So everything that saves an
   object reads its bytes once before that, and gives a `StructError` if they do not fit the dataclass.
 - **Keys are checked right away,** also for a list. Their type has to be exactly the one of the collection, so
@@ -887,8 +888,9 @@ with staticdb.open("my-data") as db:
   gives the next object. A list never ends early without an error.
 - **A transaction works only inside of its `with` block.** After that, using it is an error, also for a thread that is too
   late. Each object can be changed only once in it.
-- **An open file is written to the disk right away,** also in a transaction. Before that, `insert` looks if there is one
-  already. So nobody waits for a large file that cannot be saved anyway.
+- **An open file is written to the disk right away,** also in a transaction. Before that, the transaction looks
+  if the file fits in it, and `insert` if there is one already. So nobody waits for a large file that cannot be saved
+  anyway.
 - **New errors:** `ExistsError` from `insert`, and `NotFoundError` from `update`.
 - `Key`, `PartitionKey`, `Address`, `Changes`, `Upload`, `create_collection`, `create_files` and `delete_collection` are
   gone. The last one is `db.drop("orders")` now.

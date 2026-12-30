@@ -176,7 +176,8 @@ impl Files {
         size: Option<u64>,
         is_new: bool,
     ) -> Result<(), Error> {
-        // The commit checks this again. But then all of the file would have been written for nothing.
+        // All of this is checked again later. But then all of the file would have been written for nothing.
+        changes.can_change(&self.0, address)?;
         if is_new && self.0.exists(address).await? {
             return Err(Error::Exists);
         }
