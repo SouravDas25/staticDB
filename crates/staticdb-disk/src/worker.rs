@@ -10,7 +10,7 @@ mod tests;
 use std::collections::VecDeque;
 use std::io;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -91,8 +91,9 @@ enum Job {
     /// It has a place in the queue until it is saved.
     Commit(Waiting, QueuePlace),
     Compact(Answered<()>),
-    /// Something was refused because there is too little room, so look for more.
-    MakeRoom,
+    /// Something was refused because there is too little room, so look for more. It has
+    /// [`Store::is_asked`], to take it back.
+    MakeRoom(Arc<AtomicBool>),
     /// Merging is as far as it can get without what is in memory: a full table that is not
     /// saved yet, or deletes that would make room.
     SaveEarly,
@@ -112,6 +113,8 @@ pub struct Store {
     reads: Semaphore,
     shared: Arc<Shared>,
     counters: Arc<Counters>,
+    /// Whether a [`Job::MakeRoom`] waits in the queue.
+    is_asked: Arc<AtomicBool>,
     recovery: Recovery,
     /// Ends when all threads have finished and the folder is unlocked.
     closed: sync::Mutex<Option<oneshot::Receiver<()>>>,
@@ -175,6 +178,7 @@ impl Store {
             reads: Semaphore::new(QUEUE),
             shared,
             counters,
+            is_asked: Arc::default(),
             recovery,
             closed: sync::Mutex::new(Some(closed)),
         })
@@ -270,7 +274,10 @@ impl Store {
     /// Notes that something did not fit, and looks for room.
     pub fn was_refused(&self) {
         self.counters.refused.fetch_add(1, Ordering::Relaxed);
-        let _ = self.jobs.send(Job::MakeRoom);
+        // One job is enough for everybody, and commits on both sides of it cannot share a flush.
+        if !self.is_asked.swap(true, Ordering::AcqRel) {
+            let _ = self.jobs.send(Job::MakeRoom(Arc::clone(&self.is_asked)));
+        }
     }
 
     /// From now on, only objects for which this function gives `true` are needed. The others are removed
@@ -1055,7 +1062,10 @@ fn do_job(store: &mut store::Store, background: &Background, job: Job) {
                 }
             }
         }
-        Job::MakeRoom => {
+        Job::MakeRoom(is_asked) => {
+            // This comes first. Whoever asked before it is seen below, and whoever asks after it
+            // gets a job of their own.
+            is_asked.swap(false, Ordering::AcqRel);
             save_early_if_worth(store, saver);
             // If looking for free space has failed before, it is tried again.
             merger.wake();
