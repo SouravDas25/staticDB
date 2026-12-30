@@ -219,7 +219,7 @@ file of every SSD says who has what. In memory, that is a table with 4 bytes for
 all. Reads and commits only look there and never ask the strategy. So any strategy is safe, also round
 robin. A test does that.
 
-Finding the disk costs one hash and one lookup.
+Finding the disk costs one hash and one lookup. A database with a single folder needs no hash for that.
 
 ### Nothing moves between SSDs
 
