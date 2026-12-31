@@ -9,6 +9,7 @@ pub mod fake;
 #[cfg(test)]
 mod tests;
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -106,6 +107,31 @@ impl From<WriteError> for io::Error {
             WriteError::Write(error) | WriteError::Flush(error) => error,
         }
     }
+}
+
+/// Why nothing can be written any more: an earlier flush failed, and the store has to be opened again.
+///
+/// It is the payload of the `io::Error` that everything gives from then on, so that those who only
+/// see the error can tell that it is not a new problem of their own.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an earlier flush failed")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// The error that everything gives once an earlier flush has failed.
+pub fn stopped() -> io::Error {
+    io::Error::other(Stopped)
+}
+
+/// Whether this error only says that an earlier flush failed.
+pub fn is_stopped(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Stopped>())
 }
 
 /// Makes a file with these contents. It gets its name once it is complete, and replaces

@@ -31,7 +31,7 @@ use crate::store::{
 };
 use crate::stream::{DiskJob, ValueStream, no_answer, start_job};
 use crate::wal::Recovery;
-use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing};
+use staticdb_files::{Disk, Flushed, PageFile, Place, Unflushed, Writing, is_stopped};
 use staticdb_types::{ClearingNo, CommitNo, Error, Key, Version};
 
 /// How many commits can wait, and how many reads. Past that, callers wait for a place in the
@@ -701,6 +701,10 @@ fn newest_wanted(compactions: &Compactions) -> Option<CommitNo> {
 
 /// Answers everyone who waits for a commit up to this one. While the store is closing, work can fail
 /// only because of that. So nobody is told about it then, and [`EndCompactions`] ends the waiting.
+///
+/// If the work failed only because an earlier flush had stopped the store, those who wait get
+/// [`Error::Unavailable`], like everybody else from now on. If the flush of the work itself failed, its
+/// own error is kept, because that is the only place where the reason is told.
 fn answer(
     shared: &Shared,
     compactions: &Compactions,
@@ -710,7 +714,10 @@ fn answer(
     if result.is_err() && shared.is_closing() {
         return;
     }
-    let result = result.map_err(|error| Error::Io(Arc::clone(error)));
+    let result = result.map_err(|error| match is_stopped(error) {
+        true => Error::Unavailable,
+        false => Error::Io(Arc::clone(error)),
+    });
     let mut waiting = lock(compactions);
     for (_, reply) in waiting
         .replies

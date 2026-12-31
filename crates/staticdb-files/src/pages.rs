@@ -23,7 +23,7 @@ use std::io;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::disk::{Disk, DiskFile, WriteError, create_complete, random};
+use crate::disk::{Disk, DiskFile, WriteError, create_complete, random, stopped};
 use crate::groups::{FileHeader, FileKind};
 use crate::slots::{SlotMap, Slots};
 use staticdb_types::Error;
@@ -227,7 +227,7 @@ impl Pages {
                 return Ok(slots);
             }
             if self.slots.is_closed() {
-                return Err(io::Error::other("an earlier flush failed"));
+                return Err(stopped());
             }
             let file = self.file();
             // Another thread may have made it longer in the meantime.
@@ -286,8 +286,7 @@ impl Pages {
         let flusher = self.flusher.lock();
         let mut flusher = flusher.unwrap_or_else(PoisonError::into_inner);
         if flusher.has_failed {
-            let error = io::Error::other("an earlier flush failed");
-            return Err(WriteError::Flush(error));
+            return Err(WriteError::Flush(stopped()));
         }
         match flusher.file.flush() {
             Ok(()) => Ok(Flushed::new()),

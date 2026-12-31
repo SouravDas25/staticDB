@@ -21,7 +21,7 @@ use crate::table::{Builder, Entry, Heads, Table, UnflushedTable};
 use crate::{compaction, wal};
 use staticdb_files::{
     Disk, Flushed, PageFile, Pages, Place, Room, SaveError, Unflushed, WriteError, Writing,
-    room_for,
+    room_for, stopped,
 };
 use staticdb_types::{
     Bound, ClearingNo, CommitNo, Error, HashedKey, Key, KeyHash, KeyHasher, Version,
@@ -525,7 +525,7 @@ impl Shared {
 
     pub(super) fn check_running(&self) -> io::Result<()> {
         match self.is_stopped() {
-            true => Err(io::Error::other("an earlier flush failed")),
+            true => Err(stopped()),
             false => Ok(()),
         }
     }

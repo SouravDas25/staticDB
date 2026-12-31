@@ -19,7 +19,8 @@ mod slots;
 #[cfg(any(test, feature = "testing"))]
 pub use disk::fake;
 pub use disk::{
-    Disk, DiskFile, Lock, RealDisk, WriteError, create_complete, delete_unfinished, random,
+    Disk, DiskFile, Lock, RealDisk, Stopped, WriteError, create_complete, delete_unfinished,
+    is_stopped, random, stopped,
 };
 pub use groups::{FileHeader, FileKind, GROUP_HEAD, Group, HEADER, Marker, write_group};
 pub use log::{Log, LogId, SaveError};

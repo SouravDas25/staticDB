@@ -6,6 +6,7 @@ mod space;
 mod streams;
 mod versions;
 
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -485,6 +486,107 @@ async fn a_compaction_gets_no_disk_error_from_a_closing_store() {
     assert_eq!(result.try_recv().unwrap_err(), TryRecvError::Empty);
     drop(saver);
     assert_eq!(result.try_recv().unwrap_err(), TryRecvError::Closed);
+}
+
+/// The flush of a commit fails while somebody waits for a compaction. The store stops, and the merger fails
+/// only because of that. Whoever waits gets `Unavailable`, like the next call of `compact` does, and not a
+/// disk error that hides why.
+#[tokio::test]
+async fn a_compaction_is_told_that_the_store_stopped() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL);
+    let shared = Arc::clone(store.shared());
+    // The merger has a sorted table to work on, and the saver nothing to do.
+    store.commit(&[set("a", vec![1])]).unwrap();
+    store.save_early().unwrap();
+    shared.save_full_table().unwrap();
+    store.commit(&[set("b", vec![1])]).unwrap();
+    store.save_early().unwrap();
+    shared.save_full_table().unwrap();
+
+    let compactions = Compactions::default();
+    let (reply, result) = oneshot::channel();
+    lock(&compactions).replies.push((store.last_saved(), reply));
+    let merger = start_merger(&shared, &Arc::new(Queue::new(QUEUE)), &compactions).unwrap();
+
+    // The merger is held up while it writes, and somebody is waiting. Then a flush fails, as the flush of
+    // a commit can, and the store stops.
+    let held = disk.hold_only(&[Work::Write]);
+    merger.signal.wake();
+    wait_for("it writes", || disk.waiting() > 0).await;
+    disk.plan(Fault::Fail(1));
+    assert!(matches!(shared.flush(), Err(Error::NotSaved(_))));
+    assert!(shared.is_stopped());
+    drop(held);
+    merger.signal.wait_a_round();
+    let first = wait_for_answer(result).await;
+    assert!(matches!(&first, Ok(Err(Error::Unavailable))), "{first:?}");
+    // The next call says the same.
+    let (reply, next) = oneshot::channel();
+    lock(&compactions).replies.push((store.last_saved(), reply));
+    merger.signal.wake();
+    assert!(matches!(
+        wait_for_answer(next).await,
+        Ok(Err(Error::Unavailable))
+    ));
+    drop(merger);
+}
+
+/// The flush of the compaction itself fails. Then whoever waits gets that error, because it is the only place
+/// where the reason is told. The next call says that the store has stopped.
+#[tokio::test]
+async fn a_compaction_keeps_the_error_of_its_own_flush() {
+    let disk = FakeDisk::new(1);
+    let (mut store, _) = open(&disk, SMALL);
+    let shared = Arc::clone(store.shared());
+    // The merger has a sorted table to work on.
+    store.commit(&[set("a", vec![1])]).unwrap();
+    store.save_early().unwrap();
+    shared.save_full_table().unwrap();
+    store.commit(&[set("b", vec![1])]).unwrap();
+    store.save_early().unwrap();
+    shared.save_full_table().unwrap();
+
+    let compactions = Compactions::default();
+    let (reply, result) = oneshot::channel();
+    lock(&compactions).replies.push((store.last_saved(), reply));
+    let merger = start_merger(&shared, &Arc::new(Queue::new(QUEUE)), &compactions).unwrap();
+
+    // The merger is held up at its flush, so that the flush of its own tables is the one that fails.
+    let held = disk.hold_only(&[Work::Flush]);
+    merger.signal.wake();
+    wait_for("it flushes", || disk.waiting() > 0).await;
+    disk.plan(Fault::Fail(1));
+    drop(held);
+    wait_for("the store has stopped", || shared.is_stopped()).await;
+    let first = wait_for_answer(result).await;
+    assert!(matches!(&first, Ok(Err(Error::Io(_)))), "{first:?}");
+    // The next call says that the store has stopped.
+    let (reply, next) = oneshot::channel();
+    lock(&compactions).replies.push((store.last_saved(), reply));
+    merger.signal.wake();
+    assert!(matches!(
+        wait_for_answer(next).await,
+        Ok(Err(Error::Unavailable))
+    ));
+    drop(merger);
+}
+
+/// Waits until the one who waits for a compaction gets an answer.
+async fn wait_for_answer(
+    mut result: oneshot::Receiver<Result<(), Error>>,
+) -> Result<Result<(), Error>, TryRecvError> {
+    let answer = RefCell::new(result.try_recv());
+    let result = RefCell::new(result);
+    wait_for("it answers", || {
+        // The answer may have come before this looked, and then there is nothing left to get.
+        if matches!(&*answer.borrow(), Err(TryRecvError::Empty)) {
+            *answer.borrow_mut() = result.borrow_mut().try_recv();
+        }
+        !matches!(&*answer.borrow(), Err(TryRecvError::Empty))
+    })
+    .await;
+    answer.into_inner()
 }
 
 /// Trying again makes no sense until something has changed. The background threads must not keep each other
