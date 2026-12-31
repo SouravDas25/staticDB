@@ -10,7 +10,8 @@ pub(crate) const VALUE_TOO_LARGE: Error = Error::TooLarge("the value is too larg
 /// The error if a thread was gone before it gave an answer. What it should have saved may be
 /// there or not.
 pub(crate) fn no_answer() -> Error {
-    Error::ResultUnknown(Arc::new(io::Error::other(
-        "a thread of the database stopped",
-    )))
+    Error::ResultUnknown {
+        store: None,
+        error: Arc::new(io::Error::other("a thread of the database stopped")),
+    }
 }

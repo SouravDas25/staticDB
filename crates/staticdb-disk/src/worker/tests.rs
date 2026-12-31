@@ -323,7 +323,7 @@ fn a_failed_flush_is_reported_to_everyone_who_waits() {
     for mut result in results {
         assert!(matches!(
             result.try_recv().unwrap(),
-            Err(Error::ResultUnknown(_))
+            Err(Error::ResultUnknown { .. })
         ));
     }
 }
@@ -347,7 +347,7 @@ async fn a_stopped_store_can_still_be_read() {
 
     disk.plan(Fault::Fail(2));
     let unknown = store.commit(b.clone()).await;
-    assert!(matches!(unknown, Err(Error::ResultUnknown(_))));
+    assert!(matches!(unknown, Err(Error::ResultUnknown { .. })));
     let refused = store.commit(b).await;
     assert!(matches!(refused, Err(Error::Unavailable)));
     assert_eq!(store.get("a").await.unwrap().unwrap()[..], [1]);
@@ -515,7 +515,7 @@ async fn a_compaction_is_told_that_the_store_stopped() {
     merger.signal.wake();
     wait_for("it writes", || disk.waiting() > 0).await;
     disk.plan(Fault::Fail(1));
-    assert!(matches!(shared.flush(), Err(Error::NotSaved(_))));
+    assert!(matches!(shared.flush(), Err(Error::NotSaved { .. })));
     assert!(shared.is_stopped());
     drop(held);
     merger.signal.wait_a_round();
@@ -560,7 +560,7 @@ async fn a_compaction_keeps_the_error_of_its_own_flush() {
     drop(held);
     wait_for("the store has stopped", || shared.is_stopped()).await;
     let first = wait_for_answer(result).await;
-    assert!(matches!(&first, Ok(Err(Error::Io(_)))), "{first:?}");
+    assert!(matches!(&first, Ok(Err(Error::Io { .. }))), "{first:?}");
     // The next call says that the store has stopped.
     let (reply, next) = oneshot::channel();
     lock(&compactions).replies.push((store.last_saved(), reply));
@@ -631,7 +631,7 @@ async fn commits_work_again_after_the_disk_does() {
         disk.fail_growth(number > 5);
         match commit(number).await {
             Ok(_) => number += 1,
-            Err(Error::NotSaved(_)) => refused += 1,
+            Err(Error::NotSaved { .. }) => refused += 1,
             Err(error) => panic!("{error}"),
         }
         assert!(number < 100);

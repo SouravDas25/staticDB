@@ -252,7 +252,10 @@ async fn commits_wait_until_it_is_decided() {
             .await
             .unwrap();
         if fails {
-            assert!(matches!(deleted, Err(Error::NotSaved(_))), "{deleted:?}");
+            assert!(
+                matches!(deleted, Err(Error::NotSaved { .. })),
+                "{deleted:?}"
+            );
             saved.unwrap();
             assert_eq!(value(&orders, (&user, "one")).await.unwrap(), b"new");
         } else {
@@ -315,7 +318,7 @@ async fn nobody_waits_for_a_commit_that_stands_still() {
     assert!(second.as_mut().poll(&mut context).is_pending());
     drop(gate);
     let result = timeout(LIMIT, delete).await.unwrap();
-    assert!(matches!(result, Err(Error::NotSaved(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::NotSaved { .. })), "{result:?}");
 
     let delete = timeout(LIMIT, database.delete_collection("orders"));
     assert!(delete.await.unwrap().unwrap());
@@ -363,7 +366,10 @@ async fn nothing_is_confirmed_that_a_missing_disk_could_delete() {
         database.commit(both.clone()).await.unwrap();
         disks[bad].plan(Fault::Fail(step));
         let result = database.delete_collection("orders").await;
-        assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(Error::ResultUnknown { .. })),
+            "{result:?}"
+        );
         assert_deleted(orders.get((&user, "one")).await);
         assert_deleted(database.commit(both).await);
         assert!(database.collection("orders").is_none());
@@ -430,7 +436,10 @@ async fn an_unknown_result_can_be_finished() {
         }
         disks[1].plan(Fault::Fail(8));
         let result = database.delete_collection("orders").await;
-        assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(Error::ResultUnknown { .. })),
+            "{result:?}"
+        );
         sleep(Duration::from_millis(20)).await;
         for store_no in [1, 2] {
             assert_eq!(everything(&database.shared(store_no)).len(), 1);
@@ -468,12 +477,15 @@ async fn a_collection_that_was_not_finished_can_be_deleted() {
         let database = open(&disks, Options::default()).await.unwrap();
         disks[1].plan(Fault::Fail(1));
         let result = database.create_collection("orders", &PLAIN).await;
-        assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(Error::ResultUnknown { .. })),
+            "{result:?}"
+        );
         assert!(database.collection("orders").is_none());
         if !is_finished {
             disks[0].plan(Fault::Fail(1));
             let result = database.delete_collection("orders").await;
-            assert!(matches!(result, Err(Error::NotSaved(_))), "{result:?}");
+            assert!(matches!(result, Err(Error::NotSaved { .. })), "{result:?}");
             assert!(database.collection("orders").is_none());
         }
         assert!(database.delete_collection("orders").await.unwrap());
@@ -732,8 +744,8 @@ fn deleting_can_fail_anywhere() {
                 seen[3] += world.seen.unclear;
                 match result {
                     Ok(true) => seen[0] += 1,
-                    Err(Error::NotSaved(_)) => seen[1] += 1,
-                    Err(Error::ResultUnknown(_)) => seen[2] += 1,
+                    Err(Error::NotSaved { .. }) => seen[1] += 1,
+                    Err(Error::ResultUnknown { .. }) => seen[2] += 1,
                     // It was the log or a table.
                     Err(Error::Unavailable) => {}
                     result => panic!("{result:?}"),

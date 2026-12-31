@@ -101,7 +101,10 @@ impl Router {
         };
         let thread = thread::Builder::new().name("staticdb-collections".to_owned());
         let started = thread.spawn(work);
-        started.map_err(|error| Error::NotSaved(Arc::new(error)))?;
+        started.map_err(|error| Error::NotSaved {
+            store: None,
+            error: Arc::new(error),
+        })?;
         result.await.map_err(|_| no_answer())?
     }
 

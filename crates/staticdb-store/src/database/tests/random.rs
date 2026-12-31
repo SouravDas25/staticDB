@@ -409,11 +409,11 @@ impl World {
         let needs_room = changed.values().any(Option::is_some);
         match database.commit(changes).await {
             Err(Error::Unavailable) if is_unclear => self.seen.unclear += 1,
-            Ok(()) | Err(Error::ResultUnknown(_)) if is_unclear => {
+            Ok(()) | Err(Error::ResultUnknown { .. }) if is_unclear => {
                 panic!("the collection can be deleted already")
             }
             Err(Error::Changed | Error::Exists) if !holds => self.seen.changed += 1,
-            Ok(()) | Err(Error::ResultUnknown(_)) if !holds => {
+            Ok(()) | Err(Error::ResultUnknown { .. }) if !holds => {
                 panic!("it was based on something else")
             }
             Ok(()) => {
@@ -428,13 +428,13 @@ impl World {
                 }
                 apply(&mut self.sure, changed);
             }
-            Err(Error::ResultUnknown(_)) => {
+            Err(Error::ResultUnknown { .. }) => {
                 self.seen.unknown += 1;
                 self.maybe.push(changed);
             }
             // Nothing has changed. Deleting always works.
             Err(Error::StoreFull(_)) if needs_room => self.seen.full += 1,
-            Err(Error::NotSaved(_) | Error::Io(_)) => self.seen.refused += 1,
+            Err(Error::NotSaved { .. } | Error::Io { .. }) => self.seen.refused += 1,
             Err(Error::Unavailable) => {
                 self.seen.refused += 1;
                 // Its disk is missing or has failed before.
@@ -462,8 +462,8 @@ impl World {
                 }
                 apply(&mut self.sure, changed);
             }
-            Err(Error::ResultUnknown(_)) => self.maybe.push(changed),
-            Err(Error::NotSaved(_) | Error::Io(_) | Error::Unavailable) => {}
+            Err(Error::ResultUnknown { .. }) => self.maybe.push(changed),
+            Err(Error::NotSaved { .. } | Error::Io { .. } | Error::Unavailable) => {}
             Err(error) => panic!("{error}"),
         }
     }

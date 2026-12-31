@@ -215,7 +215,7 @@ impl Manifest {
     /// Replaces the file with a new one that has only the current list.
     fn write_again(&mut self) -> Result<(), SaveError> {
         let not_saved = |error| match error {
-            Error::Io(error) => SaveError::NotSaved(io::Error::new(error.kind(), error)),
+            Error::Io { error, .. } => SaveError::NotSaved(io::Error::new(error.kind(), error)),
             error => SaveError::NotSaved(io::Error::other(error)),
         };
         let (log, contents) = read(&*self.disk, self.store_no).map_err(not_saved)?;
@@ -641,7 +641,7 @@ mod tests {
             bad[at] ^= 1;
             disk.overwrite(MANIFEST, &bad);
             let error = manifest.change(&changes).unwrap_err();
-            assert!(matches!(error, SaveError::NotSaved(_)), "{error:?}");
+            assert!(matches!(error, SaveError::NotSaved { .. }), "{error:?}");
             assert_eq!(disk.read(MANIFEST).len(), good.len());
         }
         disk.overwrite(MANIFEST, &good);

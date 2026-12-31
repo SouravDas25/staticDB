@@ -266,7 +266,7 @@ async fn a_stopped_store_can_still_be_listed() {
     store.commit(set("b", vec![2])).await.unwrap();
     disk.plan(Fault::Fail(2));
     let unknown = store.commit(set("c", vec![3])).await;
-    assert!(matches!(unknown, Err(Error::ResultUnknown(_))));
+    assert!(matches!(unknown, Err(Error::ResultUnknown { .. })));
     assert!(store.status().is_stopped);
     let mut found = list(&store, &everything()).await.unwrap();
     found.sort_by(|(a, _), (b, _)| a.cmp(b));

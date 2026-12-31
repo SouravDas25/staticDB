@@ -23,12 +23,19 @@ pub enum Error {
     Struct(Arc<str>),
     /// The stream that a value should come from could not be read. Nothing changed.
     Input(Arc<io::Error>),
-    /// Writing failed and nothing changed. It is safe to try again.
-    NotSaved(Arc<io::Error>),
+    /// Writing failed and nothing changed. It is safe to try again. If it is about one store, `store`
+    /// is its number, so that the error says which disk to look at.
+    NotSaved {
+        store: Option<u32>,
+        error: Arc<io::Error>,
+    },
     /// The commit may or may not have been saved, or the collection may or may not be there. Opening
     /// the database again settles the question. Until then, the store that a commit is for refuses
-    /// new ones.
-    ResultUnknown(Arc<io::Error>),
+    /// new ones. If it is about one store, `store` is its number.
+    ResultUnknown {
+        store: Option<u32>,
+        error: Arc<io::Error>,
+    },
     /// The commit is based on a version of an object that is not the current one any more. Nothing
     /// changed. After reading the object again, the change can be made and tried again.
     Changed,
@@ -58,8 +65,12 @@ pub enum Error {
         /// What is wrong.
         problem: &'static str,
     },
-    /// Opening, reading or compacting failed because of the operating system or the disk.
-    Io(Arc<io::Error>),
+    /// Opening, reading or compacting failed because of the operating system or the disk. If it is
+    /// about one store, `store` is its number, so that the error says which disk to replace.
+    Io {
+        store: Option<u32>,
+        error: Arc<io::Error>,
+    },
 }
 
 impl Error {
@@ -84,11 +95,18 @@ impl Error {
         self
     }
 
-    /// The same for the store with this number.
+    /// The same for the store with this number. For the errors that have a place for it, the number
+    /// is put there instead, so that it is shown before the text.
     #[doc(hidden)]
     #[must_use]
-    pub fn in_store(self, store_no: u32) -> Self {
-        self.inside(&format!("store {store_no}"))
+    pub fn in_store(mut self, store_no: u32) -> Self {
+        match &mut self {
+            Self::Io { store, .. }
+            | Self::NotSaved { store, .. }
+            | Self::ResultUnknown { store, .. } => *store = Some(store_no),
+            _ => return self.inside(&format!("store {store_no}")),
+        }
+        self
     }
 }
 
@@ -96,7 +114,10 @@ impl From<io::Error> for Error {
     /// A stream can only give an [`io::Error`], so its real error may be inside of that.
     fn from(error: io::Error) -> Self {
         let inner = error.downcast();
-        inner.unwrap_or_else(|error| Self::Io(Arc::new(error)))
+        inner.unwrap_or_else(|error| Self::Io {
+            store: None,
+            error: Arc::new(error),
+        })
     }
 }
 
@@ -107,9 +128,15 @@ impl fmt::Display for Error {
             Self::Config(problem) => f.write_str(problem),
             Self::Struct(problem) => write!(f, "the struct does not fit: {problem}"),
             Self::Input(error) => write!(f, "the value could not be read: {error}"),
-            Self::NotSaved(error) => write!(f, "nothing was saved: {error}"),
-            Self::ResultUnknown(error) => {
-                write!(f, "it may or may not have been saved: {error}")
+            Self::NotSaved { store, error } => {
+                write!(f, "nothing was saved: {}{error}", place(store))
+            }
+            Self::ResultUnknown { store, error } => {
+                write!(
+                    f,
+                    "it may or may not have been saved: {}{error}",
+                    place(store)
+                )
             }
             Self::Changed => f.write_str("nothing was saved, because an object has changed since"),
             Self::Exists => {
@@ -129,7 +156,9 @@ impl fmt::Display for Error {
                 position,
                 problem,
             } => write!(f, "{file} is damaged at byte {position}: {problem}"),
-            Self::Io(error) => write!(f, "the disk could not be used: {error}"),
+            Self::Io { store, error } => {
+                write!(f, "the disk could not be used: {}{error}", place(store))
+            }
         }
     }
 }
@@ -137,11 +166,77 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Input(error)
-            | Self::NotSaved(error)
-            | Self::ResultUnknown(error)
-            | Self::Io(error) => Some(error),
+            Self::Input(error) => Some(error),
+            Self::NotSaved { error, .. }
+            | Self::ResultUnknown { error, .. }
+            | Self::Io { error, .. } => Some(error),
             _ => None,
         }
+    }
+}
+
+/// `store 2: ` if the error is about one store, and nothing otherwise.
+fn place(store: &Option<u32>) -> String {
+    store.map_or_else(String::new, |store| format!("store {store}: "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn io() -> Arc<io::Error> {
+        Arc::new(io::Error::other("the test disk cannot read"))
+    }
+
+    /// Without a store, the text is as before. With one, it is in front of the text.
+    #[test]
+    fn the_store_is_in_the_text_of_disk_errors() {
+        let errors = [
+            Error::Io {
+                store: None,
+                error: io(),
+            },
+            Error::NotSaved {
+                store: None,
+                error: io(),
+            },
+            Error::ResultUnknown {
+                store: None,
+                error: io(),
+            },
+        ];
+        let texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            texts,
+            [
+                "the disk could not be used: the test disk cannot read",
+                "nothing was saved: the test disk cannot read",
+                "it may or may not have been saved: the test disk cannot read",
+            ]
+        );
+        let texts: Vec<String> = errors
+            .iter()
+            .map(|error| error.clone().in_store(2).to_string())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "the disk could not be used: store 2: the test disk cannot read",
+                "nothing was saved: store 2: the test disk cannot read",
+                "it may or may not have been saved: store 2: the test disk cannot read",
+            ]
+        );
+    }
+
+    /// The store is kept when an error is made from another kind, and the source is still the error.
+    #[test]
+    fn the_store_is_kept() {
+        let error = Error::from(io::Error::other("a stream ended")).in_store(3);
+        assert!(matches!(error, Error::Io { store: Some(3), .. }));
+        let source = std::error::Error::source(&error);
+        assert_eq!(
+            source.map(ToString::to_string),
+            Some("a stream ended".to_owned())
+        );
     }
 }

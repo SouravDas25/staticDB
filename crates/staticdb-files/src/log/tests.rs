@@ -207,7 +207,7 @@ fn a_failure_at_every_step() {
                 match save(&mut log, group) {
                     Ok(()) => saved.push(group.clone()),
                     // The next one takes its place, as if it had never been there.
-                    Err(SaveError::NotSaved(_)) => not_saved += 1,
+                    Err(SaveError::NotSaved { .. }) => not_saved += 1,
                     Err(SaveError::Unknown(_)) => {
                         assert!(log.is_stopped() && maybe.is_none());
                         maybe = Some(group.clone());
@@ -269,7 +269,7 @@ fn random_use() {
                             saved += 1;
                         }
                         Err(SaveError::Unknown(_)) => possible.push(next),
-                        Err(SaveError::NotSaved(_) | SaveError::Stopped) => {}
+                        Err(SaveError::NotSaved { .. } | SaveError::Stopped) => {}
                     }
                 }
             }
@@ -395,11 +395,11 @@ fn a_failed_new_file_says_whether_the_old_one_can_go_on() {
     let (mut log, ..) = open(&disk).unwrap();
     // Nothing has changed, so it can be tried again later.
     let result = log.not_replaced(WriteError::Write(error()));
-    assert!(matches!(result, SaveError::NotSaved(_)) && !log.is_stopped());
+    assert!(matches!(result, SaveError::NotSaved { .. }) && !log.is_stopped());
     save(&mut log, b"one").unwrap();
     // The new file may have replaced this one. Whatever is written here could be lost.
     let result = log.not_replaced(WriteError::Flush(error()));
-    assert!(matches!(result, SaveError::NotSaved(_)) && log.is_stopped());
+    assert!(matches!(result, SaveError::NotSaved { .. }) && log.is_stopped());
     assert!(matches!(save(&mut log, b"two"), Err(SaveError::Stopped)));
     assert!(matches!(log.cut_tail(), Err(SaveError::Stopped)));
     assert_eq!(open(&disk).unwrap().1, [b"one"]);

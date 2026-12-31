@@ -38,8 +38,8 @@ impl Told {
         match error {
             Error::Changed => Self::Changed,
             Error::Exists => Self::Exists,
-            Error::NotSaved(_) => Self::NotSaved,
-            Error::ResultUnknown(_) => Self::Unknown,
+            Error::NotSaved { .. } => Self::NotSaved,
+            Error::ResultUnknown { .. } => Self::Unknown,
             Error::Unavailable => Self::Unavailable,
             Error::StoreFull(_) => Self::Full,
             Error::Invalid(_) => Self::Invalid,

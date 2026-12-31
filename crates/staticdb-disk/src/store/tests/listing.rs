@@ -640,7 +640,7 @@ fn a_disk_that_cannot_read_ends_the_list() {
                     assert!(*found == good && count > 5, "{count}");
                     break;
                 }
-                assert!(matches!(result, Err(Error::Io(_))));
+                assert!(matches!(result, Err(Error::Io { .. })));
                 assert_eq!(all_parts(again.shared(), listing).unwrap(), good);
             }
         }

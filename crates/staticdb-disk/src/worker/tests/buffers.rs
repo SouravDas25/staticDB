@@ -467,7 +467,7 @@ async fn a_flush_fails_during_an_upload() {
         let before = disk.flushes();
         drop(held);
         let error = upload.await.unwrap_err();
-        assert!(matches!(error, Error::NotSaved(_)), "{error}");
+        assert!(matches!(error, Error::NotSaved { .. }), "{error}");
         assert_eq!(read.load(Ordering::Relaxed), read_by_then * PART);
         assert_eq!(disk.flushes() - before, 1);
 

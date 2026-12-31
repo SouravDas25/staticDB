@@ -93,7 +93,7 @@ fn the_file_stays_as_long_after_a_failed_commit() {
     // The commit is written, but the flush of the WAL fails.
     disk.plan(Fault::Fail(2));
     let error = store.commit(&[changes]).unwrap_err();
-    assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
+    assert!(matches!(error, Error::ResultUnknown { .. }), "{error}");
     // The merger does this whenever it is woken. Nothing in memory uses the slots any more.
     let size = disk.read("pages.dat").len();
     shared.shrink();
@@ -394,7 +394,7 @@ async fn setting_the_same_limit_again_changes_nothing() {
         let key = format!("key{}", random.below(2500));
         match store.commit(set(&key, vec![1; 9000])).await {
             // So small a reserve can be used up for a moment. Only the limit matters here.
-            Ok(_) | Err(Error::NotSaved(_)) => {}
+            Ok(_) | Err(Error::NotSaved { .. }) => {}
             Err(Error::StoreFull(_)) => {
                 let _ = store.commit(delete(&key)).await;
             }

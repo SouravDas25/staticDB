@@ -976,7 +976,7 @@ fn a_stopped_store_is_certain_of_nothing() {
     let mut bench = Bench::new(UNMERGED);
     bench.disk.plan(Fault::Fail(2));
     let error = commit(&mut bench.store, &[set(key("red", 0), b"1")]).unwrap_err();
-    assert!(matches!(error, Error::ResultUnknown(_)));
+    assert!(matches!(error, Error::ResultUnknown { .. }));
     bench.clear("red");
     assert_eq!(bench.shared().cleared(), ClearingNo(0));
     bench.disk = bench.disk.after_kill();

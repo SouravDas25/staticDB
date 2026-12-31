@@ -716,7 +716,10 @@ fn answer(
     }
     let result = result.map_err(|error| match is_stopped(error) {
         true => Error::Unavailable,
-        false => Error::Io(Arc::clone(error)),
+        false => Error::Io {
+            store: Some(shared.store_no()),
+            error: Arc::clone(error),
+        },
     });
     let mut waiting = lock(compactions);
     for (_, reply) in waiting
@@ -1019,7 +1022,10 @@ fn make_room(store: &store::Store, saver: &Signal) -> Result<(), Error> {
     }
     saver
         .wait_until(|| !store.must_wait())
-        .map_err(Error::NotSaved)
+        .map_err(|error| Error::NotSaved {
+            store: Some(store.shared().store_no()),
+            error,
+        })
 }
 
 /// Slows commits down while merging is behind, more and more the further it is.

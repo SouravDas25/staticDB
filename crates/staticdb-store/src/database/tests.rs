@@ -283,7 +283,7 @@ async fn a_broken_store_does_not_stop_the_others() {
     disks[1].plan(Fault::Fail(2));
     let error = database.commit(set(&plain, &keys[1], *b"new")).await;
     let error = error.unwrap_err();
-    assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
+    assert!(matches!(error, Error::ResultUnknown { .. }), "{error}");
     for key in &keys {
         assert_eq!(value(&plain, key).await.unwrap(), b"old");
     }
@@ -330,7 +330,7 @@ async fn an_unknown_result_is_settled_later() {
         result.unwrap();
         disks[1].plan(Fault::Broken(2));
         let error = database.commit(changes).await.unwrap_err();
-        assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
+        assert!(matches!(error, Error::ResultUnknown { .. }), "{error}");
         // Nobody sees it before that, and nothing else can be written there either.
         assert_eq!(value(&profiles, &user).await, None);
         let error = database.commit(set(&profiles, &user, *b"other")).await;

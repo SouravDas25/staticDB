@@ -391,7 +391,10 @@ fn a_filter_that_cannot_be_read_is_an_error() {
     let (heads, mut file) = (Heads::new(NO_LIMIT), disk_file(&disk));
     // The footer can still be read.
     disk.fail_reads_after(Some(1));
-    assert!(matches!(heads.get(&table, &mut file), Err(Error::Io(_))));
+    assert!(matches!(
+        heads.get(&table, &mut file),
+        Err(Error::Io { .. })
+    ));
     assert_eq!(table.head_reads.load(Ordering::Relaxed), 1);
     disk.fail_reads_after(None);
     assert!(!heads.get(&table, &mut file).unwrap().filter.0.is_empty());
@@ -695,7 +698,7 @@ fn use_slots(seed: u64) -> [u64; 5] {
                         }
                     }
                 }
-                Err(SaveError::NotSaved(_)) => {
+                Err(SaveError::NotSaved { .. }) => {
                     failed += 1;
                     drop(next); // The new table gives its slots back.
                 }
