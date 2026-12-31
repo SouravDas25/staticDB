@@ -403,7 +403,7 @@ async fn a_deleted_collection_ends_its_lists() {
             // It was not deleted after all, so the list can go on.
             disks[0].plan(Fault::Fail(1));
             let result = database.delete_collection("orders").await;
-            assert!(matches!(result, Err(Error::NotSaved(_))), "{result:?}");
+            assert!(matches!(result, Err(Error::NotSaved { .. })), "{result:?}");
             assert_eq!(ids(&rest(&mut list).await.unwrap()), [1, 2, 3, 4, 5, 6, 7]);
         }
         let mut lists = both_lists(&orders);
@@ -559,7 +559,7 @@ async fn a_list_goes_on_after_a_failed_read() {
                     Ok(Some(listed)) => found.push(listed),
                     Ok(None) => break,
                     Err(error) => {
-                        assert!(matches!(error, Error::Io(_)), "{error}");
+                        assert!(matches!(error, Error::Io { .. }), "{error}");
                         // It fails again as long as the disk does.
                         assert!(list.next().await.is_err());
                         has_failed = true;
@@ -713,7 +713,8 @@ async fn damage_ends_a_list() {
     }
     disks[1].overwrite(PAGES, &bytes);
 
-    let database = open_parts(&disks, 1000, some_cache(0)).await;
+    // Without the cache, every read has to go to the disk.
+    let database = open_parts(&disks, 1000, Options::default()).await;
     let orders = database.collection("orders").unwrap();
     assert_eq!(all(&orders, Some((&users[0]).into())).await.len(), 3);
     for of in [Some(Part::from(&users[1])), None] {
@@ -725,6 +726,44 @@ async fn damage_ends_a_list() {
             }
         }
     }
+    database.close().await;
+}
+
+/// If the disk of one store fails, the error of a read says which store it is, like the errors of damage
+/// do. The other store can still be read.
+#[tokio::test]
+async fn a_failing_disk_says_which_store_it_is() {
+    let disks = new_disks(2);
+    let database = open_parts(&disks, 1000, some_cache(0)).await;
+    let users = [1, 2].map(|store_no| key_in(&database, store_no, 0));
+    orders(&database, &users[0], &[10]).await;
+    orders(&database, &users[1], &[20]).await;
+    // So that the objects are only on the disks.
+    database.compact().await.unwrap();
+    database.close().await;
+
+    let database = open_parts(&disks, 1000, some_cache(0)).await;
+    let orders = database.collection("orders").unwrap();
+    fn address(user: &str) -> Address<'_> {
+        Address {
+            partition_key: Some(user.into()),
+            id: 0.into(),
+        }
+    }
+    disks[1].fail_reads_after(Some(0));
+    let error = orders.get(address(&users[1])).await.unwrap_err();
+    assert!(matches!(error, Error::Io { store: Some(2), .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("the disk could not be used: store 2: "),
+        "{error}"
+    );
+    disks[1].fail_reads_after(None);
+    assert_eq!(
+        orders.get(address(&users[0])).await.unwrap().unwrap().len(),
+        10
+    );
     database.close().await;
 }
 

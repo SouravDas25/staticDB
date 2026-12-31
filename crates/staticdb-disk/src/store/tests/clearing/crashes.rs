@@ -92,7 +92,7 @@ impl Run {
         let after = versions_after(&self.sure, &changes, next);
         match commit(&mut self.store, &changes) {
             Ok(_) => self.sure = after,
-            Err(Error::ResultUnknown(_)) => {
+            Err(Error::ResultUnknown { .. }) => {
                 self.maybe = Some(after);
                 return false;
             }

@@ -213,7 +213,7 @@ async fn faults_during_an_upload_lose_nothing() {
                 let found = store.get("key").await.unwrap().unwrap();
                 match &result {
                     Ok(_) => assert_eq!(found[..], new),
-                    Err(Error::ResultUnknown(_)) => {
+                    Err(Error::ResultUnknown { .. }) => {
                         assert!(found[..] == old || found[..] == new);
                         outcomes[2] += 1;
                     }
@@ -299,7 +299,7 @@ async fn a_stopped_store_takes_no_uploads() {
     // The flush of the WAL fails.
     disk.plan(Fault::Fail(2));
     let error = store.commit(uploaded("key", value)).await.unwrap_err();
-    assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
+    assert!(matches!(error, Error::ResultUnknown { .. }), "{error}");
     disk.plan(Fault::None);
     assert!(store.status().is_stopped);
     let error = store.upload(&bytes[..], None).await.unwrap_err();
@@ -628,7 +628,7 @@ async fn a_commit_can_be_tried_again_with_uploaded_values() {
     let changes = uploaded("key", value);
     disk.plan(Fault::Fail(1));
     let error = store.commit(changes.clone()).await.unwrap_err();
-    assert!(matches!(error, Error::NotSaved(_)), "{error}");
+    assert!(matches!(error, Error::NotSaved { .. }), "{error}");
     // Something else could take the slots of the value here, if they were free.
     put(&store, "other", &Random(2).bytes(3 * PART)).await;
     store.commit(changes.clone()).await.unwrap();

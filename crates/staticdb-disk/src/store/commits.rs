@@ -329,7 +329,7 @@ fn saved(group: &[Numbered]) -> impl Iterator<Item = (CommitNo, &Changes)> {
 fn unwritten(error: &Error) -> Error {
     match error {
         // It is certain that this one is not saved, but the store has stopped.
-        Error::ResultUnknown(_) => Error::Unavailable,
+        Error::ResultUnknown { .. } => Error::Unavailable,
         error => error.clone(),
     }
 }

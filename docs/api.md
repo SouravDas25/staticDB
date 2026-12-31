@@ -344,14 +344,14 @@ In Python, all of them are a `staticdb.Error`.
 | `TooLarge` | `TooLargeError` | Something is over its [limit](#limits) | |
 | `Struct` | `StructError` | The object does not fit the struct or class | |
 | `Input` | The exception of the file | The file that is saved could not be read | |
-| `NotSaved` | `NotSavedError` | Writing failed, and nothing has changed | Try again |
-| `ResultUnknown` | `ResultUnknownError` | It may have been saved or not | Open the database again and look |
+| `NotSaved` | `NotSavedError` | Writing failed, and nothing has changed. If it is about one store, the text begins with `store 2: ` | Try again |
+| `ResultUnknown` | `ResultUnknownError` | It may have been saved or not. If it is about one store, the text begins with `store 2: ` | Open the database again and look |
 | `StoreFull` | `StoreFullError` | This store has no room | Delete something, or raise the limit |
 | `Unavailable` | `UnavailableError` | The database is closed, a folder is missing, or a flush has failed | Open it again, with all folders |
 | `Missing` | `MissingError` | A folder of the database was not given | Give all folders |
 | `Locked` | `LockedError` | Somebody else has the database open | Close it there |
 | `Damaged` | `DamagedError` | A file does not contain what was written to it | Use a backup. Everything else can still be read |
-| `Io` | `IoError` | The disk could not be used | |
+| `Io` | `IoError` | The disk could not be used. If it is about one store, the text begins with `store 2: ` | |
 
 That there is no object is not an error of `get`, which gives `None` then.
 

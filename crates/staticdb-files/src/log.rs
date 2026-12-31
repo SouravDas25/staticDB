@@ -214,8 +214,14 @@ impl Log {
 impl From<SaveError> for Error {
     fn from(error: SaveError) -> Self {
         match error {
-            SaveError::NotSaved(error) => Self::NotSaved(Arc::new(error)),
-            SaveError::Unknown(error) => Self::ResultUnknown(Arc::new(error)),
+            SaveError::NotSaved(error) => Self::NotSaved {
+                store: None,
+                error: Arc::new(error),
+            },
+            SaveError::Unknown(error) => Self::ResultUnknown {
+                store: None,
+                error: Arc::new(error),
+            },
             SaveError::Stopped => Self::Unavailable,
         }
     }

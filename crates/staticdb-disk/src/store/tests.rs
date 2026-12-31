@@ -88,7 +88,10 @@ fn prepare(store: &Store, changes: &mut Changes) -> Result<(), Error> {
 fn save_table_if_full(store: &Store) -> Result<(), Error> {
     if store.must_wait() && !store.shared().is_stopped() {
         let result = store.shared().save_full_table();
-        result.map_err(|error| Error::NotSaved(Arc::new(error)))?;
+        result.map_err(|error| Error::NotSaved {
+            store: None,
+            error: Arc::new(error),
+        })?;
     }
     Ok(())
 }
@@ -515,7 +518,7 @@ fn live(seed: u64) -> [u64; COUNTS] {
                                 looked_again += u64::from(told == Told::LookAgain);
                             }
                         }
-                        Err(Error::NotSaved(_)) => not_saved += 1,
+                        Err(Error::NotSaved { .. }) => not_saved += 1,
                         Err(Error::Unavailable) => assert!(store.is_stopped()),
                         Err(error) => panic!("{error}"),
                     }
@@ -538,7 +541,7 @@ fn live(seed: u64) -> [u64; COUNTS] {
                 lists.end(store.shared(), &mut file, |key| gone.is_needed(key));
                 check_lists(store.shared(), &now, |key| gone.is_needed(key));
             }
-            Err(Error::Io(_)) => failed_opens += 1,
+            Err(Error::Io { .. }) => failed_opens += 1,
             Err(error) => panic!("{error}"),
         }
         disk = if disk.power_is_off() || random.chance(50) {
@@ -1321,7 +1324,7 @@ fn a_commit_that_was_not_saved_never_comes_back() {
         let error = store
             .commit(&[set("a", &vec![2; seed as usize * 3])])
             .unwrap_err();
-        assert!(matches!(error, Error::NotSaved(_)));
+        assert!(matches!(error, Error::NotSaved { .. }));
         let (after_cut, _) = open(&disk.after_power_cut(seed), LARGE).unwrap();
         assert_eq!(objects(&after_cut), before, "seed {seed}");
 

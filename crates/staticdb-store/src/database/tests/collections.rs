@@ -215,7 +215,7 @@ impl Story {
         let was_there = match closing.all.get_mut(name) {
             Some((_, _, is_closing)) => {
                 *is_closing = true;
-                if matches!(result, Err(Error::NotSaved(_))) {
+                if matches!(result, Err(Error::NotSaved { .. })) {
                     self.is_saved = false;
                     return self.possible.push(closing);
                 }
@@ -240,7 +240,7 @@ impl Story {
                 self.possible = vec![self.now.clone()];
                 self.usable = self.now.all.clone();
             }
-            Err(Error::ResultUnknown(_)) => self.possible.push(self.now.clone()),
+            Err(Error::ResultUnknown { .. }) => self.possible.push(self.now.clone()),
             Err(error) => panic!("{error}"),
         }
     }
@@ -475,7 +475,7 @@ fn fail_once(count: u64, bad: usize, fault: Fault, seed: u64, seen: &mut [usize;
     disks[bad].plan(fault);
     match story.create(&mut database, "second", &GROUPED) {
         Ok(()) => seen[0] += 1,
-        Err(Error::ResultUnknown(_)) => seen[1] += 1,
+        Err(Error::ResultUnknown { .. }) => seen[1] += 1,
         Err(error) => panic!("{error}"),
     }
     let is_unknown = story.is_unknown("second");
@@ -531,7 +531,10 @@ fn a_list_that_was_seen_stays() {
     let mut database = Quiet::open(&disks, false).unwrap();
     disks[0].plan(Fault::Broken(5));
     let result = database.create("orders", &PLAIN);
-    assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(Error::ResultUnknown { .. })),
+        "{result:?}"
+    );
     let disk = disks[0].after_kill();
     let database = Quiet::open(std::slice::from_ref(&disk), false).unwrap();
     assert_eq!(database.collections().len(), 1);
@@ -598,12 +601,14 @@ fn random_lives(seed: u64) -> [usize; 6] {
                     let kind = story.some_kind(&name, &mut random);
                     match story.create(&mut database, &name, &kind) {
                         Ok(()) => seen[0] += 1,
-                        Err(Error::ResultUnknown(_)) => seen[1] += 1,
+                        Err(Error::ResultUnknown { .. }) => seen[1] += 1,
                         Err(_) => seen[2] += 1,
                     }
                 }
             }
-            Err(Error::Io(_) | Error::NotSaved(_) | Error::ResultUnknown(_)) => seen[3] += 1,
+            Err(Error::Io { .. } | Error::NotSaved { .. } | Error::ResultUnknown { .. }) => {
+                seen[3] += 1
+            }
             Err(error) => panic!("{error}"),
         }
         let is_cut = disks.iter().any(FakeDisk::power_is_off) || random.chance(50);
@@ -628,7 +633,10 @@ async fn a_collection_that_was_seen_is_in_every_newer_list() {
     for (bad, name) in [(2, "one"), (1, "two")] {
         disks[bad].plan(Fault::Fail(1));
         let result = database.create_collection(name, &PLAIN).await;
-        assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(Error::ResultUnknown { .. })),
+            "{result:?}"
+        );
         assert!(database.collections().is_empty());
     }
     let found: Vec<_> = disks.iter().map(names_on).collect();
@@ -665,7 +673,10 @@ async fn a_failed_creation_can_be_tried_again() {
         let mut story = Story::default();
         disks[bad].plan(Fault::Fail(step));
         let result = story.create_in(&database, "one", &PLAIN).await;
-        assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(Error::ResultUnknown { .. })),
+            "{result:?}"
+        );
         assert!(database.collection("one").is_none());
         for other in other_kinds(&PLAIN) {
             let result = database.create_collection("one", &other).await;
@@ -675,7 +686,10 @@ async fn a_failed_creation_can_be_tried_again() {
         for name in ["one", "two"] {
             disks[bad].plan(Fault::Fail(step));
             let result = story.create_in(&database, name, &PLAIN).await;
-            assert!(matches!(result, Err(Error::ResultUnknown(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(Error::ResultUnknown { .. })),
+                "{result:?}"
+            );
         }
         let name = if step % 2 == 0 { "one" } else { "two" };
         story.create_in(&database, name, &PLAIN).await.unwrap();
@@ -700,7 +714,7 @@ async fn every_store_is_needed_to_change_the_list() {
     let first = database.collection("first").unwrap();
     let error = database.commit(set(&first, &key, *b"value")).await;
     let error = error.unwrap_err();
-    assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
+    assert!(matches!(error, Error::ResultUnknown { .. }), "{error}");
     let result = story.create_in(&database, "second", &PLAIN).await;
     assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
     for name in ["first", "second"] {

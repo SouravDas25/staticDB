@@ -21,7 +21,7 @@ use crate::table::{Builder, Entry, Heads, Table, UnflushedTable};
 use crate::{compaction, wal};
 use staticdb_files::{
     Disk, Flushed, PageFile, Pages, Place, Room, SaveError, Unflushed, WriteError, Writing,
-    room_for,
+    room_for, stopped,
 };
 use staticdb_types::{
     Bound, ClearingNo, CommitNo, Error, HashedKey, Key, KeyHash, KeyHasher, Version,
@@ -418,7 +418,10 @@ impl Shared {
     fn not_written(&self, error: io::Error) -> Error {
         match error.kind() {
             io::ErrorKind::StorageFull => Error::StoreFull(self.store_no),
-            _ => Error::NotSaved(Arc::new(error)),
+            _ => Error::NotSaved {
+                store: Some(self.store_no),
+                error: Arc::new(error),
+            },
         }
     }
 
@@ -454,7 +457,10 @@ impl Shared {
             return Err(Error::Unavailable);
         }
         let result = self.pages.flush();
-        result.map_err(|error| Error::NotSaved(Arc::new(self.write_failed(error))))
+        result.map_err(|error| Error::NotSaved {
+            store: Some(self.store_no),
+            error: Arc::new(self.write_failed(error)),
+        })
     }
 
     /// Whether the background threads have nothing left to do.
@@ -525,7 +531,7 @@ impl Shared {
 
     pub(super) fn check_running(&self) -> io::Result<()> {
         match self.is_stopped() {
-            true => Err(io::Error::other("an earlier flush failed")),
+            true => Err(stopped()),
             false => Ok(()),
         }
     }
@@ -726,7 +732,7 @@ impl Shared {
     /// The error if tables could not be written again.
     pub(super) fn step_failed(&self, failure: Failure) -> io::Error {
         match failure {
-            Failure::Read(Error::Io(error)) => io::Error::new(error.kind(), error),
+            Failure::Read(Error::Io { error, .. }) => io::Error::new(error.kind(), error),
             Failure::Read(error) => io::Error::other(error),
             Failure::Interrupted => io::ErrorKind::Interrupted.into(),
             Failure::Write(error) => {

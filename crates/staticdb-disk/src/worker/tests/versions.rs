@@ -243,12 +243,12 @@ async fn no_change_is_lost_when_the_disk_fails() {
                         let (number, result) = raise(&store, pair, &mut random).await;
                         match result {
                             Ok(_) => saves.push((pair, number, true)),
-                            Err(Error::ResultUnknown(_)) => {
+                            Err(Error::ResultUnknown { .. }) => {
                                 saves.push((pair, number, false));
                                 break;
                             }
-                            Err(Error::NotSaved(_)) => {}
-                            Err(Error::Unavailable | Error::Io(_)) => break,
+                            Err(Error::NotSaved { .. }) => {}
+                            Err(Error::Unavailable | Error::Io { .. }) => break,
                             Err(error) => panic!("{error}"),
                         }
                     }
@@ -439,7 +439,7 @@ async fn a_save_with_checks_fails_like_any_other() {
     disk.plan(Fault::Fail(2));
     let unknown = save().await;
     assert!(
-        matches!(unknown, Err(Error::ResultUnknown(_))),
+        matches!(unknown, Err(Error::ResultUnknown { .. })),
         "{unknown:?}"
     );
     assert!(matches!(save().await, Err(Error::Unavailable)));

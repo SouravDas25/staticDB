@@ -53,8 +53,8 @@ pub fn to_python(py: Python<'_>, error: &staticdb_store::Error) -> PyErr {
         E::Config(_) => ConfigError::new_err,
         E::TooLarge(_) => TooLargeError::new_err,
         E::Struct(_) => StructError::new_err,
-        E::NotSaved(_) => NotSavedError::new_err,
-        E::ResultUnknown(_) => ResultUnknownError::new_err,
+        E::NotSaved { .. } => NotSavedError::new_err,
+        E::ResultUnknown { .. } => ResultUnknownError::new_err,
         E::Changed => ChangedError::new_err,
         E::Exists => ExistsError::new_err,
         E::NotFound => NotFoundError::new_err,
@@ -63,7 +63,7 @@ pub fn to_python(py: Python<'_>, error: &staticdb_store::Error) -> PyErr {
         E::Missing(_) => MissingError::new_err,
         E::Locked => LockedError::new_err,
         E::Damaged { .. } => DamagedError::new_err,
-        E::Io(_) => IoError::new_err,
+        E::Io { .. } => IoError::new_err,
         _ => Error::new_err,
     };
     new(error.to_string())

@@ -114,7 +114,8 @@ impl List {
             file.collections
                 .push(Entry::new(number, kind.clone(), name));
         }
-        self.save().map_err(Error::ResultUnknown)
+        self.save()
+            .map_err(|error| Error::ResultUnknown { store: None, error })
     }
 
     /// Deletes a collection, or gives `false` if there is none. If it is not in the list any more after
@@ -128,13 +129,14 @@ impl List {
             let result = self.save();
             // If this did not work, the next list says that it is in use.
             self.file.collections[at].is_closing = false;
-            result.map_err(Error::NotSaved)?;
+            result.map_err(|error| Error::NotSaved { store: None, error })?;
             self.file.collections.remove(at);
         } else if self.is_saved {
             return Ok(false);
         }
         // It can also have been taken off the list before, but not on every disk.
-        self.save().map_err(Error::ResultUnknown)?;
+        self.save()
+            .map_err(|error| Error::ResultUnknown { store: None, error })?;
         Ok(at.is_some())
     }
 }

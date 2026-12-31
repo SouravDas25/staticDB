@@ -248,7 +248,7 @@ async fn a_disk_filled_by_others_loses_nothing() {
                 .await
             {
                 Ok(_) => saved += 1,
-                Err(Error::StoreFull(_) | Error::NotSaved(_)) => refused += 1,
+                Err(Error::StoreFull(_) | Error::NotSaved { .. }) => refused += 1,
                 Err(error) => panic!("{error}"),
             }
         }
