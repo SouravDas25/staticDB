@@ -710,7 +710,17 @@ fn answer(
     if result.is_err() && shared.is_closing() {
         return;
     }
-    let result = result.map_err(|error| Error::Io(Arc::clone(error)));
+    let result = result.map_err(|error| {
+        // A step that failed only because an earlier flush had stopped the store does not tell
+        // why. Those who wait get the same as everyone else: the database has to be opened
+        // again. The flush that stopped the store keeps its own reason, because only it can
+        // say it.
+        if shared.is_stopped() && error.to_string() == "an earlier flush failed" {
+            Error::Unavailable
+        } else {
+            Error::Io(Arc::clone(error))
+        }
+    });
     let mut waiting = lock(compactions);
     for (_, reply) in waiting
         .replies

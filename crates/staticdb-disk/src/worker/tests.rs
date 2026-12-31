@@ -487,6 +487,38 @@ async fn a_compaction_gets_no_disk_error_from_a_closing_store() {
     assert_eq!(result.try_recv().unwrap_err(), TryRecvError::Closed);
 }
 
+/// A compaction that is waiting when a flush stops the store gets `Unavailable`, not a disk error.
+/// Only the flush that stopped the store keeps its own reason.
+#[test]
+fn a_stopped_store_answers_compaction_with_unavailable() {
+    let disk = FakeDisk::new(1);
+    let (store, _) = open(&disk, Settings::NORMAL);
+    let shared = Arc::clone(store.shared());
+
+    // A failed flush stops the store, as a failed commit does.
+    disk.plan(Fault::Fail(1));
+    assert!(shared.flush().is_err());
+    assert!(shared.is_stopped());
+
+    // Whoever waits is only told that an earlier flush had stopped the store.
+    let compactions = Compactions::default();
+    let (reply, mut result) = oneshot::channel();
+    lock(&compactions).replies.push((CommitNo(1), reply));
+    let stopped = Arc::new(io::Error::other("an earlier flush failed"));
+    answer(&shared, &compactions, CommitNo(1), Err(&stopped));
+    assert!(matches!(
+        result.try_recv().unwrap(),
+        Err(Error::Unavailable)
+    ));
+
+    // The flush that stopped the store keeps its own reason.
+    let (reply, mut result) = oneshot::channel();
+    lock(&compactions).replies.push((CommitNo(1), reply));
+    let failed = Arc::new(io::Error::other("the test disk failed"));
+    answer(&shared, &compactions, CommitNo(1), Err(&failed));
+    assert!(matches!(result.try_recv().unwrap(), Err(Error::Io(_))));
+}
+
 /// Trying again makes no sense until something has changed. The background threads must not keep each other
 /// busy until then.
 #[tokio::test]
